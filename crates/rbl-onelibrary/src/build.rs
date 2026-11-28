@@ -1,9 +1,11 @@
 //! Writing an `exportLibrary.db`.
 //!
 //! Everything here — the schema, the menu definitions, the colour names — was
-//! transcribed from a real rekordbox-authored export
+//! seeded from a real rekordbox-authored export
 //! (`~/code/cdj3k-emu/tests/fixtures/usb-real.img`), read with
-//! `cargo run -p rbl-onelibrary --example inspect`. None of it is invented.
+//! `cargo run -p rbl-onelibrary --example inspect`. Fresh defaults clear the
+//! reference stick's personal sub-column selection; an explicit choice is
+//! supplied through `StickSettings` instead.
 //!
 //! The reference tables matter more than they look. `menuItem`, `category` and
 //! `sort` are how rekordbox knows which browse columns exist and in what
@@ -18,15 +20,14 @@ use crate::{key, unlock, Error, Result};
 
 use reference::{COLORS, MENU_ITEMS};
 
-/// `dbVersion` written into `property`, as the reference export carries it.
-pub const DB_VERSION: &str = "1000";
+/// `property.dbVersion` written by rekordbox 7.2.19's `initPropertyTable`.
+pub const DB_VERSION: &str = "10000";
 
 /// Other `dbVersion` strings rekordbox writes into `exportLibrary.db`, for
 /// which a sync may rebuild the database when the tables and columns match
-/// [`DB_VERSION`]'s. "10000" is read from two reporters' diagnostic logs
-/// (issues #618 and #796) [OBS]; the tables on those sticks were not seen
-/// [UNKNOWN], hence the structural check.
-pub const ALSO_READABLE_DB_VERSIONS: &[&str] = &["10000"];
+/// [`DB_VERSION`]'s. Earlier RBXport exports used "1000"; retain their
+/// readability without accepting tables or columns the rebuild cannot preserve.
+pub const ALSO_READABLE_DB_VERSIONS: &[&str] = &["1000"];
 
 /// The schema, verbatim from a real export. Twenty-two tables, several of
 /// which stay empty but must exist.
@@ -132,7 +133,7 @@ pub const SORTS: &[(i64, i64, i64, i64, i64)] = &[
     (4, 5, 5, 1, 0),
     (5, 6, 6, 1, 0),
     (6, 1, 0, 0, 0),
-    (7, 21, 0, 0, 1),
+    (7, 21, 0, 0, 0),
     (8, 14, 0, 0, 0),
     (9, 8, 0, 0, 0),
     (10, 9, 0, 0, 0),
@@ -368,7 +369,9 @@ impl Builder {
         self.conn.execute(
             "UPDATE content SET discNo=?2,bitDepth=?3,djPlayCount=?4,analysedBits=?5,isHotCueAutoLoadOn=?6,dateCreated=?7,isrc=?8,fileType=?9,contentLink=?10 WHERE content_id=?1",
             params![track.content_id,track.metadata.disc_number,track.metadata.bit_depth,track.metadata.play_count,
-                track.metadata.analysed & !64,track.metadata.hot_cue_auto_load,track.metadata.date_created,track.metadata.isrc,track.file_type,
+                // The device export row keeps only the low six flags:
+                // rekordbox 7.2.19 export_track_data_to_db, 0x1009b84f8.
+                track.metadata.analysed & 0x3f,track.metadata.hot_cue_auto_load,track.metadata.date_created,track.metadata.isrc,track.file_type,
                 // rekordbox reads the analysis flags here as whether the
                 // stick's analysis is its own version's (#640); an unknown
                 // link stays empty, as it always was.

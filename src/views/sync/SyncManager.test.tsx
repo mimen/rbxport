@@ -274,8 +274,8 @@ describe("SyncManager", () => {
   });
   it("lists missing source files in a dialog and requires confirmation before writing", async () => {
     validateExportFiles.mockResolvedValueOnce([
-      { title: "Missing One", path: "/Music/missing-one.mp3" },
-      { title: "Missing Two", path: "/Music/missing-two.wav" },
+      { id: "100001", title: "Missing One", path: "/Music/missing-one.mp3", playlists: [{ id: "p3", path: "Closing" }] },
+      { id: "100002", title: "Missing Two", path: "/Music/missing-two.wav", playlists: [{ id: "p3", path: "Closing" }] },
     ]);
     click(box("Closing"));
     click(box("USB B"));
@@ -295,7 +295,7 @@ describe("SyncManager", () => {
     expect(status()).toContain("Export cancelled because files are missing.");
   });
   it("syncs the rest when the missing files are skipped", async () => {
-    validateExportFiles.mockResolvedValueOnce([{ title: "Missing One", path: "/Music/missing-one.mp3" }]);
+    validateExportFiles.mockResolvedValueOnce([{ id: "100001", title: "Missing One", path: "/Music/missing-one.mp3", playlists: [{ id: "p3", path: "Closing" }] }]);
     click(box("Closing"));
     click(box("USB B"));
     await settle();
@@ -305,6 +305,64 @@ describe("SyncManager", () => {
     click([...document.body.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Keep available copies and sync"));
     await settle();
     expect(syncDevices).toHaveBeenCalled();
+  });
+  it("waits for the main missing-file manager before stopping preflight, without syncing", async () => {
+    const backend = await getBackend();
+    let opened: ((value: boolean) => void) | undefined;
+    const handoff = vi.fn(() => new Promise<boolean>(resolve => { opened = resolve; }));
+    __setBackend({ ...backend, openMissingFiles: handoff });
+    validateExportFiles.mockResolvedValueOnce([{ id: "100001", title: "Missing", path: "/missing.wav", playlists: [] }]);
+    click(box("Closing")); click(box("USB B")); await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
+    const repair = [...host.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Display All Missing Files");
+    expect(repair).toBeDefined();
+    click(repair); click(repair); await settle();
+    expect(handoff).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector("dialog")).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(syncDevices).not.toHaveBeenCalled();
+    expect([...host.querySelectorAll<HTMLButtonElement>("dialog button")].every(button => button.disabled)).toBe(true);
+    act(() => opened?.(true)); await settle();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector("dialog")).toBeNull();
+    expect(syncDevices).not.toHaveBeenCalled();
+  });
+  it("keeps the missing prompt usable when its main-window handoff fails", async () => {
+    const backend = await getBackend();
+    const handoff = vi.fn(() => Promise.reject(new Error("main unavailable")));
+    __setBackend({ ...backend, openMissingFiles: handoff });
+    validateExportFiles.mockResolvedValueOnce([{ id: "100001", title: "Missing", path: "/missing.wav", playlists: [] }]);
+    click(box("Closing")); click(box("USB B")); await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
+    const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === name);
+    click(button("Display All Missing Files")); await settle();
+    expect(document.body.querySelector("dialog [role=alert]")?.textContent).toContain("Could not open Display All Missing Files");
+    expect([...host.querySelectorAll<HTMLButtonElement>("dialog button")].every(b => !b.disabled)).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(syncDevices).not.toHaveBeenCalled();
+    click(button("Cancel")); await settle();
+    expect(document.body.querySelector("dialog")).toBeNull();
+    expect(syncDevices).not.toHaveBeenCalled();
+  });
+  it("uses the browser fallback only after native window support declines", async () => {
+    const backend = await getBackend();
+    const handoff = vi.fn(() => Promise.resolve(false));
+    __setBackend({ ...backend, openMissingFiles: handoff });
+    let visible: (() => void) | undefined;
+    const fallback = vi.fn(() => new Promise<void>(resolve => { visible = resolve; }));
+    act(() => {
+      const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} onOpenMissingFiles={fallback} /></PreferencesProvider>);
+    });
+    validateExportFiles.mockResolvedValueOnce([{ id: "100001", title: "Missing", path: "/missing.wav", playlists: [] }]);
+    click(box("Closing")); click(box("USB B")); await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
+    click([...host.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Display All Missing Files")); await settle();
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => visible?.()); await settle();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(syncDevices).not.toHaveBeenCalled();
   });
   it("stops an export started outside Sync Manager", async () => {
     const job: ExportProgress = { path: "/Volumes/USB B", state: "copying", done: 3, total: 10, title: "Track" };
@@ -438,7 +496,7 @@ describe("SyncManager", () => {
   it("passes cleanup and the chosen compatibility format to sync", async () => {
     const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false }, usbExport: {
       ...DEFAULT_PREFERENCES.usbExport, deleteUnlistedMusic: true,
-      maximumCompatibility: true, conversionFormat: "mp3" as const,
+      maximumCompatibility: true, conversionFormat: "mp3" as const, xdjR1Support: true,
     } };
     act(() => root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}>
       <SyncManager onClose={onClose} />
@@ -449,7 +507,7 @@ describe("SyncManager", () => {
     await settle();
     click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
     await settle();
-    expect(syncDevices.mock.calls[0]?.slice(5)).toEqual([true, "mp3", false]);
+    expect(syncDevices.mock.calls[0]?.slice(5)).toEqual([true, "mp3", false, true]);
   });
 
   it("lists the playlists and folders under rekordbox's [Playlists] row, not All Tracks", () => {
@@ -1129,6 +1187,20 @@ it("imports history explicitly and offers details and retry after a failure", as
   expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false);
 });
 
+it("names a USB history skipped for ambiguous play order", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false });
+  click(box("USB A"));
+  await settle();
+  importUsb.mockResolvedValueOnce({
+    tracks: 0, histories: 2, settings: 0, ratings: 0, skipped: 3,
+    ambiguousHistoryOrder: ["Damaged history"],
+  });
+  click(importButton());
+  await settle();
+  expect(status()).toContain("USB A: imported 2 play-history entries.");
+  expect(status()).toContain("USB A: History ‘Damaged history’ was left on the USB because the selected USB database has invalid play positions.");
+});
+
 it("reports cleared ratings and a stick with no rating changes", async () => {
   await renderWith({ importButtonCues: false, importButtonHistory: false, importButtonSettings: false, importButtonRatings: true });
   click(box("USB A"));
@@ -1218,6 +1290,30 @@ it("opening and closing a USB does not select it for synchronization", async () 
   expect(box("USB A")?.checked).toBe(false);
 });
 
+
+it("keeps devices and conversion progress visible while a stick's library read waits (#798)", async () => {
+  const backend = await getBackend();
+  let finishRead: ((state: DeviceSyncState) => void) | undefined;
+  const waiting = new Promise<DeviceSyncState>(resolve => { finishRead = resolve; });
+  const converting = { ...stick("USB C"), busy: true };
+  listDevices.mockResolvedValue([...DEVICES, converting]);
+  __setBackend({ ...backend, deviceSyncState: path => path === converting.path ? waiting : backend.deviceSyncState(path) });
+  act(() => {
+    exportProgress?.({ path: converting.path, state: "converting", done: 1, total: 4, title: "Converting track" });
+    devicesChanged?.();
+  });
+  await settle();
+  for (const name of ["USB A", "USB B", "USB C"]) expect(box(name)).not.toBeNull();
+  expect(host.querySelector('progress[aria-label="Exporting USB C"]')?.getAttribute("value")).toBe("25");
+  expect(host.textContent).toContain("Converting track");
+  // No device-library reply has been needed to render the device or its job.
+  act(() => { finishRead?.({ selected: [], onDevice: ["Converted playlist"], automatic: false }); });
+  await settle();
+  act(() => { exportProgress?.({ path: converting.path, state: "done", done: 4, total: 4, title: "" }); });
+  click(host.querySelector<HTMLButtonElement>('button[aria-label="Expand USB C"]'));
+  await settle();
+  expect(host.querySelector('[aria-label="USB C library"]')?.textContent).toContain("Converted playlist");
+});
 
 it("connection changes refresh only the device list; SYNC never imports (#199)", async () => {
   expect(importUsb).not.toHaveBeenCalled();
@@ -1309,4 +1405,443 @@ it("excludes only a stick without enough temporary space, even when the final fi
   click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
   expect(syncDevices.mock.calls[0]?.[1]).toEqual(["/Volumes/USB B"]);
   expect(status()).toContain("USB A: Not enough temporary space to sync safely");
+});
+
+
+describe("whole-command estimate failures", () => {
+  const loading = { kind: "notFound", message: "The library has not finished loading yet.", detail: "/private/estimate-sentinel" };
+
+  it("explains an unfinished library without changing measured space or sync preflight", async () => {
+    vi.useFakeTimers();
+    estimateSync.mockRejectedValueOnce(loading);
+    click(box("Closing")); click(box("USB B")); await settle();
+    const storage = host.querySelector('[aria-label="USB B storage used"]');
+    const measured = storage?.getAttribute("aria-valuenow");
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(host.textContent).toContain(loading.message);
+    expect(host.textContent).not.toContain("estimate-sentinel");
+    expect(host.textContent).not.toContain("Not enough temporary space");
+    expect(host.textContent).not.toContain("Calculating space…");
+    expect(storage?.getAttribute("aria-valuenow")).toBe(measured);
+    expect(host.textContent).toContain("24.0 GB free (75%)");
+    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]');
+    expect(sync?.disabled).toBe(false);
+    click(sync); await settle();
+    expect(validateExportFiles).toHaveBeenCalledWith(["p3"]);
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { kind: "internal", message: "The library has not finished loading yet.", detail: "/private/estimate-sentinel" },
+    { kind: "notFound", message: "/private/estimate-sentinel" },
+    new Error("/private/estimate-sentinel"),
+    "/private/estimate-sentinel",
+  ])("keeps unknown and internal errors generic without exposing details (%#)", async (error) => {
+    vi.useFakeTimers();
+    estimateSync.mockRejectedValueOnce(error);
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(host.textContent).toContain("Could not calculate space. Refresh the device and try again.");
+    expect(host.textContent).not.toContain("estimate-sentinel");
+    expect(host.textContent).not.toContain(loading.message);
+  });
+
+  it("replaces loading guidance when the normal library-change retry succeeds", async () => {
+    vi.useFakeTimers();
+    estimateSync.mockRejectedValueOnce(loading);
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(host.textContent).toContain(loading.message);
+    act(() => libraryChanged?.()); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(estimateSync).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("2.0 GB to add");
+    expect(host.textContent).not.toContain(loading.message);
+  });
+
+  it("ignores a rejection from a retired playlist selection", async () => {
+    vi.useFakeTimers();
+    let rejectOld: ((error: unknown) => void) | undefined;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>((_resolve, reject) => { rejectOld = reject; }));
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    click(box("Warm Up")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    act(() => rejectOld?.(loading)); await settle();
+    expect(host.textContent).toContain("2.0 GB to add");
+    expect(host.textContent).not.toContain(loading.message);
+    expect(host.textContent).not.toContain("Could not calculate space.");
+  });
+  it("ignores a whole-command rejection after unmount", async () => {
+    vi.useFakeTimers();
+    let rejectOld: ((error: unknown) => void) | undefined;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>((_resolve, reject) => { rejectOld = reject; }));
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    act(() => root.unmount()); root = createRoot(host);
+    act(() => rejectOld?.(loading)); await settle();
+    expect(host.textContent).toBe("");
+  });
+
+});
+
+it("retries a failed estimate on explicit Refresh even when device capacity is unchanged", async () => {
+  vi.useFakeTimers();
+  estimateSync.mockRejectedValueOnce(new Error("temporary estimate failure"));
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("Could not calculate space. Refresh the device and try again.");
+  const reads = listDevices.mock.calls.length;
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+  await settle();
+  expect(listDevices.mock.calls.length).toBe(reads + 1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+  expect(host.textContent).toContain("2.0 GB to add");
+  expect(host.textContent).not.toContain("Could not calculate space.");
+});
+
+
+it("does not retry unchanged estimates on background device notifications", async () => {
+  vi.useFakeTimers();
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  act(() => devicesChanged?.()); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("2.0 GB to add");
+});
+
+
+it("combines changed capacity and explicit Refresh into one fresh estimate", async () => {
+  vi.useFakeTimers();
+  let old: ((value: SyncEstimate[]) => void) | undefined;
+  estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>(resolve => { old = resolve; }));
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  listDevices.mockResolvedValueOnce(DEVICES.map(device => ({ ...device, freeBytes: 12 * 1024 ** 3 })));
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+  await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+  expect(host.textContent).toContain("2.0 GB to add");
+  act(() => old?.([{ path: "/Volumes/USB B", copyBytes: 0, reuseBytes: 0, freeBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, error: "retired estimate" }]));
+  await settle();
+  expect(host.textContent).not.toContain("retired estimate");
+  expect(host.textContent).toContain("2.0 GB to add");
+});
+
+it("retains an estimate failure if explicit device Refresh itself fails", async () => {
+  vi.useFakeTimers();
+  estimateSync.mockRejectedValueOnce(new Error("temporary estimate failure"));
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  listDevices.mockRejectedValueOnce(new Error("temporary enumeration failure"));
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+  await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("Could not calculate space.");
+  expect(host.textContent).toContain("Couldn’t read USB devices.");
+});
+
+
+it("retires an older background device scan after an explicit Refresh", async () => {
+  vi.useFakeTimers();
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  let old: ((devices: Device[]) => void) | undefined;
+  listDevices.mockImplementationOnce(() => new Promise<Device[]>(resolve => { old = resolve; }));
+  act(() => devicesChanged?.()); await settle();
+  act(() => devicesChanged?.()); await settle();
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+  await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+  act(() => old?.([])); await settle();
+  expect(box("USB B")?.checked).toBe(true);
+  expect(host.textContent).toContain("2.0 GB to add");
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+});
+
+
+it.each([[false, false], [false, true], [true, false], [true, true]])("carries explicit estimate retry to a newer device scan (newer finishes first=%s, capacity changes=%s)", async (newerFirst, capacityChanges) => {
+  vi.useFakeTimers();
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  let manual: ((devices: Device[]) => void) | undefined;
+  let newer: ((devices: Device[]) => void) | undefined;
+  listDevices.mockImplementationOnce(() => new Promise<Device[]>(resolve => { manual = resolve; }));
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh")); await settle();
+  listDevices.mockImplementationOnce(() => new Promise<Device[]>(resolve => { newer = resolve; }));
+  act(() => devicesChanged?.()); await settle();
+  const changed = DEVICES.map(device => ({ ...device, freeBytes: (capacityChanges ? 12 : 24) * 1024 ** 3 }));
+  if (!newerFirst) {
+    act(() => manual?.(DEVICES)); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(estimateSync).toHaveBeenCalledTimes(1);
+    expect([...host.querySelectorAll("button")].find(button => button.textContent === "Refreshing…")?.disabled).toBe(true);
+  }
+  act(() => newer?.(changed)); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+  expect(estimateSync.mock.calls[1]?.slice(0, 2)).toEqual([["p3"], ["/Volumes/USB B"]]);
+  if (newerFirst) { act(() => manual?.([])); await settle(); }
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+  expect(box("USB B")?.checked).toBe(true);
+  expect(host.textContent).toContain(capacityChanges ? "12.0 GB free" : "24.0 GB free");
+  expect(host.textContent).toContain("2.0 GB to add");
+});
+
+it("ignores an older device scan rejection after successful manual Refresh", async () => {
+  vi.useFakeTimers();
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  let rejectOld: ((error: Error) => void) | undefined;
+  listDevices.mockImplementationOnce(() => new Promise<Device[]>((_resolve, reject) => { rejectOld = reject; }));
+  act(() => devicesChanged?.()); await settle();
+  act(() => devicesChanged?.()); await settle();
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  act(() => rejectOld?.(new Error("retired enumeration failure"))); await settle();
+  expect(host.textContent).not.toContain("Couldn’t read USB devices.");
+  expect(box("USB B")?.checked).toBe(true);
+  expect(estimateSync).toHaveBeenCalledTimes(2);
+});
+
+it("preserves current device removal and retires a failed winning refresh", async () => {
+  vi.useFakeTimers();
+  click(box("Closing")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  let manual: ((devices: Device[]) => void) | undefined;
+  listDevices.mockImplementationOnce(() => new Promise<Device[]>(resolve => { manual = resolve; }));
+  click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh")); await settle();
+  listDevices.mockRejectedValueOnce(new Error("current enumeration failure"));
+  act(() => devicesChanged?.()); await settle();
+  expect(host.textContent).toContain("Couldn’t read USB devices.");
+  act(() => manual?.(DEVICES)); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(estimateSync).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("Couldn’t read USB devices.");
+  listDevices.mockResolvedValueOnce([]);
+  act(() => devicesChanged?.()); await settle();
+  expect(box("USB B")).toBeNull();
+  expect(syncButton()?.disabled).toBe(true);
+  expect(host.textContent).not.toContain("Couldn’t read USB devices.");
+});
+
+
+describe("post-sync device refresh ownership", () => {
+  it.each(["discovery", "contents"] as const)("distinguishes a completed export from pending %s refresh", async (stage) => {
+    click(box("Closing"));
+    click(box("USB B"));
+    await settle();
+    const backend = await getBackend();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const readState = vi.spyOn(backend, "deviceSyncState");
+    syncDevices.mockImplementationOnce(() => {
+      if (stage === "discovery") listDevices.mockImplementationOnce(async () => { await pending; return DEVICES; });
+      else readState.mockImplementationOnce(async () => { await pending; return UNRECORDED["/Volumes/USB B"]!; });
+      exportProgress?.({ path: "/Volumes/USB B", state: "done", done: 10, total: 10, title: "", jobId: "1", sequence: 2 });
+      return Promise.resolve([report("/Volumes/USB B", 10)]);
+    });
+    const sync = syncButton()!;
+    click(sync);
+    await settle();
+    await settle();
+    const meter = host.querySelector<HTMLProgressElement>('progress[aria-label="Exporting USB B"]');
+    expect(status()).toBe("Sync complete.");
+    expect(meter?.dataset.state).toBe("done");
+    expect(meter?.value).toBe(100);
+    expect(host.querySelector('[aria-label="USB B export report"]')?.textContent).toContain("10 tracks added");
+    expect(sync.disabled).toBe(true);
+    expect(sync.getAttribute("aria-busy")).toBe("true");
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Eject USB B"]')?.disabled).toBe(true);
+    expect(box("Eject after syncing")?.disabled).toBe(true);
+    click(sync);
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+    const pendingLabel = sync.textContent;
+    act(() => finish());
+    await settle();
+    await settle();
+    expect(sync.disabled).toBe(false);
+    expect(sync.hasAttribute("aria-busy")).toBe(false);
+    expect(status()).toBe("Sync complete.");
+    // Export is terminal: the remaining work must not still be called syncing.
+    expect(pendingLabel?.trim()).toBe("Refreshing…");
+  });
+
+  it.each(["discovery", "contents"] as const)("retains the completed report and releases controls when post-sync %s fails", async (stage) => {
+    click(box("Closing")); click(box("USB B")); await settle();
+    const backend = await getBackend();
+    syncDevices.mockImplementationOnce(() => {
+      if (stage === "discovery") listDevices.mockRejectedValueOnce(new Error("read failed"));
+      else vi.spyOn(backend, "deviceSyncState").mockRejectedValueOnce(new Error("read failed"));
+      return Promise.resolve([report("/Volumes/USB B", 10)]);
+    });
+    click(syncButton()); await settle(); await settle();
+    expect(status()).toBe("Sync complete.");
+    if (stage === "discovery") expect(host.textContent).toContain("Couldn’t read USB devices. Click Refresh to try again.");
+    expect(host.querySelector('[aria-label="USB B export report"]')?.textContent).toContain("10 tracks added");
+    expect(syncButton()?.disabled).toBe(false);
+    expect(syncButton()?.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("reports a rejected sync without entering post-result refresh", async () => {
+    click(box("Closing")); click(box("USB B")); await settle();
+    const calls = listDevices.mock.calls.length;
+    syncDevices.mockRejectedValueOnce(new Error("export refused"));
+    click(syncButton()); await settle(); await settle();
+    expect(status()).toBe("export refused");
+    expect(listDevices).toHaveBeenCalledTimes(calls + 1); // preflight discovery only
+    expect(host.querySelector('[aria-label="USB B export report"]')).toBeNull();
+    expect(syncButton()?.disabled).toBe(false);
+    expect(syncButton()?.hasAttribute("aria-busy")).toBe(false);
+  });
+});
+
+
+describe("mounted-volume estimate identity", () => {
+  const path = "/Volumes/USB B";
+  const replaced = DEVICES.map(device => ({ ...device, volumeId: device.path === path ? "dev:replacement" : device.volumeId }));
+  const estimate = (enoughSpace: boolean, bytes = 2 * 1024 ** 3): SyncEstimate => ({
+    path, copyBytes: bytes, reuseBytes: 0, freeBytes: 0, tracksNew: 1, tracksChanged: 0,
+    tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: false,
+    netAdditionalBytes: bytes, peakBytes: bytes, enoughSpace,
+  });
+  const select = async () => {
+    vi.useFakeTimers();
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  };
+  const replace = async () => {
+    listDevices.mockResolvedValue(replaced);
+    act(() => devicesChanged?.()); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  };
+
+  it.each(["error", "insufficient", "sufficient"] as const)("retires the old %s estimate while the new volume estimate is pending", async (previous) => {
+    estimateSync.mockResolvedValueOnce([{ ...estimate(previous !== "insufficient"), ...(previous === "error" ? { error: "previous volume estimate failed" } : {}) }]);
+    await select();
+    let finish!: (value: SyncEstimate[]) => void;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>(resolve => { finish = resolve; }));
+    await replace();
+    const during = host.textContent ?? "";
+    const requests = estimateSync.mock.calls.length;
+    expect(box("USB B")?.checked).toBe(true);
+    // Preserve normal unknown/pending-estimate policy; native sync checks space itself.
+    expect(syncButton()?.disabled).toBe(false);
+    if (finish) act(() => finish([estimate(true, 1024 ** 3)]));
+    await settle();
+    expect(during).not.toContain("previous volume estimate failed");
+    expect(during).not.toContain("Not enough temporary space to sync safely");
+    expect(during).not.toContain("2.0 GB to add");
+    expect(during).toContain("Calculating space…");
+    expect(requests).toBe(2);
+    expect(host.textContent).toContain("1.0 GB to add");
+  });
+
+  it.each([false, true])("does not reuse prior enoughSpace=%s for pending replacement sync eligibility", async (enoughSpace) => {
+    estimateSync.mockResolvedValueOnce([estimate(enoughSpace)]);
+    await select();
+    let finish: ((value: SyncEstimate[]) => void) | undefined;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>(resolve => { finish = resolve; }));
+    await replace();
+    expect(syncButton()?.disabled).toBe(false);
+    click(syncButton()); await settle(); await settle();
+    act(() => finish?.([estimate(true)]));
+    await settle();
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+    expect(syncDevices.mock.calls[0]?.[1]).toEqual([path]);
+    expect(status()).not.toContain("Not enough temporary space");
+  });
+
+  it.each(["success", "error", "reject"] as const)("retires a pending old-volume %s after replacement", async (outcome) => {
+    let finishOld!: (value: SyncEstimate[]) => void;
+    let rejectOld!: (error: Error) => void;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>((resolve, reject) => { finishOld = resolve; rejectOld = reject; }));
+    await select();
+    let finishNew: ((value: SyncEstimate[]) => void) | undefined;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>(resolve => { finishNew = resolve; }));
+    await replace();
+    if (outcome === "reject") act(() => rejectOld(new Error("retired request")));
+    else act(() => finishOld([{ ...estimate(false, 9 * 1024 ** 3), ...(outcome === "error" ? { error: "retired volume error" } : {}) }]));
+    await settle();
+    const during = host.textContent ?? "";
+    act(() => finishNew?.([estimate(true, 1024 ** 3)]));
+    await settle();
+    expect(during).not.toContain("9.0 GB to add");
+    expect(during).not.toContain("retired volume error");
+    expect(during).not.toContain("Could not calculate space.");
+    expect(during).toContain("Calculating space…");
+    expect(estimateSync).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("1.0 GB to add");
+  });
+
+  it("uses the fresh replacement's insufficient-space result after pending work settles", async () => {
+    estimateSync.mockResolvedValueOnce([estimate(true)]);
+    await select();
+    let finish: ((value: SyncEstimate[]) => void) | undefined;
+    estimateSync.mockImplementationOnce(() => new Promise<SyncEstimate[]>(resolve => { finish = resolve; }));
+    await replace();
+    expect(syncButton()?.disabled).toBe(false);
+    act(() => finish?.([estimate(false, 1024 ** 3)])); await settle();
+    expect(host.textContent).toContain("1.0 GB to add");
+    expect(host.textContent).toContain("Not enough temporary space to sync safely");
+    click(syncButton()); await settle();
+    expect(syncDevices).not.toHaveBeenCalled();
+    expect(status()).toContain("USB B: Not enough temporary space to sync safely");
+  });
+
+  it.each([false, true])("checks fresh preflight identity before consuming an insufficient estimate (replacement=%s)", async (replacement) => {
+    estimateSync.mockResolvedValueOnce([estimate(false)]);
+    await select();
+    listDevices.mockResolvedValue(replacement ? replaced : DEVICES.map(device => ({ ...device })));
+    // No device notification: SYNC itself first discovers the new mounted volume.
+    click(syncButton()); await settle(); await settle();
+    expect(syncDevices).toHaveBeenCalledTimes(replacement ? 1 : 0);
+    if (replacement) {
+      expect(syncDevices.mock.calls[0]?.[1]).toEqual([path]);
+      expect(status()).not.toContain("Not enough temporary space");
+    } else expect(status()).toContain("USB B: Not enough temporary space to sync safely");
+  });
+
+  it("ignores only the replaced volume's old insufficiency during fresh multi-device preflight", async () => {
+    estimateSync.mockResolvedValueOnce([estimate(false), { ...estimate(false), path: "/Volumes/USB A" }]);
+    vi.useFakeTimers();
+    click(box("Closing")); click(box("USB A")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    listDevices.mockResolvedValue(replaced);
+    click(syncButton()); await settle(); await settle();
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+    expect(syncDevices.mock.calls[0]?.[1]).toEqual([path]);
+    expect(status()).toContain("USB A: Not enough temporary space to sync safely");
+    expect(status()).not.toContain("USB B: Not enough temporary space");
+  });
+
+  it("does not repeat the estimate for an unchanged-owner notification with equal geometry", async () => {
+    await select();
+    listDevices.mockResolvedValue(DEVICES.map(device => ({ ...device })));
+    act(() => devicesChanged?.()); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(estimateSync).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("2.0 GB to add");
+  });
+});
+
+it("does not claim unavailable cue data matches after a grid-only no-op", async () => {
+  await renderWith({ importButtonCues: true, importButtonHistory: false, importButtonSettings: false });
+  const warning = "USB EXT is missing for 1 track(s); their DAT beat grids were considered without importing legacy cue data.";
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, unchanged: 1, warnings: [warning] });
+  click(box("USB A"));
+  await settle();
+  click(importButton());
+  await settle();
+  expect(status()).toContain(warning);
+  expect(status()).not.toContain("cues and beat grids already match");
 });

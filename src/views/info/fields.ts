@@ -6,7 +6,7 @@
  * take.
  */
 import type { RowDto, SelectionDetails, TrackDetails, TrackField } from "@/ipc/types";
-import { formatBitrate, formatBpm, formatBytes, formatDuration, formatShortDate } from "@/lib/format";
+import { formatBitrate, formatBpm, formatBytes, formatDuration } from "@/lib/format";
 
 /** A label and the text beside it. */
 export interface Fact {
@@ -71,7 +71,7 @@ export function summaryFacts(row: RowDto, details: TrackDetails | null): Fact[] 
     { label: "Time", value: formatDuration(d?.durationSec ?? row.durationSec) },
     { label: "File Type", value: file?.type ?? "" },
     { label: "Size", value: file?.size ?? "" },
-    { label: "Date Created", value: d ? formatShortDate(d.dateCreated) : "" },
+    { label: "Date Created", value: d?.dateCreatedLabel ?? "" },
     { label: "Sample Rate", value: file?.sampleRate ?? "" },
     { label: "Bitrate", value: file?.bitrate ?? "" },
     { label: "DJ Play Count", value: d ? String(d.playCount) : "" },
@@ -80,21 +80,11 @@ export function summaryFacts(row: RowDto, details: TrackDetails | null): Fact[] 
 }
 
 /**
- * rekordbox's eight track colours, by `ColorID`.
- *
- * Names are `djmdColor.Commnt` in the reference library, ids 1 to 8 in
- * `SortKey` order; `"0"` (38,671 of 38,681 tracks) and NULL are none.
+ * The colour picker's values: `"0"` (No Color; 38,671 of the reference
+ * library's 38,681 tracks, NULL reads the same) then `ColorID` 1 to 8 in
+ * `SortKey` order. Their names are the library's (`useColorNames`).
  */
-export const COLORS: readonly { id: string; name: string }[] = [
-  { id: "1", name: "Pink" },
-  { id: "2", name: "Red" },
-  { id: "3", name: "Orange" },
-  { id: "4", name: "Yellow" },
-  { id: "5", name: "Green" },
-  { id: "6", name: "Aqua" },
-  { id: "7", name: "Blue" },
-  { id: "8", name: "Purple" },
-];
+export const COLOR_CHOICES: readonly string[] = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
 
 /** The text an Info-tab field starts out with, from the record. */
 export function fieldText(d: TrackDetails, field: TrackField): string {
@@ -129,10 +119,10 @@ export function acceptable(field: TrackField, value: string): boolean {
     case "trackNumber": return /^\s*\d{0,4}\s*$/.test(value);
     case "discNumber": return /^\s*\d{0,3}\s*$/.test(value);
     case "playCount": return /^\s*\d{0,6}\s*$/.test(value);
-    // 20 to 400, as the writer takes it.
+    // Zero is an Info metadata marker, never a zero-tempo grid.
     case "bpm": {
       const bpm = Number.parseFloat(value.trim());
-      return /^\s*\d+(\.\d+)?\s*$/.test(value) && bpm >= 20 && bpm <= 400;
+      return /^\s*\d+(\.\d+)?\s*$/.test(value) && (bpm === 0 || (bpm >= 40 && bpm <= 499));
     }
     default: return true;
   }
@@ -211,7 +201,7 @@ export function singleView(row: RowDto, details: TrackDetails | null): InfoView 
     text: (field) => fieldText(record, field),
     rating: record.rating,
     comment: record.comment,
-    color: details?.color ?? "0",
+    color: row.deviceSource ? String(row.extra?.color ?? 0) : details?.color ?? "0",
     albumArtist: details?.albumArtist ?? "",
     bpm: formatBpm(record.bpmX100),
     releaseDate: record.releaseDate,

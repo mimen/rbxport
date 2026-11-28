@@ -206,6 +206,48 @@ pub fn read(root: &Path, format: Format) -> Result<Library> {
     }
 }
 
+/// Reads a library without recovering an interrupted export. Cue display is
+/// observational: it must not finish or roll back a publication on the stick.
+pub fn read_without_recovery(root: &Path, format: Format) -> Result<Library> {
+    let _lease = rbl_core::durable::read_lease(root)?;
+    if crate::recovery_pending(root) {
+        return Err(ExportError::Conflict("The device has an interrupted export that must be recovered before its cues can be read.".into()));
+    }
+    read_unlocked(root, format)
+}
+
+/// Read only the selected device database's colour comments. No recovery or
+/// settings publication is performed; missing/empty slots use the stock names.
+pub fn color_names_without_recovery(root: &Path, format: Format) -> Result<[String; 8]> {
+    let _lease = rbl_core::durable::read_lease(root)?;
+    if crate::recovery_pending(root) {
+        return Err(ExportError::Conflict("The device has an interrupted export that must be recovered before its colour names can be read.".into()));
+    }
+    let path = db_dir(root)?.join(format.file_name());
+    let mut names = crate::COLORS.map(str::to_owned);
+    let rows: Vec<(u32, String)> = match format {
+        Format::DeviceLibrary => {
+            let bytes = std::fs::read(path)?;
+            let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(unreadable)?;
+            pdb.table(rbl_pdb::PageType::Colors).map(|table| pdb.named_rows(table)
+                .into_iter().map(|row| (row.id, row.name)).collect()).unwrap_or_default()
+        }
+        Format::OneLibrary => {
+            let db = rbl_onelibrary::ExportLibrary::open_read_only(&path).map_err(one_error)?;
+            let mut stmt = db.connection().prepare("SELECT color_id, COALESCE(name, '') FROM color").map_err(one_error)?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?)))
+                .map_err(one_error)?.collect::<std::result::Result<Vec<_>, _>>().map_err(one_error)?;
+            rows
+        }
+    };
+    for (id, name) in rows {
+        if let Some(slot) = id.checked_sub(1).and_then(|id| usize::try_from(id).ok()).and_then(|at| names.get_mut(at)) {
+            if !name.is_empty() { *slot = name; }
+        }
+    }
+    Ok(names)
+}
+
 fn read_unlocked(root: &Path, format: Format) -> Result<Library> {
     let path = db_dir(root)?.join(format.file_name());
     if !path.is_file() {
@@ -297,22 +339,29 @@ fn one_error(e: impl std::fmt::Display) -> ExportError {
 fn read_one(path: &Path) -> Result<(Vec<Node>, Vec<Track>)> {
     let db = rbl_onelibrary::ExportLibrary::open_read_only(path).map_err(one_error)?;
     let (rows, mut contents) = rbl_onelibrary::playlists::read(db.connection()).map_err(one_error)?;
-    let id = |v: i64| u32::try_from(v).unwrap_or(0);
-    let nodes = rows
+    // Keep representable raw positions for existing edit/inspection callers.
+    // If one sibling needs a signed position, rank that entire sibling group
+    // after sorting, so neither clamping nor mixed raw/ranked values reorder it.
+    let ranked_parents: BTreeSet<_> = rows.iter()
+        .filter(|row| u32::try_from(row.sequence).is_err()).map(|row| row.parent).collect();
+    let nodes = crate::playlist_order::ranked(rows)?
         .into_iter()
-        .map(|row| {
+        .map(|(row, sequence)| {
             let folder = row.attribute == rbl_onelibrary::playlists::FOLDER;
-            let tracks = contents.remove(&row.id).unwrap_or_default();
-            Node {
-                id: id(row.id),
-                parent: id(row.parent),
+            let tracks = contents.remove(&row.id).unwrap_or_default().into_iter()
+                .map(u32::try_from).collect::<std::result::Result<Vec<_>, _>>().map_err(one_error)?;
+            Ok(Node {
+                id: u32::try_from(row.id).map_err(one_error)?,
+                parent: u32::try_from(row.parent).map_err(one_error)?,
                 name: row.name,
                 folder,
-                sequence: id(row.sequence),
-                tracks: if folder { Vec::new() } else { tracks.into_iter().map(id).collect() },
-            }
+                sequence: if ranked_parents.contains(&row.parent) { sequence } else {
+                    u32::try_from(row.sequence).map_err(one_error)?
+                },
+                tracks: if folder { Vec::new() } else { tracks },
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let mut statement = db
         .connection()
         .prepare(
@@ -619,7 +668,7 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
             if wal.is_file() {
                 std::fs::copy(&wal, staged_dir.join(format!("{}-wal", format.file_name())))?;
             }
-            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after)).map_err(one_error)?;
+            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after, edit)).map_err(one_error)?;
             // The rollback journal leaves nothing beside the file; a stale
             // `-wal` or `-shm` on the stick goes with the publication.
             for suffix in ["-wal", "-shm"] {
@@ -663,10 +712,19 @@ fn check_written(written: &[Node], planned: &[Node]) -> Result<()> {
 }
 
 /// The rows of `exportLibrary.db` an edit changes.
-fn one_change(before: &[Node], after: &[Node]) -> rbl_onelibrary::playlists::Change {
+fn one_change(before: &[Node], after: &[Node], edit: &Edit) -> rbl_onelibrary::playlists::Change {
     use rbl_onelibrary::playlists::{Change, PlaylistRow, FOLDER};
     let old: BTreeMap<u32, &Node> = before.iter().map(|n| (n.id, n)).collect();
     let new: BTreeMap<u32, &Node> = after.iter().map(|n| (n.id, n)).collect();
+    // Ordinal edits must persist the entire affected sibling plan. A
+    // canonical rank can equal its old rank while differing from the raw
+    // signed SQLite position; comparing ranks alone would skip that row.
+    // Rename and membership edits retain raw positions without rewriting them.
+    let sequence_parent = match edit {
+        Edit::Create { parent, .. } => Some(*parent),
+        Edit::Delete { id } => old.get(id).map(|node| node.parent),
+        _ => None,
+    };
     let mut change = Change::default();
     for (id, node) in &new {
         match old.get(id) {
@@ -686,7 +744,7 @@ fn one_change(before: &[Node], after: &[Node]) -> rbl_onelibrary::playlists::Cha
                 if was.name != node.name {
                     change.rename.push((i64::from(*id), node.name.clone()));
                 }
-                if was.sequence != node.sequence {
+                if sequence_parent == Some(node.parent) || was.sequence != node.sequence {
                     change.sequence.push((i64::from(*id), i64::from(node.sequence)));
                 }
                 if was.tracks != node.tracks {
@@ -697,6 +755,288 @@ fn one_change(before: &[Node], after: &[Node]) -> rbl_onelibrary::playlists::Cha
     }
     change.delete = old.keys().filter(|id| !new.contains_key(id)).map(|&id| i64::from(id)).collect();
     change
+}
+
+/// A beat grid edit to one track of one library on the stick, as the GRID
+/// panel makes it on a Devices tree track (#660).
+///
+/// rekordbox saves a device track's edited grid to that track's analysis
+/// files on the device, and a changed tempo to the track's row in the
+/// device's library [static, rekordbox 7.2.19 macOS arm64:
+/// `BeatGridAdjustment::saveBeatPosition` @0x1010bfdc0 calls
+/// `DatabaseIF::modifyTrackData` (BPM column) and then
+/// `DatabaseIF::setBeatInfo` with the loaded item's browse type and device;
+/// `DatabaseMediator::setBeatInfo` @0x100c5b398 sends any browse type but
+/// the collection's (1) to `get_device_controller` and writes the `.DAT`
+/// and `.EXT` that device's row names through
+/// `CAnalyzerIF::setBeatInfoWithExtBeat`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridWrite {
+    /// The audio path of the loaded row; a replaced row must be reloaded.
+    pub audio: String,
+    /// The track's id in the library it was browsed from.
+    pub track: u32,
+    /// The analysis files rewritten, each volume-relative as it is on disk,
+    /// with its new bytes. Each must already be on the stick.
+    pub files: Vec<GridFile>,
+    /// The track's new tempo x100 when the edit changed it.
+    pub bpm_x100: Option<u32>,
+}
+
+/// One analysis file's snapshot and replacement. The original must still
+/// match under the publication lease, so an export between planning and
+/// writing cannot be overwritten by a stale grid edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridFile {
+    pub path: PathBuf,
+    pub original: Vec<u8>,
+    pub replacement: Vec<u8>,
+}
+
+fn grid_file_is_plain(root: &Path, relative: &Path) -> bool {
+    if relative.as_os_str().is_empty() { return false; }
+    let mut path = root.to_path_buf();
+    for part in relative.components() {
+        let std::path::Component::Normal(part) = part else { return false };
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) { return false; }
+    }
+    path.is_file()
+}
+
+fn check_grid_snapshot(root: &Path, files: &[GridFile]) -> Result<()> {
+    for file in files {
+        if !grid_file_is_plain(root, &file.path) || std::fs::read(root.join(&file.path))? != file.original {
+            return Err(refused("The device analysis changed while it was being edited. Nothing was changed; reload the track."));
+        }
+    }
+    Ok(())
+}
+
+fn unique_grid_track(library: &Library, id: u32) -> Result<&Track> {
+    let mut matching = library.tracks.iter().filter(|track| track.id == id);
+    let track = matching.next().ok_or_else(|| refused("That track is no longer in this device library. Nothing was changed."))?;
+    if matching.next().is_some() {
+        return Err(refused("This device library has ambiguous track IDs. Nothing was changed; reload or repair the library."));
+    }
+    Ok(track)
+}
+
+/// An exact grid-edit source. Duplicate local IDs cannot select a row safely.
+pub fn read_grid_track(root: &Path, format: Format, id: u32) -> Result<Track> {
+    let library = read_without_recovery(root, format)?;
+    Ok(unique_grid_track(&library, id)?.clone())
+}
+
+fn check_grid_lock(root: &Path) -> Result<()> {
+    let path = root.join(".rbxport-write.lock");
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(refused("The device write lock is not a plain file on this USB. Nothing was changed.")),
+    }
+}
+
+/// A write-intent shared lease spanning grid planning and backups. Unlike
+/// observational reads this creates a missing lock on a stock device, so a
+/// first publisher must wait too. Validate the leaf before recovery or create
+/// so a dangling lock link cannot create a file outside the device.
+pub fn grid_write_lease(root: &Path) -> Result<std::fs::File> {
+    check_grid_lock(root)?;
+    crate::recover(root)?;
+    check_grid_lock(root)?;
+    let lease = rbl_core::durable::read_lock(root)?;
+    if crate::recovery_pending(root) {
+        return Err(refused("This USB needs recovery before its grid can be edited."));
+    }
+    Ok(lease)
+}
+
+/// Publishes a [`GridWrite`] to the stick at `root`, for a track browsed in
+/// `format`: the analysis files and, with a new tempo, the track's row,
+/// all through one publication of the export journal, so an interruption
+/// leaves the old grid or the new one and never half of each.
+///
+/// The track's row in the other library on the stick takes the new tempo
+/// too, as rekordbox's does [static, 7.2.19: `DatabaseMediator::modifyTrack`
+/// @0x100c46a3c, after the browsed device's controller, walks
+/// `getEnableSameDeviceDBList`, which `addDeviceLibraryPlus_internal`
+/// fills to pair a stick's `export.pdb` with its `exportLibrary.db`, finds
+/// the row there by `getContentIDBsByMasterIDs` (the row's `masterDbId`
+/// and `masterContentId`), and modifies it the same way]. A row whose
+/// library does not say where it came from (both ids 0) is matched by the
+/// analysis file it names instead [ASSUME: rekordbox has no such case].
+///
+/// Only the tempo changes. rekordbox bumps none of the row's update
+/// counters on a device (`rekordboxDBController::updateTrackInfoUpdated`
+/// @0x1017e5cd8 returns at once for a device database, `RbDBIndex` 1) and
+/// writes nothing to the device's database from `setBeatInfo`, so
+/// `informationUpdateCount`, `analysisDataUpdateCount`, `cueUpdateCount`
+/// and `hasModified` stay as they are. The audio and every other file are
+/// left alone.
+pub fn write_grid(root: &Path, format: Format, write: &GridWrite) -> Result<()> {
+    check_grid_lock(root)?;
+    crate::recover(root)?;
+    let dir = db_dir(root)?;
+    if !dir.join(format.file_name()).is_file() {
+        return Err(missing(format));
+    }
+    check_grid_lock(root)?;
+    let publication = rbl_core::durable::Publication::new(root, PUBLICATION)?;
+    let present = formats(root);
+    let stamps = |dir: &Path| -> Result<Vec<_>> {
+        present.iter().map(|f| Ok((file_stamp(&dir.join(f.file_name()))?, file_stamp(&dir.join(format!("{}-wal", f.file_name())))?))).collect()
+    };
+    for format in &present {
+        let relative = dir.join(format.file_name()).strip_prefix(root).map_err(std::io::Error::other)?.to_path_buf();
+        if !grid_file_is_plain(root, &relative) { return Err(refused("The device database is not a plain file on this device. Nothing was changed.")); }
+    }
+    let stamp = stamps(&dir)?;
+    let browsed = read_unlocked(root, format)?;
+    let track = unique_grid_track(&browsed, write.track)?;
+    if path_key(&track.path) != path_key(&write.audio) {
+        return Err(refused("That device row no longer names the loaded audio. Nothing was changed; reload the track."));
+    }
+    let dat = StickFiles::new(root).locate(&track.analysis_path);
+    let ext = rbl_anlz::sibling(&dat, "EXT");
+    let allowed = [&dat, &ext];
+    let mut unique = BTreeSet::new();
+    if write.files.is_empty() || write.files.iter().any(|file| {
+        let path = root.join(&file.path);
+        !allowed.contains(&&path) || !unique.insert(file.path.clone())
+    }) {
+        return Err(refused("Those analysis files no longer belong to this device track. Nothing was changed; reload the track."));
+    }
+    check_grid_snapshot(root, &write.files)?;
+    let mut files = Vec::with_capacity(write.files.len() + 6);
+    for file in &write.files {
+        let relative = &file.path;
+        let staged = publication.stage().join(relative);
+        if let Some(parent) = staged.parent() {
+            rbl_core::durable::create_dir_all(parent)?;
+        }
+        rbl_anlz::parse(&file.replacement).map_err(|_| refused("The edited analysis file did not read back. Nothing was changed."))?;
+        rbl_core::durable::write(&staged, &file.replacement)?;
+        files.push(relative.clone());
+    }
+    if let Some(bpm_x100) = write.bpm_x100 {
+        let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?.to_path_buf();
+        let staged_dir = publication.stage().join(&relative);
+        rbl_core::durable::create_dir_all(&staged_dir)?;
+        let master = (track.master_db_id, track.master_content_id);
+        let analysis = (!track.analysis_path.is_empty()).then(|| path_key(&track.analysis_path));
+        for library_format in &present {
+            let rows: Vec<u32> = if *library_format == format {
+                vec![write.track]
+            } else {
+                let library = read_unlocked(root, *library_format)?;
+                let rows: Vec<_> = library.tracks.iter().filter(|t| if master == (0, 0) {
+                    analysis.as_ref().is_some_and(|a| !t.analysis_path.is_empty() && path_key(&t.analysis_path) == *a)
+                } else {
+                    (t.master_db_id, t.master_content_id) == master
+                }).map(|t| t.id).collect();
+                // Every selected numeric ID must be unique too: a paired
+                // row with a different origin can reuse that ID, and the
+                // PDB patcher must never update both records.
+                for &id in &rows { unique_grid_track(&library, id)?; }
+                let audio_key = path_key(&track.path);
+                let same_audio = |t: &Track| path_key(&t.path) == audio_key;
+                // Origin IDs alone are insufficient if stale/corrupt rows
+                // disagree about the audio, or several rows claim the same
+                // origin. Do not guess which paired row should be changed.
+                if rows.len() > 1 || rows.iter().any(|id| library.track(*id).is_none_or(|t| !same_audio(t)))
+                    || (rows.is_empty() && library.tracks.iter().any(same_audio)) {
+                    return Err(refused("The paired device rows do not uniquely identify the same audio. Nothing was changed; reload or repair this device library."));
+                }
+                rows
+            };
+            if rows.is_empty() {
+                continue;
+            }
+            files.extend(stage_tempo(root, &staged_dir, &relative, *library_format, &rows, bpm_x100)?);
+        }
+    }
+    // rekordbox, or a player, may have written a library while this staged.
+    if stamps(&dir)? != stamp {
+        return Err(refused("The device library changed while it was being edited. Nothing was changed; try again."));
+    }
+    check_grid_snapshot(root, &write.files)?;
+    publication.commit(&files)?;
+    Ok(())
+}
+
+/// Stages one library with `rows` given `bpm_x100`, reads it back, and
+/// answers the files the publication replaces.
+fn stage_tempo(root: &Path, staged_dir: &Path, relative: &Path, format: Format, rows: &[u32], bpm_x100: u32) -> Result<Vec<PathBuf>> {
+    let dir = db_dir(root)?;
+    let name = format.file_name();
+    let path = dir.join(name);
+    let staged = staged_dir.join(name);
+    let (written, files) = match format {
+        Format::DeviceLibrary => {
+            let mut next = std::fs::read(&path)?;
+            for &row in rows {
+                next = patch_pdb_tempo(&next, row, bpm_x100)?;
+            }
+            rbl_core::durable::write(&staged, &next)?;
+            (read_pdb(&next)?.1, vec![relative.join(name)])
+        }
+        Format::OneLibrary => {
+            let wal_name = format!("{name}-wal");
+            std::fs::copy(&path, &staged)?;
+            let wal = dir.join(&wal_name);
+            if wal.is_file() {
+                std::fs::copy(&wal, staged_dir.join(&wal_name))?;
+            }
+            for &row in rows {
+                set_one_tempo(&staged, row, bpm_x100)?;
+            }
+            // The rollback journal leaves nothing beside the file; a stale
+            // `-wal` or `-shm` on the stick goes with the publication.
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(staged_dir.join(format!("{name}{suffix}")));
+            }
+            (read_one(&staged)?.1, vec![relative.join(&wal_name), relative.join(format!("{name}-shm")), relative.join(name)])
+        }
+    };
+    let read_back = |id: u32| written.iter().find(|t| t.id == id).map(|t| t.bpm_x100);
+    if rows.iter().any(|&row| read_back(row) != Some(bpm_x100)) {
+        return Err(refused("The edited device library did not read back as planned. Nothing was changed."));
+    }
+    Ok(files)
+}
+
+/// `export.pdb` with the unique live row of `track` given `bpm_x100`. The tempo
+/// is a fixed four bytes of the row (0x38), so nothing else moves.
+fn patch_pdb_tempo(bytes: &[u8], track: u32, bpm_x100: u32) -> Result<Vec<u8>> {
+    use rbl_pdb::PageType;
+    let pdb = rbl_pdb::Pdb::parse(bytes).map_err(unreadable)?;
+    let cannot = || refused("This device's library could not be changed in place. Nothing was changed.");
+    let table = pdb.table(PageType::Tracks).ok_or_else(cannot)?;
+    let mut next = bytes.to_vec();
+    let mut found = false;
+    for row in pdb.rows(table) {
+        if pdb.u4_at(row, 0x48) != track {
+            continue;
+        }
+        if found { return Err(cannot()); }
+        let at = row.offset + 0x38;
+        next.get_mut(at..at + 4).ok_or_else(cannot)?.copy_from_slice(&bpm_x100.to_le_bytes());
+        found = true;
+    }
+    if !found {
+        return Err(cannot());
+    }
+    Ok(next)
+}
+
+/// Sets one `content` row's tempo in a staged copy of `exportLibrary.db`.
+fn set_one_tempo(path: &Path, track: u32, bpm_x100: u32) -> Result<()> {
+    if rbl_onelibrary::content::set_tempo(path, track, bpm_x100).map_err(one_error)? != 1 {
+        return Err(refused("This device's library could not be changed in place. Nothing was changed."));
+    }
+    Ok(())
 }
 
 /// `export.pdb` with its two playlist tables rewritten to `after`.

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::{blocking, MAX_ROWS};
-use crate::dto::{cue_colour_css, RowCueDto, RowDto, ViewHandleDto, ViewSpecDto};
+use crate::dto::{cue_colour_css, CueDto, DeviceTrackSourceDto, RowCueDto, RowDto, ViewHandleDto, ViewSpecDto};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::{sort_from_wire, AppState};
 
@@ -98,6 +98,9 @@ pub struct DeviceAssets {
     pub analysis: String,
     /// The artwork image the library names, volume-relative; empty for none.
     pub artwork: String,
+    /// The library the row was browsed in and the track's id there, for a
+    /// grid edit's write back to the stick (#660). `None` when not known.
+    pub library: Option<(Format, u32)>,
 }
 
 impl DeviceAssets {
@@ -106,6 +109,15 @@ impl DeviceAssets {
     /// database, so it must stay under the stick's root.
     pub fn analysis_dat(&self) -> Option<PathBuf> {
         Self::on_stick(&self.mount, &self.analysis)
+    }
+
+    /// A waveform's selected companion, resolved with the stick's filename
+    /// spelling. Keep the DAT prerequisite even for EXT and 2EX palettes.
+    pub(crate) fn waveform_file(&self, extension: Option<&str>) -> Option<PathBuf> {
+        let dat = self.analysis_dat()?;
+        let Some(extension) = extension else { return Some(dat) };
+        let sibling = rbl_anlz::sibling(&dat, extension);
+        Self::on_stick(&self.mount, sibling.strip_prefix(&self.mount).ok()?.to_str()?)
     }
 
     /// The track's artwork on the stick, under the same rule.
@@ -150,7 +162,7 @@ impl DeviceAssets {
 /// too.
 // perf-ok: one `lstat` per part (four or five for a stick file), only for a
 // stick's own track.
-fn plainly_under(mount: &Path, path: &Path) -> bool {
+pub(crate) fn plainly_under(mount: &Path, path: &Path) -> bool {
     let Ok(below) = path.strip_prefix(mount) else { return false };
     let mut at = mount.to_path_buf();
     let mut any = false;
@@ -205,11 +217,21 @@ fn connected(path: &str) -> AppResult<PathBuf> {
     Ok(mount)
 }
 
+pub(crate) async fn color_names(path: String, format: String) -> AppResult<Vec<String>> {
+    blocking("device_color_names", move || {
+        let mount = connected(&path)?;
+        let format = format_from(&format)?;
+        device::color_names_without_recovery(&mount, format)
+            .map(Vec::from).map_err(|error| device_error(&error))
+    }).await
+}
+
 /// What a failed read or write of the stick says. A refused edit is the
 /// user's to fix, not a bug.
-fn device_error(e: &rbl_export::ExportError) -> AppError {
+pub(crate) fn device_error(e: &rbl_export::ExportError) -> AppError {
     match e {
         rbl_export::ExportError::Conflict(message) => AppError::new(ErrorKind::Malformed, message.clone()),
+        rbl_export::ExportError::Publication(error) => AppError::new(ErrorKind::Malformed, error.to_string()),
         rbl_export::ExportError::DeviceGone => AppError::new(ErrorKind::NotFound, "That device is no longer connected."),
         other => AppError::new(ErrorKind::Internal, "The device library could not be read or written.").with_detail(other.to_string()),
     }
@@ -225,6 +247,7 @@ fn id_from(text: &str) -> AppResult<u32> {
 pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> {
     blocking("device_libraries", move || {
         let mount = connected(&path)?;
+        rbl_export::export_root_name(&mount).map_err(|error| device_error(&error))?;
         Ok(readable_libraries(&mount))
     })
     .await
@@ -292,6 +315,7 @@ pub async fn device_playlist_add_files(
     format: String,
     playlist: String,
     tracks: Vec<String>,
+    xdj_r1_support: Option<bool>,
 ) -> AppResult<DeviceEditResultDto> {
     blocking("device_playlist_add_files", move || {
         if let Some(refused) = edit_refusal(rbl_db::is_rekordbox_app_running()) {
@@ -344,7 +368,7 @@ pub async fn device_playlist_add_files(
             });
         }
         volume.check(&mount).map_err(|error| AppError::new(ErrorKind::NotFound, error.to_string()))?;
-        rbl_export::add_in_place_to_playlist(&mount, format, playlist_id, &sources)
+        rbl_export::add_in_place_to_playlist_with_options(&mount, format, playlist_id, &sources, &rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), ..Default::default() })
             .map_err(|error| device_error(&error))?;
         let after = device::read(&mount, format).map_err(|error| device_error(&error))?;
         let after_count = after.node(playlist_id).map_or(0, |node| node.tracks.len());
@@ -553,7 +577,7 @@ pub async fn device_playlist_import_plan(
 /// the stick's analysis files (waveforms, beat grid, cues) and its cues,
 /// as rekordbox's import thread does for each track it copies [static,
 /// rekordbox 7.2.19 `importFromDeviceThread::run` @0x1001d9618] (see
-/// [`carry_stick_analysis`]). Tracks the collection already had are left
+/// [`prepare_stick_analysis`]). Tracks the collection already had are left
 /// as they are, as rekordbox leaves them.
 ///
 /// The stick is only read. The copies are made first, each checked against
@@ -761,23 +785,101 @@ fn copy_missing(
     Ok((entries, copies, carried))
 }
 
-/// [`carry_stick_analysis`] for every track an import added from a copy,
-/// `added` as the writer gives it and `carried` as [`copy_missing`] does.
-/// Says how many were given the stick's analysis and how many could not be;
-/// one that fails is left as the bare file the import added.
-fn carry_all(state: &AppState, mount: &Path, added: &[(String, PathBuf)], carried: &[(PathBuf, MissingFile)]) -> (usize, usize) {
-    let mut counts = (0, 0);
-    for (content, file) in added {
-        let Some((_, stick)) = carried.iter().find(|(copy, _)| copy == file) else { continue };
-        match carry_stick_analysis(state, mount, content, file, stick) {
-            Ok(()) => counts.0 += 1,
-            Err(error) => {
-                counts.1 += 1;
-                tracing::warn!(track = %content, error = %error, "could not give an imported device track its analysis");
-            }
-        }
+const DEVICE_IMPORT_BATCH_TRACKS: usize = 32;
+const DEVICE_IMPORT_BATCH_BYTES: usize = 32 << 20;
+
+struct ImportFileRevision {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    identity: Option<rbl_core::durable::FileIdentity>,
+    changed: Option<(i64, i64)>,
+}
+
+impl ImportFileRevision {
+    fn matches(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self
+                .modified
+                .zip(other.modified)
+                .is_none_or(|(a, b)| a == b)
+            && self
+                .identity
+                .zip(other.identity)
+                .is_none_or(|(a, b)| a == b)
+            && self.changed.zip(other.changed).is_none_or(|(a, b)| a == b)
     }
-    counts
+}
+
+fn same_import_source(
+    left: Option<&(PathBuf, ImportFileRevision)>,
+    right: Option<&(PathBuf, ImportFileRevision)>,
+) -> bool {
+    match (left, right) {
+        (Some((a, before)), Some((b, after))) => a == b && before.matches(after),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+type SourceRevision = (PathBuf, Option<(PathBuf, ImportFileRevision)>);
+
+struct PreparedDeviceAnalysis {
+    content: String,
+    bpm: u32,
+    key: String,
+    files: Vec<(&'static str, Vec<u8>)>,
+    cues: Vec<rbl_anlz::CueEntry>,
+    source: Vec<SourceRevision>,
+}
+
+fn import_analysis_path(mount: &Path, relative: &Path) -> Option<PathBuf> {
+    let at = audio_path(mount, &relative.to_string_lossy());
+    let at = if at.exists() {
+        at
+    } else {
+        device::StickFiles::new(mount).locate(&relative.to_string_lossy())
+    };
+    (at.is_file() && plainly_under(mount, &at)).then_some(at)
+}
+
+fn import_file_revision(file: &std::fs::File) -> AppResult<ImportFileRevision> {
+    let metadata = file.metadata().map_err(|e| {
+        AppError::new(
+            ErrorKind::Malformed,
+            "The device's analysis could not be read.",
+        )
+        .with_detail(e.to_string())
+    })?;
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let changed = None;
+    Ok(ImportFileRevision {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        identity: rbl_core::durable::file_identity(file).ok(),
+        changed,
+    })
+}
+
+fn import_analysis_revision(
+    mount: &Path,
+    relative: &Path,
+) -> AppResult<Option<(PathBuf, ImportFileRevision)>> {
+    let Some(at) = import_analysis_path(mount, relative) else {
+        return Ok(None);
+    };
+    let file = std::fs::File::open(&at).map_err(|e| {
+        AppError::new(
+            ErrorKind::Malformed,
+            "The device's analysis could not be read.",
+        )
+        .with_detail(e.to_string())
+    })?;
+    Ok(Some((at, import_file_revision(&file)?)))
 }
 
 /// Gives `content`, a track Import Playlist just added from `copy` (a copy
@@ -800,62 +902,291 @@ fn carry_all(state: &AppState, mount: &Path, added: &[(String, PathBuf)], carrie
 /// [ASSUME: the stick's analysis cues are the ones its database lists; an
 /// export writes both from the same cues].
 /// The stick is only read, and only below its mount point.
-fn carry_stick_analysis(state: &AppState, mount: &Path, content: &str, copy: &Path, stick: &MissingFile) -> AppResult<()> {
-    let ppth = rbl_anlz::share_tree_ppth(&copy.to_string_lossy());
-    let read = |relative: &Path| -> AppResult<Option<rbl_anlz::Anlz>> {
-        let at = audio_path(mount, &relative.to_string_lossy());
-        let at = if at.exists() { at } else { device::StickFiles::new(mount).locate(&relative.to_string_lossy()) };
-        if !at.is_file() || !plainly_under(mount, &at) {
+/// Prepare only source images here: no collection writer or edit gate is held
+/// while USB payloads are read. Resolve companions by the existing import policy.
+fn prepare_stick_analysis(
+    mount: &Path,
+    content: &str,
+    copy: &Path,
+    stick: &MissingFile,
+) -> AppResult<PreparedDeviceAnalysis> {
+    let mut source = Vec::new();
+    let mut read = |relative: &Path| -> AppResult<Option<rbl_anlz::Anlz>> {
+        let Some(at) = import_analysis_path(mount, relative) else {
+            source.push((relative.to_path_buf(), None));
             return Ok(None);
+        };
+        let read_error = |e: std::io::Error| {
+            AppError::new(
+                ErrorKind::Malformed,
+                "The device's analysis could not be read.",
+            )
+            .with_detail(format!("{}: {e}", at.display()))
+        };
+        let mut file = std::fs::File::open(&at).map_err(read_error)?;
+        let before = import_file_revision(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(read_error)?;
+        if !before.matches(&import_file_revision(&file)?) {
+            return Err(AppError::new(
+                ErrorKind::Malformed,
+                "The device's analysis changed during import.",
+            ));
         }
-        rbl_anlz::Anlz::read(&at)
-            .map(Some)
-            .map_err(|e| AppError::new(ErrorKind::Malformed, "The device's analysis could not be read.").with_detail(format!("{}: {e}", at.display())))
+        let anlz = rbl_anlz::parse(&bytes).map_err(|e| {
+            AppError::new(
+                ErrorKind::Malformed,
+                "The device's analysis could not be read.",
+            )
+            .with_detail(format!("{}: {e}", at.display()))
+        })?;
+        source.push((relative.to_path_buf(), Some((at, before))));
+        Ok(Some(anlz))
     };
     let dat_relative = Path::new(&stick.analysis);
-    let dat = if stick.analysis.trim().is_empty() { None } else { read(dat_relative)? };
-
-    let _gate = state.edit_gate.lock();
-    let _files = state.analysis_write.lock();
-    let location = state.location()?;
-    crate::file_journal::recover(state.backup_dir(), &location)?;
-    let key = Some(stick.key.as_str()).filter(|k| !k.is_empty());
-    let Some(dat) = dat else {
-        // Nothing analysed on the stick: the row's BPM and key only.
-        let analysis = rbl_db::write::DeviceAnalysis { bpm_x100: stick.bpm_x100, key, analysis_data_path: None, cues: &[] };
-        state.write(|w| w.import_device_analysis(content, &analysis)).map_err(crate::commands::write_error)?;
-        return Ok(());
+    let dat = if stick.analysis.trim().is_empty() {
+        None
+    } else {
+        read(dat_relative)?
     };
-    let ext = read(&dat_relative.with_extension("EXT"))?;
-    let two_ex = read(&dat_relative.with_extension("2EX"))?;
-    let cues = ext.as_ref().map_or_else(|| dat.legacy_cue_entries(), rbl_anlz::Anlz::cue_entries);
-
-    let relative = state.write(|w| w.analysis_data_path_for(content)).map_err(crate::commands::write_error)?;
-    let target = rbl_anlz::resolve(&location.share_root, &relative);
-    let mut files = vec![(target.clone(), dat.with_path(&ppth))];
-    for (extension, anlz) in [("EXT", &ext), ("2EX", &two_ex)] {
-        if let Some(anlz) = anlz {
-            files.push((rbl_anlz::sibling(&target, extension), anlz.with_path(&ppth)));
+    let mut files = Vec::new();
+    let mut cues = Vec::new();
+    if let Some(dat) = dat {
+        let ext = read(&dat_relative.with_extension("EXT"))?;
+        let two_ex = read(&dat_relative.with_extension("2EX"))?;
+        cues = ext
+            .as_ref()
+            .map_or_else(|| dat.legacy_cue_entries(), rbl_anlz::Anlz::cue_entries);
+        let ppth = rbl_anlz::share_tree_ppth(&copy.to_string_lossy());
+        files.push(("DAT", dat.with_path(&ppth)));
+        for (extension, anlz) in [("EXT", ext), ("2EX", two_ex)] {
+            if let Some(anlz) = anlz {
+                files.push((extension, anlz.with_path(&ppth)));
+            }
         }
     }
-    let bpm_after = if stick.bpm_x100 > 0 {
-        stick.bpm_x100
-    } else {
-        state
-            .read_db(|db| Ok(db.connection().query_row("SELECT COALESCE(BPM,0) FROM djmdContent WHERE ID=?1", [content], |r| r.get::<_, u32>(0))?))
-            .map_err(crate::commands::write_error)?
-    };
-    let journal = crate::file_journal::FileJournal::prepare(state.backup_dir(), &location, content, bpm_after, Some(relative.clone()), true, &files)?;
-    if let Err(e) = journal.publish() {
-        journal.rollback()?;
-        return Err(e);
+    Ok(PreparedDeviceAnalysis {
+        content: content.into(),
+        bpm: stick.bpm_x100,
+        key: stick.key.clone(),
+        files,
+        cues,
+        source,
+    })
+}
+
+/// One track still owns one durable journal and one row transaction. A failed
+/// row returns its journal so reconciliation can use persisted rows after the
+/// batch writer is dropped, including a commit followed by a reported error.
+fn write_stick_analysis(
+    writer: &mut rbl_db::write::Writer,
+    state: &AppState,
+    location: &rbl_db::LibraryLocation,
+    item: &mut PreparedDeviceAnalysis,
+    reconcile: &mut Option<crate::file_journal::FileJournal>,
+) -> AppResult<()> {
+    let key = Some(item.key.as_str()).filter(|k| !k.is_empty());
+    if item.files.is_empty() {
+        let analysis = rbl_db::write::DeviceAnalysis {
+            bpm_x100: item.bpm,
+            key,
+            analysis_data_path: None,
+            cues: &[],
+        };
+        writer
+            .import_device_analysis(&item.content, &analysis)
+            .map_err(crate::commands::write_error)?;
+        return Ok(());
     }
-    let analysis = rbl_db::write::DeviceAnalysis { bpm_x100: stick.bpm_x100, key, analysis_data_path: Some(&relative), cues: &cues };
-    if let Err(e) = state.write(|w| w.import_device_analysis(content, &analysis)) {
-        journal.reconcile(&location)?;
-        return Err(crate::commands::write_error(e));
+    let relative = writer
+        .analysis_data_path_for(&item.content)
+        .map_err(crate::commands::write_error)?;
+    let target = rbl_anlz::resolve(&location.share_root, &relative);
+    let files: Vec<_> = std::mem::take(&mut item.files)
+        .into_iter()
+        .map(|(extension, bytes)| {
+            (
+                if extension == "DAT" {
+                    target.clone()
+                } else {
+                    rbl_anlz::sibling(&target, extension)
+                },
+                bytes,
+            )
+        })
+        .collect();
+    let bpm_after = if item.bpm > 0 {
+        item.bpm
+    } else {
+        writer
+            .library()
+            .connection()
+            .query_row(
+                "SELECT COALESCE(BPM,0) FROM djmdContent WHERE ID=?1",
+                [&item.content],
+                |r| r.get::<_, u32>(0),
+            )
+            .map_err(|e| crate::commands::write_error(e.into()))?
+    };
+    let journal = crate::file_journal::FileJournal::prepare_with(
+        writer.library(),
+        state.backup_dir(),
+        location,
+        &item.content,
+        bpm_after,
+        Some(relative.clone()),
+        true,
+        &files,
+    )?;
+    if let Err(error) = journal.publish() {
+        journal.rollback()?;
+        return Err(error);
+    }
+    let analysis = rbl_db::write::DeviceAnalysis {
+        bpm_x100: item.bpm,
+        key,
+        analysis_data_path: Some(&relative),
+        cues: &item.cues,
+    };
+    if let Err(error) = writer.import_device_analysis(&item.content, &analysis) {
+        *reconcile = Some(journal);
+        return Err(crate::commands::write_error(error));
     }
     journal.commit()
+}
+
+fn apply_stick_analysis_batch(
+    state: &AppState,
+    mount: &Path,
+    mut batch: Vec<PreparedDeviceAnalysis>,
+    counts: &mut (usize, usize),
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let _gate = state.edit_gate.lock();
+    let _files = state.analysis_write.lock();
+    let mut next = 0;
+    while next < batch.len() {
+        let mut outcomes = Vec::new();
+        let mut reconcile = None;
+        let prepared = state.location().and_then(|location| {
+            crate::file_journal::recover(state.backup_dir(), &location)?;
+            let written = state.write(|writer| {
+                while next < batch.len() {
+                    let item = &mut batch[next];
+                    // Only metadata/identity checks here; USB payload reads
+                    // happened before opening the bounded batch's writer.
+                    let result = item
+                        .source
+                        .iter()
+                        .try_for_each(|(relative, expected)| {
+                            if same_import_source(
+                                expected.as_ref(),
+                                import_analysis_revision(mount, relative)?.as_ref(),
+                            ) {
+                                Ok(())
+                            } else {
+                                Err(AppError::new(
+                                    ErrorKind::Malformed,
+                                    "The device's analysis changed during import.",
+                                ))
+                            }
+                        })
+                        .and_then(|()| {
+                            write_stick_analysis(writer, state, &location, item, &mut reconcile)
+                        });
+                    let failed = result.is_err();
+                    outcomes.push(result);
+                    next += 1;
+                    if failed {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            written.map_err(crate::commands::write_error)?;
+            if let Some(journal) = reconcile {
+                if let Err(error) = journal.reconcile(&location) {
+                    // Original precedence: a reconciliation refusal replaces
+                    // the row error and leaves its evidence for the next try.
+                    if let Some(result) = outcomes.last_mut() {
+                        *result = Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = prepared {
+            outcomes.push(Err(error));
+            next += 1;
+        }
+        let first = next - outcomes.len();
+        for (item, result) in batch[first..next].iter().zip(outcomes) {
+            match result {
+                Ok(()) => counts.0 += 1,
+                Err(error) => {
+                    counts.1 += 1;
+                    tracing::warn!(track = %item.content, error = %error, "could not give an imported device track its analysis");
+                }
+            }
+        }
+    }
+}
+
+/// Source preparation is bounded independently of each track's transaction.
+/// Per-track failures preserve the successful prefix and continue in order.
+fn carry_all(
+    state: &AppState,
+    mount: &Path,
+    added: &[(String, PathBuf)],
+    carried: &[(PathBuf, MissingFile)],
+) -> (usize, usize) {
+    let mut counts = (0, 0);
+    let mut batch = Vec::new();
+    let mut bytes = 0_usize;
+    for (content, file) in added {
+        let Some((_, stick)) = carried.iter().find(|(copy, _)| copy == file) else {
+            continue;
+        };
+        match prepare_stick_analysis(mount, content, file, stick) {
+            Ok(item) => {
+                let size = item
+                    .files
+                    .iter()
+                    .map(|(_, bytes)| bytes.len())
+                    .sum::<usize>();
+                if !batch.is_empty() && bytes.saturating_add(size) > DEVICE_IMPORT_BATCH_BYTES {
+                    apply_stick_analysis_batch(
+                        state,
+                        mount,
+                        std::mem::take(&mut batch),
+                        &mut counts,
+                    );
+                    bytes = 0;
+                }
+                bytes = bytes.saturating_add(size);
+                batch.push(item);
+                if batch.len() >= DEVICE_IMPORT_BATCH_TRACKS || bytes >= DEVICE_IMPORT_BATCH_BYTES {
+                    apply_stick_analysis_batch(
+                        state,
+                        mount,
+                        std::mem::take(&mut batch),
+                        &mut counts,
+                    );
+                    bytes = 0;
+                }
+            }
+            Err(error) => {
+                apply_stick_analysis_batch(state, mount, std::mem::take(&mut batch), &mut counts);
+                bytes = 0;
+                counts.1 += 1;
+                tracing::warn!(track = %content, error = %error, "could not give an imported device track its analysis");
+            }
+        }
+    }
+    apply_stick_analysis_batch(state, mount, batch, &mut counts);
+    counts
 }
 
 /// What [`copy_missing`] gives: the entries to write, the copies it made,
@@ -1089,12 +1420,19 @@ pub async fn open_view(state: &State<'_, Arc<AppState>>, path: String, format: S
             .enumerate()
             .filter_map(|(at, id)| library.track(*id).map(|t| device_row(&mount, t, at)))
             .collect();
-        handle.remember_device_assets(&mount, library.tracks.iter().map(|t| assets_of(&mount, t)));
-        let mut view = DeviceView::open(rows, &parsed, field);
+        handle.remember_device_assets(&mount, library.tracks.iter().map(|t| assets_of(&mount, format, t)));
+        let mut view = DeviceView::open(rows, &parsed, field).with_source(mount.clone(), format_name(format).to_owned());
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
-        for row in &mut view.rows {
-            if let Some(track) = library.track(row.id) {
-                row.cues = device_cues(&mount, track, format, &one_cues, &mut remaining);
+        let mut cue_rows = HashMap::<u32, usize>::new();
+        for at in 0..view.rows.len() {
+            let id = view.rows[at].id;
+            if let Some(&first) = cue_rows.get(&id) {
+                // Playlist occurrences share this exact device row's cues,
+                // not another ID that happens to name the same audio path.
+                view.rows[at].cues = view.rows[first].cues.clone();
+            } else if let Some(track) = library.track(id) {
+                view.rows[at].cues = device_cues(&mount, track, format, &one_cues, &mut remaining).into();
+                cue_rows.insert(id, at);
             }
         }
         let (view_id, len, generation) = handle.open_device_view(view);
@@ -1122,7 +1460,7 @@ fn device_row(mount: &Path, track: &device::Track, at: usize) -> DeviceRow {
         color: track.color,
         analysed: !track.analysis_path.is_empty(),
         has_artwork: !track.artwork_path.is_empty(),
-        cues: Vec::new(),
+        cues: Arc::default(),
     }
 }
 
@@ -1146,14 +1484,18 @@ fn device_cues(
         cues.sort_by_key(|cue| (cue.position_ms, cue.kind));
         return cues;
     }
-    let analysis = assets_of(mount, track)
+    let analysis = assets_of(mount, format, track)
         .1
         .analysis_dat()
-        .and_then(|dat| {
-            let ext = dat.with_extension("EXT");
-            let relative = ext.strip_prefix(mount).ok()?.to_str()?;
-            let ext = DeviceAssets::on_stick(mount, relative)?;
-            read_browser_ext(&ext, remaining).map(|file| file.cue_entries())
+        .and_then(|dat| match browser_ext_sibling(&dat) {
+            // A present EXT owns the cues, even when empty or unreadable.
+            BrowserExt::Present(ext) => read_browser_ext(&ext, remaining).map(|file| file.cue_entries()),
+            BrowserExt::Missing if format == Format::DeviceLibrary => {
+                // DAT-only exports keep legacy PCOB/PCPT cues, under the
+                // same bounded reader and view budget as an EXT companion.
+                read_browser_ext(&dat, remaining).map(|file| file.legacy_cue_entries())
+            }
+            BrowserExt::Missing | BrowserExt::Refused => None,
         })
         .unwrap_or_default();
     cues = match format {
@@ -1166,7 +1508,11 @@ fn device_cues(
                         .find(|entry| {
                             entry.hot_cue == 0
                                 && entry.time_ms == cue.position_ms
-                                && (entry.kind != 2 || entry.loop_time_ms == cue.out_ms)
+                                && if cue.out_ms > cue.position_ms {
+                                    entry.kind == 2 && entry.loop_time_ms == cue.out_ms
+                                } else {
+                                    entry.kind == 1
+                                }
                         })
                         .and_then(|entry| {
                             u8::try_from(entry.library_color())
@@ -1180,6 +1526,43 @@ fn device_cues(
     };
     cues.sort_by_key(|cue| (cue.position_ms, cue.kind));
     cues
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BrowserExt {
+    Missing,
+    Present(PathBuf),
+    Refused,
+}
+
+/// The DAT already has a validated, plain parent. Resolve only its sibling:
+/// an exact-path fast path, or one strict leaf listing for case variants.
+/// Refused and ambiguous entries must not be mistaken for genuine absence.
+pub(crate) fn browser_ext_sibling(dat: &Path) -> BrowserExt {
+    use unicode_normalization::UnicodeNormalization;
+    let ext = dat.with_extension("EXT");
+    match std::fs::symlink_metadata(&ext) {
+        Ok(meta) => return if meta.file_type().is_file() { BrowserExt::Present(ext) } else { BrowserExt::Refused },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return BrowserExt::Refused,
+    }
+    let Some(parent) = ext.parent() else { return BrowserExt::Refused };
+    let Some(name) = ext.file_name().and_then(|name| name.to_str()) else { return BrowserExt::Refused };
+    let wanted = name.nfc().collect::<String>().to_lowercase();
+    let Ok(entries) = std::fs::read_dir(parent) else { return BrowserExt::Refused };
+    let mut found = None;
+    for entry in entries {
+        let Ok(entry) = entry else { return BrowserExt::Refused };
+        if entry.file_name().to_str().is_some_and(|name| name.nfc().collect::<String>().to_lowercase() == wanted) {
+            if found.is_some() { return BrowserExt::Refused; }
+            found = Some(entry.path());
+        }
+    }
+    let Some(path) = found else { return BrowserExt::Missing };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => BrowserExt::Present(path),
+        _ => BrowserExt::Refused,
+    }
 }
 
 fn read_browser_ext(path: &Path, remaining: &mut u64) -> Option<rbl_anlz::Anlz> {
@@ -1286,7 +1669,19 @@ fn one_library_cues(mount: &Path) -> HashMap<u32, Vec<rbl_index::Cue>> {
 }
 
 /// A stick track's row id with what its library names beside the audio.
-fn assets_of(mount: &Path, track: &device::Track) -> (String, DeviceAssets) {
+/// Resolve the exact loaded Devices row, rather than the last library
+/// browsed for an audio path shared by two databases.
+pub(crate) fn grid_assets(source: &DeviceTrackSourceDto, track: &str) -> AppResult<DeviceAssets> {
+    let mount = connected(&source.path)?;
+    let format = format_from(&source.format)?;
+    let row = device::read_grid_track(&mount, format, source.track_id).map_err(|e| device_error(&e))?;
+    if rbl_index::folder::loose_id(&audio_path(&mount, &row.path)) != track {
+        return Err(AppError::new(ErrorKind::Malformed, "That device row no longer names the loaded audio. Reload it from the device."));
+    }
+    Ok(assets_of(&mount, format, &row).1)
+}
+
+fn assets_of(mount: &Path, format: Format, track: &device::Track) -> (String, DeviceAssets) {
     (
         rbl_index::folder::loose_id(&audio_path(mount, &track.path)),
         DeviceAssets {
@@ -1294,6 +1689,7 @@ fn assets_of(mount: &Path, track: &device::Track) -> (String, DeviceAssets) {
             audio: track.path.clone(),
             analysis: track.analysis_path.clone(),
             artwork: track.artwork_path.clone(),
+            library: Some((format, track.id)),
         },
     )
 }
@@ -1305,7 +1701,57 @@ pub fn fetch_rows(view: &DeviceView, offset: u32, len: u32) -> AppResult<Vec<Row
         return Err(AppError::new(ErrorKind::Malformed, "Too many rows requested at once.")
             .with_detail(format!("len {len} exceeds the {MAX_ROWS}-row cap")));
     }
-    Ok(view.window(offset as usize, len as usize).iter().map(row_dto).collect())
+    Ok(view.window(offset as usize, len as usize).iter().map(|row| {
+        let mut dto = row_dto(row);
+        if let Some((mount, format)) = &view.source {
+            dto.device_source = Some(DeviceTrackSourceDto {
+                path: mount.to_string_lossy().into_owned(),
+                format: format.clone(),
+                track_id: row.id,
+            });
+        }
+        dto
+    }).collect())
+}
+
+/// Cues from the exact on-stick row selected in the Devices tree. Explorer
+/// files never carry this source identity and retain the collection route.
+#[tauri::command]
+pub async fn device_track_cues(path: String, format: String, device_track_id: u32, track: String) -> AppResult<Vec<CueDto>> {
+    blocking("device_track_cues", move || {
+        const MEMORY_CSS: [&str; 8] = ["#E778F1", "#E33122", "#EBA44A", "#F4E458", "#66DD42", "#56BDF3", "#204FEF", "#8B1EEF"];
+        let mount = connected(&path)?;
+        let format = format_from(&format)?;
+        let library = device::read_without_recovery(&mount, format).map_err(|e| device_error(&e))?;
+        let Some(row) = library.track(device_track_id) else { return Ok(Vec::new()) };
+        if rbl_index::folder::loose_id(&audio_path(&mount, &row.path)) != track {
+            return Ok(Vec::new());
+        }
+        let assets = assets_of(&mount, format, row).1;
+        let Some(dat) = assets.analysis_dat() else { return Ok(Vec::new()) };
+        let ext = rbl_anlz::sibling(Path::new(&row.analysis_path), "EXT");
+        let ext = ext.to_str().and_then(|relative| DeviceAssets::on_stick(&mount, relative));
+        let cue_file = ext.as_deref().unwrap_or(&dat);
+        let analysis = rbl_anlz::Anlz::read(cue_file).map_err(|e| AppError::new(ErrorKind::Internal, "The device cues could not be read.").with_detail(e.to_string()))?;
+        let entries = if ext.is_some() { analysis.cue_entries() } else { analysis.legacy_cue_entries() };
+        Ok(entries.into_iter().map(|cue| {
+            let memory = cue.hot_cue == 0;
+            let colour = if memory {
+                rbl_anlz::cues::memory_colour_of_row(cue.color_id)
+                    .and_then(|index| MEMORY_CSS.get(usize::from(index)).map(|css| (*css).to_owned()))
+            } else { crate::dto::cue_colour_css(cue.library_color_table_index()) };
+            CueDto {
+                comment: cue.comment.unwrap_or_default(),
+                id: String::new(), // On-stick cues have no collection djmdCue ID.
+                position_ms: cue.time_ms,
+                out_ms: if cue.kind == 2 { cue.loop_time_ms } else { 0 },
+                letter: if (1..=16).contains(&cue.hot_cue) { char::from_u32(u32::from(b'A') + cue.hot_cue - 1).map(|c| c.to_string()).unwrap_or_default() } else { String::new() },
+                memory,
+                active_loop: cue.active_loop,
+                colour,
+            }
+        }).collect())
+    }).await
 }
 
 /// The row ids between two positions of a device view, for a shift-click.
@@ -1336,13 +1782,15 @@ fn row_dto(row: &DeviceRow) -> RowDto {
         analysed: u8::from(row.analysed),
         date_added: row.date_added.clone(),
         release_date: String::new(),
+        date_labels: std::collections::BTreeMap::new(),
         hot_cues: hot.into_iter().map(|(_, cue)| cue).collect(),
         memory_cues: memory.iter().map(|cue| cue.position_ms).collect(),
         memory_cue_colours,
         artwork_hue: 0,
         has_artwork: row.has_artwork,
         file_name: row.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        extra: None,
+        extra: Some(serde_json::Map::from_iter([("color".to_owned(), serde_json::json!(row.color))])),
+        device_source: None,
         // A stick's own row: its file is on the stick, not a collection
         // file that rekordbox could mark missing.
         missing: false,
@@ -1378,7 +1826,7 @@ mod tests {
         let path = root.to_str().unwrap().to_owned();
         let id = playlist.id.to_string();
         let row = rbl_index::folder::loose_id(&wav);
-        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()]));
+        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None));
         assert_eq!(add().unwrap().changed, 1);
         let legacy = device::read(root, Format::DeviceLibrary).unwrap();
         let one = device::read(root, Format::OneLibrary).unwrap();
@@ -1404,6 +1852,31 @@ mod tests {
         assert_eq!(device::read(root, Format::OneLibrary).unwrap(), one);
         assert_eq!(std::fs::read(&wav).unwrap(), audio);
         assert_eq!(collection_count(), before_collection);
+    }
+
+    #[test]
+    fn loose_wav_r1_option_defaults_off_and_enables_additional_library() {
+        for enabled in [None, Some(true)] {
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path();
+            rbl_export::export(root, &[], &[rbl_export::SourcePlaylist {
+                id: 1, name: "Generated R1 test".into(), ..Default::default()
+            }]).unwrap();
+            let playlist = device::read(root, Format::DeviceLibrary).unwrap().nodes[0].id;
+            let wav = root.join("generated.wav");
+            write_test_wav(&wav);
+            let before = std::fs::read(&wav).unwrap();
+            let result = tauri::async_runtime::block_on(device_playlist_add_files(
+                root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
+                vec![rbl_index::folder::loose_id(&wav)], enabled,
+            )).unwrap();
+            assert_eq!(result.changed, 1);
+            for name in rbl_export::cbm::FILES {
+                assert_eq!(root.join("PIONEER/DBH").join(name).exists(), enabled.unwrap_or(false));
+            }
+            assert_eq!(std::fs::read(&wav).unwrap(), before);
+            assert!(rbl_export::verify(root).unwrap().is_ok());
+        }
     }
 
     fn write_test_wav(path: &Path) {
@@ -1467,6 +1940,68 @@ mod tests {
         assert_eq!(found[0].tracks, 3);
     }
 
+    #[test]
+    fn outward_drag_uses_a_device_rows_guarded_audio_path() {
+        let root = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(&root.path().join("collection"), rbl_db::fixture::Shape {
+            tracks: 1, playlists: 0, history_sessions: 0, ..Default::default()
+        }).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        let collection_file = root.path().join("collection.wav");
+        std::fs::write(&collection_file, b"collection source").unwrap();
+        db.connection().execute("UPDATE djmdContent SET FolderPath = ?1", [collection_file.to_str().unwrap()]).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(root.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        let mount = root.path().join("device");
+        std::fs::create_dir_all(mount.join("Contents")).unwrap();
+        let original = mount.join("Contents/MiXeD.wav");
+        let variant = mount.join("Contents/mixed.wav");
+        let held = mount.join("Contents/held");
+        let loose = root.path().join("loose.wav");
+        std::fs::write(&loose, b"loose source").unwrap();
+        let collection = rbl_db::fixture::track_id(0);
+        let track = device::Track { id: 42, path: "/Contents/MiXeD.wav".into(), ..Default::default() };
+        let row = row_dto(&device_row(&mount, &track, 0));
+        assert_eq!(row.id, rbl_index::folder::loose_id(&original));
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            std::fs::write(&original, b"device source").unwrap();
+            state.remember_device_assets(&mount, [assets_of(&mount, format, &track)]);
+            let selection = vec![collection.clone(), rbl_index::folder::loose_id(&loose), row.id.clone(), row.id.clone()];
+            let paths = crate::file_drag::track_paths(&state, &selection).unwrap();
+            assert_eq!(paths.len(), 3, "device and ordinary sources retain selection deduplication");
+            assert_eq!(paths[0], collection_file);
+            assert_eq!(paths[1], loose);
+            assert_eq!(std::fs::read(&paths[2]).unwrap(), b"device source");
+            std::fs::rename(&original, &held).unwrap();
+            std::fs::rename(&held, &variant).unwrap();
+            let case_sensitive = !original.exists();
+            let paths = crate::file_drag::track_paths(&state, &selection).unwrap();
+            assert_eq!(std::fs::read(&paths[2]).unwrap(), b"device source");
+            if case_sensitive {
+                assert_eq!(paths[2], variant, "the native drag receives the actual filename");
+                let other = mount.join("Contents/MIXED.wav");
+                std::fs::write(&other, b"ambiguous").unwrap();
+                assert!(crate::file_drag::track_paths(&state, &selection).is_err(), "the whole selection refuses ambiguous device paths");
+                std::fs::remove_file(&other).unwrap();
+            }
+            std::fs::remove_file(&variant).unwrap();
+            assert!(crate::file_drag::track_paths(&state, &selection).is_err(), "a missing device file refuses the whole drag");
+            #[cfg(unix)]
+            {
+                // The raw ID is a real file through a link, but a registered
+                // device source must keep the device resolver's containment.
+                std::os::unix::fs::symlink(&loose, &original).unwrap();
+                assert!(crate::file_drag::track_paths(&state, &selection).is_err(), "a linked device file must not fall back to the raw ID");
+                std::fs::remove_file(&original).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(&loose).unwrap(), b"loose source");
+        assert_eq!(std::fs::read(&collection_file).unwrap(), b"collection source");
+        let unready = AppState::with_backups(root.path().join("unready-backups"));
+        assert!(crate::file_drag::track_paths(&unready, &[rbl_index::folder::loose_id(&loose)]).is_err(), "loose IDs still require the existing library readiness policy");
+    }
+
     /// Overwrites one of the stick's databases with bytes neither reader
     /// takes, as a damaged or half-written file would be.
     fn damage(mount: &Path, format: Format) {
@@ -1504,6 +2039,21 @@ mod tests {
         std::fs::create_dir_all(dest.path().join(".PIONEER/rekordbox")).unwrap();
         std::fs::copy(dest.path().join("PIONEER/rekordbox/export.pdb"), dest.path().join(".PIONEER/rekordbox/export.pdb")).unwrap();
         assert!(readable_libraries(dest.path()).is_empty());
+    }
+
+    #[test]
+    fn conflicting_library_roots_report_the_reason_without_changing_any_file() {
+        let (_src, dest) = stick();
+        std::fs::create_dir_all(dest.path().join(".PIONEER/rekordbox")).unwrap();
+        std::fs::copy(dest.path().join("PIONEER/rekordbox/export.pdb"), dest.path().join(".PIONEER/rekordbox/export.pdb")).unwrap();
+        let snapshot = || files_under(dest.path()).into_iter().map(|name| {
+            let bytes = std::fs::read(dest.path().join(&name)).unwrap();
+            (name, bytes)
+        }).collect::<std::collections::BTreeMap<_, _>>();
+        let before = snapshot();
+        let error = tauri::async_runtime::block_on(device_libraries(dest.path().to_string_lossy().into_owned())).unwrap_err();
+        assert_eq!(error.message, "Both PIONEER and .PIONEER contain libraries. Reconcile them before syncing.");
+        assert_eq!(snapshot(), before);
     }
 
     #[test]
@@ -1917,6 +2467,326 @@ mod tests {
     }
 
     #[test]
+    fn issue_608_fixture_cues_exist_but_device_and_explorer_file_ids_miss_collection_lookup() {
+        use tauri::Manager;
+
+        let rig = rig_with(analysed_on_the_stick);
+        let collection = state_over(&rig);
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(collection));
+        let state = app.state::<Arc<AppState>>();
+        let index = state.library().unwrap();
+        let collection_id = rbl_db::fixture::track_id(0);
+        assert!(index.row_of(&collection_id).is_some());
+        let collection_path = PathBuf::from(index.audio_path_of(&collection_id).unwrap());
+        let spec = rbl_index::ViewSpec {
+            source: rbl_index::TrackSource::Collection,
+            sort: rbl_index::SortColumn::TrackNo,
+            descending: false,
+            query: String::new(),
+            filter: rbl_index::TrackFilter::default(),
+        };
+        let matched = index.open_folder(vec![("collection.wav".into(), collection_path)], &spec);
+        assert!(
+            matches!(
+                matched.window(0, 1),
+                [rbl_index::folder::FolderEntry::Track(_)]
+            ),
+            "Explorer returns a numeric collection row when its path matches the library"
+        );
+
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let usb = device::read(rig.stick.path(), format).unwrap();
+            let track = usb.tracks.iter().find(|t| t.title == "Track 0").unwrap();
+            let row = row_dto(&device_row(rig.stick.path(), track, 0));
+            let view = DeviceView::open(vec![device_row(rig.stick.path(), track, 0)], &spec, rbl_index::SearchField::All)
+                .with_source(rig.stick.path().to_path_buf(), format_name(format).to_owned());
+            let fetched = fetch_rows(&view, 0, 1).unwrap();
+            let provenance = fetched[0].device_source.as_ref().unwrap();
+            assert_eq!(provenance.format, format_name(format));
+            assert_eq!(provenance.track_id, track.id);
+            assert_eq!(provenance.path, rig.stick.path().to_string_lossy().as_ref());
+            let audio = audio_path(rig.stick.path(), &track.path);
+            let dat =
+                rbl_anlz::Anlz::read(&audio_path(rig.stick.path(), &track.analysis_path)).unwrap();
+            let ext = rbl_anlz::Anlz::read(&rbl_anlz::sibling(
+                &audio_path(rig.stick.path(), &track.analysis_path),
+                "EXT",
+            ))
+            .unwrap();
+            assert!(audio.is_file() && dat.section(b"PCOB").is_some());
+            assert_eq!(
+                ext.cue_entries().len(),
+                2,
+                "{format:?}: USB has a hot and memory cue"
+            );
+            assert_eq!(row.id, rbl_index::folder::loose_id(&audio));
+            assert!(
+                index.row_of(&row.id).is_none(),
+                "{format:?}: device ID does not name a collection row"
+            );
+            assert!(
+                tauri::async_runtime::block_on(crate::commands::track_cues(
+                    state.clone(),
+                    row.id.clone()
+                ))
+                .unwrap()
+                .is_empty(),
+                "{format:?}: current command does not read USB cues"
+            );
+
+            let cues = tauri::async_runtime::block_on(device_track_cues(
+                rig.stick.path().to_string_lossy().into_owned(),
+                format_name(format).to_owned(),
+                track.id,
+                row.id.clone(),
+            )).unwrap();
+            assert_eq!(cues.len(), 2, "{format:?}: read both on-stick cues");
+            assert!(cues.iter().any(|cue| cue.letter == "A" && cue.position_ms == 25 && !cue.memory && cue.id.is_empty()));
+            assert!(cues.iter().any(|cue| cue.memory && !cue.active_loop && cue.position_ms == 494 && cue.out_ms == 2369 && cue.id.is_empty()));
+            assert!(tauri::async_runtime::block_on(device_track_cues(
+                rig.stick.path().to_string_lossy().into_owned(),
+                format_name(format).to_owned(),
+                track.id,
+                "file:/run/media/tester/other.wav".to_owned(),
+            )).unwrap().is_empty());
+
+            let folder = index.open_folder(vec![("t0.wav".into(), audio)], &spec);
+            assert!(
+                matches!(
+                    folder.window(0, 1),
+                    [rbl_index::folder::FolderEntry::File(_)]
+                ),
+                "{format:?}: unmatched Explorer file has the same file: namespace"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_608_cue_read_refuses_pending_export_without_changing_stick() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let selected: Vec<_> = [Format::DeviceLibrary, Format::OneLibrary]
+            .into_iter()
+            .map(|format| {
+                let library = device::read(mount, format).unwrap();
+                let track = library.tracks.iter().find(|t| t.title == "Track 0").unwrap();
+                (format, track.id, assets_of(mount, format, track).0)
+            })
+            .collect();
+
+        // A staged replacement is a real interrupted publication, not just
+        // an empty marker. Recovery would publish it and remove this journal.
+        let manifest = "PIONEER/rbxport/manifest.json";
+        let journal = mount.join(".rbxport-publication");
+        let staged = journal.join(manifest);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"staged replacement").unwrap();
+        std::fs::write(
+            journal.join("publication.json"),
+            serde_json::to_vec(&serde_json::json!([
+                {"path": manifest, "present": true, "had_target": true, "exact": true}
+            ])).unwrap(),
+        ).unwrap();
+        let before = contents_under(mount);
+
+        for (format, id, track) in selected {
+            let error = tauri::async_runtime::block_on(device_track_cues(
+                mount.to_string_lossy().into_owned(),
+                format_name(format).to_owned(),
+                id,
+                track,
+            )).unwrap_err();
+            assert!(error.message.contains("interrupted export"), "{format:?}: {error}");
+            assert_eq!(contents_under(mount), before, "{format:?}: cue read changed the stick");
+        }
+    }
+
+    #[test]
+    fn issue_608_dat_only_cues_map_for_both_device_databases() {
+        let rig = rig_with(|i, track| {
+            analysed_on_the_stick(i, track);
+            if i == 0 {
+                let loop_cue = &mut track.cues.as_mut().unwrap()[1];
+                loop_cue.kind = 4;
+                loop_cue.active_loop = true;
+            }
+        });
+        let mount = rig.stick.path();
+        let first = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = first.tracks.iter().find(|t| t.title == "Track 0").unwrap();
+        let dat_path = audio_path(mount, &track.analysis_path);
+        let ext_path = rbl_anlz::sibling(&dat_path, "EXT");
+        std::fs::remove_file(&ext_path).unwrap();
+        assert!(!ext_path.exists(), "fixture has no EXT cue source");
+        let dat = rbl_anlz::Anlz::read(&dat_path).unwrap();
+        assert_eq!(dat.legacy_cue_entries().len(), 2, "DAT has hot and memory PCPT cues");
+
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let library = device::read(mount, format).unwrap();
+            let track = library.tracks.iter().find(|t| t.title == "Track 0").unwrap();
+            let row = row_dto(&device_row(mount, track, 0));
+            let cues = tauri::async_runtime::block_on(device_track_cues(
+                mount.to_string_lossy().into_owned(),
+                format_name(format).to_owned(),
+                track.id,
+                row.id,
+            )).unwrap();
+            assert_eq!(cues.len(), 2, "{format:?}: DAT-only cue count");
+            assert!(cues.iter().any(|cue| cue.letter == "A" && !cue.memory && !cue.active_loop && cue.position_ms == 25 && cue.out_ms == 0 && cue.id.is_empty() && cue.colour.is_none()), "{format:?}: hot A mapping");
+            assert!(cues.iter().any(|cue| cue.letter.is_empty() && cue.memory && cue.active_loop && cue.position_ms == 494 && cue.out_ms == 2369 && cue.id.is_empty() && cue.colour.is_none()), "{format:?}: active memory loop mapping");
+        }
+    }
+
+    #[test]
+    fn dat_only_browser_cues_match_the_existing_loaded_route_without_writes() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let legacy = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = legacy.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+        let dat = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap();
+        std::fs::remove_file(dat.with_extension("EXT")).unwrap();
+        assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().legacy_cue_entries().len(), 2);
+        let before = contents_under(mount);
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let library = device::read(mount, format).unwrap();
+            let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+            let mut row = device_row(mount, track, 0);
+            let loaded = tauri::async_runtime::block_on(device_track_cues(
+                mount.to_string_lossy().into_owned(), format_name(format).into(), track.id,
+                rbl_index::folder::loose_id(&row.path),
+            )).unwrap();
+            assert_eq!(loaded.len(), 2, "{format:?}: existing loaded route reads DAT");
+            let one_cues = if format == Format::OneLibrary { one_library_cues(mount) } else { HashMap::new() };
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            row.cues = device_cues(mount, track, format, &one_cues, &mut remaining).into();
+            let view = DeviceView::open(vec![row], &rbl_index::ViewSpec {
+                source: rbl_index::TrackSource::Collection, sort: rbl_index::SortColumn::TrackNo,
+                descending: false, query: String::new(), filter: rbl_index::TrackFilter::default(),
+            }, rbl_index::SearchField::All);
+            let fetched = fetch_rows(&view, 0, 1).unwrap();
+            assert_eq!(fetched[0].hot_cues.iter().map(|cue| (cue.0, cue.1)).collect::<Vec<_>>(), [('A', 25)], "{format:?}: browser hot cue");
+            assert_eq!(fetched[0].memory_cues, [494], "{format:?}: browser memory loop");
+            if format == Format::DeviceLibrary {
+                assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - std::fs::metadata(&dat).unwrap().len());
+            }
+        }
+        assert_eq!(contents_under(mount), before, "browsing and loading leave device bytes unchanged");
+    }
+
+    #[test]
+    fn browser_ext_sibling_resolves_only_unique_plain_case_variants() {
+        let root = tempfile::tempdir().unwrap();
+        let dat = root.path().join("ANLZ0000.DAT");
+        std::fs::write(&dat, b"fixture DAT").unwrap();
+        assert_eq!(browser_ext_sibling(&dat), BrowserExt::Missing);
+        let exact = dat.with_extension("EXT");
+        std::fs::write(&exact, b"exact sibling").unwrap();
+        assert_eq!(browser_ext_sibling(&dat), BrowserExt::Present(exact.clone()));
+        let lower = dat.with_file_name("anlz0000.ext");
+        std::fs::rename(&exact, &lower).unwrap();
+        let BrowserExt::Present(found) = browser_ext_sibling(&dat) else { panic!("unique case variant was not resolved") };
+        assert_eq!(std::fs::read(found).unwrap(), b"exact sibling");
+        // Case-insensitive hosts answer the exact spelling already. A
+        // case-sensitive host must refuse two non-exact folded matches.
+        if std::fs::symlink_metadata(&exact).is_err() {
+            let other = dat.with_file_name("Anlz0000.Ext");
+            std::fs::write(&other, b"ambiguous sibling").unwrap();
+            assert_eq!(browser_ext_sibling(&dat), BrowserExt::Refused);
+            std::fs::remove_file(other).unwrap();
+        }
+        std::fs::remove_file(lower).unwrap();
+        std::fs::create_dir(&exact).unwrap();
+        assert_eq!(browser_ext_sibling(&dat), BrowserExt::Refused);
+    }
+
+    #[test]
+    fn dat_only_browser_reads_respect_file_and_shared_view_limits() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let library = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+        let dat = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap();
+        std::fs::remove_file(dat.with_extension("EXT")).unwrap();
+        let size = std::fs::metadata(&dat).unwrap().len();
+        for limit in [0, size - 1] {
+            let mut remaining = limit;
+            assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
+            assert_eq!(remaining, limit, "over-budget DAT is not read");
+        }
+        let mut remaining = size * 2;
+        for _ in 0..2 {
+            assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).len(), 2);
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
+        let mut oversized = rbl_anlz::Anlz::read(&dat).unwrap();
+        oversized.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; usize::try_from(MAX_BROWSER_EXT_BYTES).unwrap()]));
+        std::fs::write(&dat, oversized.to_bytes()).unwrap();
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
+        assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES, "oversized DAT is not read");
+    }
+
+    #[test]
+    fn dat_browser_fallback_never_overrides_a_present_ext() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let library = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+        let dat = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap();
+        let ext = dat.with_extension("EXT");
+        let empty = rbl_anlz::AnlzBuilder::new().finish();
+        for bytes in [empty.as_slice(), b"invalid present EXT"] {
+            std::fs::write(&ext, bytes).unwrap();
+            let before = contents_under(mount);
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
+            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - bytes.len() as u64);
+            assert_eq!(contents_under(mount), before);
+        }
+        std::fs::write(&ext, empty).unwrap();
+        let lower = ext.with_file_name("anlz0000.ext");
+        std::fs::rename(&ext, &lower).unwrap();
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "case-variant empty EXT remains authoritative");
+        std::fs::remove_file(&lower).unwrap();
+        std::fs::create_dir(&ext).unwrap();
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "present non-file EXT is not absence");
+        std::fs::remove_dir(&ext).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&ext, rbl_anlz::AnlzBuilder::new().finish()).unwrap();
+            std::fs::set_permissions(&ext, std::fs::Permissions::from_mode(0o0)).unwrap();
+            // Privileged runners can still read a mode-000 file. Match the
+            // actual access result rather than assuming the runner's UID.
+            let denied = std::fs::File::open(&ext).is_err();
+            let length = std::fs::metadata(&ext).unwrap().len();
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            let unreadable = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining);
+            std::fs::set_permissions(&ext, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(unreadable, [] as [rbl_index::Cue; 0], "present EXT is not absence");
+            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - if denied { 0 } else { length });
+            std::fs::remove_file(&ext).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("ANLZ0000.EXT");
+            std::fs::write(&target, rbl_anlz::Anlz::read(&dat).unwrap().to_bytes()).unwrap();
+            for link in [&ext, &lower] {
+                std::os::unix::fs::symlink(&target, link).unwrap();
+                let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+                assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "outside EXT link is not absence");
+                assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES);
+                std::fs::remove_file(link).unwrap();
+            }
+            std::os::unix::fs::symlink(outside.path().join("missing"), &ext).unwrap();
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "dangling EXT is present");
+        }
+    }
+
+    #[test]
     fn a_copied_track_brings_the_sticks_bpm_key_waveform_grid_and_cues() {
         // #568: the copy came in as a bare file, its BPM, waveform, cues and
         // key lost. rekordbox gives each track it copies the device's row,
@@ -2215,7 +3085,7 @@ mod tests {
         for format in [Format::DeviceLibrary, Format::OneLibrary] {
             let library = device::read(mount, format).unwrap();
             let state = Arc::new(AppState::new());
-            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, t)));
+            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, format, t)));
             let rows: Vec<RowDto> = library.tracks.iter().enumerate().map(|(at, t)| row_dto(&device_row(mount, t, at))).collect();
             let (full, bare) = (rows.iter().find(|r| r.title == "Track 1").unwrap(), rows.iter().find(|r| r.title == "Track 2").unwrap());
             assert_eq!((full.analysed, full.has_artwork), (1, true), "{format:?}");
@@ -2254,7 +3124,11 @@ mod tests {
                 rbl_export::SourceTrack { id: u64::from(i), source_path: path, title: format!("Track {i}"), ..Default::default() }
             })
             .collect();
-        tracks[0].analysis = vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/t1.mp3").finish())];
+        tracks[0].analysis = vec![
+            ("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/t1.mp3").finish()),
+            ("EXT".into(), rbl_anlz::AnlzBuilder::new().path("/t1.mp3").cue_lists(true).finish()),
+        ];
+        tracks[0].cues = Some(vec![rbl_anlz::cues::ExportCue { kind: 1, time_ms: 25, ..Default::default() }]);
         tracks[0].artwork = Some(image);
         rbl_export::export(dest.path(), &tracks, &[]).unwrap();
         let mount = dest.path();
@@ -2272,11 +3146,18 @@ mod tests {
             }
         }
 
+        // Keep the database's `.EXT` spelling while the file uses lower case.
+        let first = device::read(mount, Format::DeviceLibrary).unwrap();
+        let analysis = &first.tracks[0].analysis_path;
+        let actual_dat = DeviceAssets::on_stick(mount, analysis).unwrap();
+        let actual_ext = rbl_anlz::sibling(&actual_dat, "EXT");
+        std::fs::rename(&actual_ext, actual_ext.with_extension("ext")).unwrap();
+
         for format in [Format::DeviceLibrary, Format::OneLibrary] {
             let library = device::read(mount, format).unwrap();
             assert!(library.tracks.iter().all(|t| t.path.starts_with("/Contents/")), "{:?}", library.tracks);
             let state = AppState::new();
-            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, t)));
+            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, format, t)));
             let rows: Vec<RowDto> = library.tracks.iter().enumerate().map(|(at, t)| row_dto(&device_row(mount, t, at))).collect();
             for (row, track) in rows.iter().zip(&library.tracks) {
                 let spelled = mount.join(track.path.trim_start_matches('/'));
@@ -2287,6 +3168,11 @@ mod tests {
             let full = state.device_assets(&rows[0].id).unwrap();
             assert!(full.analysis_dat().is_some_and(|dat| dat.is_file()), "{format:?}: {full:?}");
             assert!(full.artwork_file().is_some_and(|art| art.is_file()), "{format:?}: {full:?}");
+            let cues = tauri::async_runtime::block_on(device_track_cues(
+                mount.to_string_lossy().into_owned(), format_name(format).to_owned(),
+                library.tracks[0].id, rows[0].id.clone(),
+            )).unwrap();
+            assert!(cues.iter().any(|cue| cue.letter == "A" && cue.position_ms == 25), "{format:?}: cue read resolves case-spelled EXT");
             assert_eq!(track_ids(mount, format, &[rows[1].id.clone()]).unwrap(), vec![library.tracks[1].id], "{format:?}");
         }
         // Anything that is not a stick's track is handed back as it came.
@@ -2328,26 +3214,78 @@ mod tests {
             ..Default::default()
         };
         rbl_export::export(dest.path(), &[track], &[]).unwrap();
+        // USB export replaces the collection's two PWV4 summary fields;
+        // height and RGB are still the source bytes read back by the deck.
+        let mut device_pwv4 = pwv4.clone();
+        for column in device_pwv4.chunks_exact_mut(6) {
+            column[1] = 255;
+            column[2] = 127;
+        }
         let mount = dest.path();
 
         for format in [Format::DeviceLibrary, Format::OneLibrary] {
             let library = device::read(mount, format).unwrap();
             let state = Arc::new(AppState::new());
-            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, t)));
+            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, format, t)));
             let row = row_dto(&device_row(mount, &library.tracks[0], 0));
             assert_eq!(row.analysed, 1, "{format:?}: the deck draws only an analysed row's waveform");
-            let dat = state.device_assets(&row.id).unwrap().analysis_dat().unwrap();
+            let assets = state.device_assets(&row.id).unwrap();
+            let dat = assets.analysis_dat().unwrap();
             // Each palette's pair, as `waveformKindOf` names them.
             for (kind, want) in [
                 ("bands", &pwv6),
                 ("bandsDetail", &pwv7),
-                ("colour", &pwv4),
+                ("colour", &device_pwv4),
                 ("colourDetail", &pwv5),
                 ("mono", &pwav),
                 ("monoDetail", &pwv3),
             ] {
                 assert_eq!(&crate::commands::waveform_of(&dat, kind, None, None), want, "{format:?} {kind}");
+                assert_eq!(&crate::commands::device_waveform_of(&assets, kind, None, None), want, "{format:?} {kind}");
             }
+            for (extension, mixed, kinds) in [
+                ("EXT", "eXt", vec![("colour", &device_pwv4, 6), ("colourDetail", &pwv5, 2), ("monoDetail", &pwv3, 1)]),
+                ("2EX", "2eX", vec![("bands", &pwv6, 3), ("bandsDetail", &pwv7, 3)]),
+            ] {
+                let exact = dat.with_extension(extension);
+                let variant = dat.with_extension(mixed);
+                let held = dat.with_extension("held");
+                // Two-step rename also changes spelling on case-insensitive hosts.
+                std::fs::rename(&exact, &held).unwrap();
+                std::fs::rename(&held, &variant).unwrap();
+                let case_sensitive = !exact.exists();
+                for (kind, want, stride) in &kinds {
+                    assert_eq!(&crate::commands::device_waveform_of(&assets, kind, None, None), *want, "{format:?} mixed {kind}");
+                    assert_eq!(&crate::commands::device_waveform_of(&assets, kind, Some(2), Some(3)), &want[2 * stride..5 * stride], "{format:?} window {kind}");
+                    if case_sensitive {
+                        assert!(crate::commands::waveform_of(&dat, kind, None, None).is_empty(), "unchanged collection route stays exact-spelled");
+                    }
+                }
+                if case_sensitive {
+                    let second = dat.with_extension(extension.to_lowercase());
+                    std::fs::copy(&variant, &second).unwrap();
+                    for (kind, _, _) in &kinds {
+                        assert!(crate::commands::device_waveform_of(&assets, kind, None, None).is_empty(), "ambiguous {kind}");
+                    }
+                    // An exact name is authoritative even beside ambiguous variants.
+                    std::fs::write(&exact, rbl_anlz::AnlzBuilder::new().path("/empty").finish()).unwrap();
+                    for (kind, _, _) in &kinds {
+                        assert!(crate::commands::device_waveform_of(&assets, kind, None, None).is_empty(), "exact empty {kind} must not fall back");
+                    }
+                    std::fs::remove_file(&exact).unwrap();
+                    std::fs::remove_file(&second).unwrap();
+                }
+                std::fs::rename(&variant, &held).unwrap();
+                for (kind, _, _) in &kinds {
+                    assert!(crate::commands::device_waveform_of(&assets, kind, None, None).is_empty(), "missing {kind}");
+                }
+                assert_eq!(crate::commands::device_waveform_of(&assets, "mono", None, None), pwav, "missing companion preserves DAT preview");
+                std::fs::rename(&held, &exact).unwrap();
+            }
+            let held_dat = dat.with_extension("held-dat");
+            std::fs::rename(&dat, &held_dat).unwrap();
+            assert!(crate::commands::device_waveform_of(&assets, "colour", None, None).is_empty(), "DAT remains required");
+            std::fs::rename(&held_dat, &dat).unwrap();
         }
     }
 
@@ -2373,12 +3311,19 @@ mod tests {
             ..Default::default()
         };
         rbl_export::export(dest.path(), &[track], &[]).unwrap();
+        // USB export replaces the collection's two PWV4 summary fields;
+        // height and RGB are still the source bytes read back by the deck.
+        let mut device_pwv4 = pwv4.clone();
+        for column in device_pwv4.chunks_exact_mut(6) {
+            column[1] = 255;
+            column[2] = 127;
+        }
         let mount = dest.path();
 
         for format in [Format::DeviceLibrary, Format::OneLibrary] {
             let library = device::read(mount, format).unwrap();
             let state = Arc::new(AppState::new());
-            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, t)));
+            state.remember_device_assets(mount, library.tracks.iter().map(|t| assets_of(mount, format, t)));
             let row = row_dto(&device_row(mount, &library.tracks[0], 0));
             assert_eq!(row.analysed, 1, "{format:?}");
             let dat = state.device_assets(&row.id).unwrap().analysis_dat().unwrap();
@@ -2387,7 +3332,7 @@ mod tests {
                 assert!(crate::commands::waveform_of(&dat, kind, None, None).is_empty(), "{format:?} {kind}");
             }
             assert_eq!(crate::commands::waveform_of(&dat, "mono", None, None), pwav, "{format:?}");
-            assert_eq!(crate::commands::waveform_of(&dat, "colour", None, None), pwv4, "{format:?}");
+            assert_eq!(crate::commands::waveform_of(&dat, "colour", None, None), device_pwv4, "{format:?}");
         }
     }
 
@@ -2395,7 +3340,7 @@ mod tests {
     fn a_stick_path_that_climbs_out_is_not_read() {
         let stick = crate::test_stick::stick();
         std::fs::create_dir_all(stick.path().join("PIONEER")).unwrap();
-        let assets = DeviceAssets { mount: stick.path().join("PIONEER"), audio: String::new(), analysis: "/../outside.DAT".into(), artwork: "../x.jpg".into() };
+        let assets = DeviceAssets { mount: stick.path().join("PIONEER"), audio: String::new(), analysis: "/../outside.DAT".into(), artwork: "../x.jpg".into(), library: None };
         std::fs::write(stick.path().join("outside.DAT"), b"x").unwrap();
         assert_eq!((assets.analysis_dat(), assets.artwork_file()), (None, None));
     }
@@ -2412,6 +3357,7 @@ mod tests {
             audio: "/Contents/missing.mp3".into(),
             analysis: "/PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT".into(),
             artwork: "/PIONEER/Artwork/00001/a1.jpg".into(),
+            library: None,
         };
         assert_eq!((assets.audio_file(), assets.analysis_dat()), (None, None));
         assert_eq!(assets.artwork_file(), Some(stick.path().join("PIONEER/Artwork/00001/a1.jpg")));
@@ -2439,6 +3385,7 @@ mod tests {
             audio: "/Contents.mp3".into(),
             analysis: "/PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT".into(),
             artwork: "/PIONEER/Artwork/00001/a1.jpg".into(),
+            library: None,
         };
         assert_eq!((assets.audio_file(), assets.analysis_dat(), assets.artwork_file()), (None, None, None));
         // The case-insensitive fallback (#334) does not get round it either.
@@ -2449,7 +3396,7 @@ mod tests {
     #[test]
     fn a_reread_or_ejected_stick_forgets_its_earlier_tracks() {
         let (first, other) = (Path::new("/Volumes/STICK"), Path::new("/Volumes/OTHER"));
-        let at = |mount: &Path, analysis: &str| DeviceAssets { mount: mount.to_path_buf(), audio: String::new(), analysis: analysis.into(), artwork: String::new() };
+        let at = |mount: &Path, analysis: &str| DeviceAssets { mount: mount.to_path_buf(), audio: String::new(), analysis: analysis.into(), artwork: String::new(), library: None };
         let state = AppState::new();
         state.remember_device_assets(first, [("file:/Volumes/STICK/a.mp3".to_string(), at(first, "/a.DAT"))]);
         state.remember_device_assets(other, [("file:/Volumes/OTHER/o.mp3".to_string(), at(other, "/o.DAT"))]);
@@ -2485,6 +3432,97 @@ mod tests {
         assert!(fetch_rows(&view, 0, MAX_ROWS + 1).is_err());
     }
     #[test]
+    fn coincident_memory_point_created_after_loop_keeps_both_colours() {
+        coincident_memory_colours(true);
+    }
+
+    #[test]
+    fn coincident_memory_loop_created_after_point_keeps_both_colours() {
+        coincident_memory_colours(false);
+    }
+
+    fn coincident_memory_colours(loop_first: bool) {
+        let collection = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(collection.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let content = rbl_db::fixture::track_id(0);
+        let audio = collection.path().join("generated.wav");
+        let bytes = wav(441_000);
+        std::fs::write(&audio, &bytes).unwrap();
+        rbl_db::fixture::point_at_audio(&location, 0, &audio.to_string_lossy(), 10).unwrap();
+        let mut writer = rbl_db::write::Writer::open(location.clone(), collection.path().join("backups")).unwrap();
+        let relative = writer.analysis_data_path_for(&content).unwrap();
+        let dat = location.share_root.join(relative.trim_start_matches('/'));
+        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+        let analysis = rbl_anlz::AnlzBuilder::new().path(&audio.to_string_lossy()).finish();
+        for extension in ["DAT", "EXT"] { std::fs::write(dat.with_extension(extension), &analysis).unwrap(); }
+        writer.set_analysis(&content, &rbl_db::write::AnalysisWrite {
+            bpm_x100: 12_800, key: None, analysis_path: &relative, length_sec: Some(10),
+        }).unwrap();
+        // Normal memory additions distinguish a point from a loop at the
+        // same start. Use actual collection writes and normal export extras.
+        for is_loop in [loop_first, !loop_first] {
+            let cue = if is_loop { writer.add_loop(&content, 0, 3_000, 5_000, 0).unwrap() }
+                else { writer.add_cue(&content, 0, 3_000).unwrap() };
+            writer.set_cue_colour(&cue, Some(if is_loop { 2 } else { 1 })).unwrap();
+        }
+        drop(writer);
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(collection.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location.clone());
+        let library = state.library().unwrap();
+        let selection = crate::commands::ExportSelection::from_playlists_and_tracks(
+            &state, &library, &state.share_root(), &[], &[content.parse().unwrap()], false).unwrap();
+        assert_eq!(selection.tracks[0].cues.as_ref().unwrap().len(), 2);
+        let stick = tempfile::tempdir().unwrap();
+        assert!(rbl_export::export(stick.path(), &selection.tracks, &selection.playlists).unwrap().verified);
+        let before = contents_under(stick.path());
+        let master_before = std::fs::read(&location.master_db).unwrap();
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let device = device::read(stick.path(), format).unwrap();
+            let track = &device.tracks[0];
+            let sql = if format == Format::OneLibrary { one_library_cues(stick.path()) } else { HashMap::new() };
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            let cues = device_cues(stick.path(), track, format, &sql, &mut remaining);
+            let memory: Vec<_> = cues.iter().filter(|cue| cue.is_memory()).collect();
+            assert_eq!(memory.len(), 2, "{format:?}, loop_first={loop_first}");
+            let point = memory.iter().find(|cue| cue.out_ms <= cue.position_ms).unwrap();
+            let loop_cue = memory.iter().find(|cue| cue.out_ms > cue.position_ms).unwrap();
+            assert_eq!((point.position_ms, point.memory_colour), (3_000, Some(1)), "{format:?}, loop_first={loop_first}");
+            assert_eq!((loop_cue.position_ms, loop_cue.out_ms, loop_cue.memory_colour), (3_000, 5_000, Some(2)), "{format:?}, loop_first={loop_first}");
+        }
+        assert_eq!(contents_under(stick.path()), before);
+        let device = device::read(stick.path(), Format::OneLibrary).unwrap();
+        let track = &device.tracks[0];
+        let sql = one_library_cues(stick.path());
+        let ext = assets_of(stick.path(), Format::OneLibrary, track).1.analysis_dat().unwrap().with_extension("EXT");
+        for only in ["point", "loop", "wrong_loop_end"] {
+            let mut companion = rbl_anlz::Anlz::read(&ext).unwrap();
+            companion.sections.retain(|section| !section.is_cue_list());
+            let mut kept: Vec<_> = selection.tracks[0].cues.as_ref().unwrap().iter()
+                .filter(|cue| cue.loop_time_ms.is_some() == (only != "point")).cloned().collect();
+            if only == "wrong_loop_end" { kept[0].loop_time_ms = Some(6_000); }
+            companion.sections.extend(rbl_anlz::cues::sections(&kept, true));
+            std::fs::write(&ext, companion.to_bytes()).unwrap();
+            let edited = contents_under(stick.path());
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            let cues = device_cues(stick.path(), track, Format::OneLibrary, &sql, &mut remaining);
+            assert_eq!(cues.len(), 2, "SQL timing/identity remains authoritative: {only}");
+            for cue in cues {
+                let expected = if cue.out_ms > cue.position_ms {
+                    (only == "loop").then_some(2)
+                } else { (only == "point").then_some(1) };
+                assert_eq!(cue.position_ms, 3_000);
+                assert_eq!(cue.memory_colour, expected, "{only}, out={}", cue.out_ms);
+            }
+            assert_eq!(contents_under(stick.path()), edited);
+        }
+        assert_eq!(std::fs::read(&location.master_db).unwrap(), master_before);
+        assert_eq!(std::fs::read(audio).unwrap(), bytes);
+        for extension in ["DAT", "EXT"] { assert_eq!(std::fs::read(dat.with_extension(extension)).unwrap(), analysis); }
+    }
+
+    #[test]
     fn browsing_both_device_formats_reads_cues_without_changing_a_clean_stick() {
         let rig = rig_with(|index, track| {
             analysed_on_the_stick(index, track);
@@ -2514,7 +3552,7 @@ mod tests {
         let before = contents_under(mount);
         let probe = device::read(mount, Format::DeviceLibrary).unwrap();
         let probe_track = probe.tracks.iter().find(|track| track.title == "Track 0").unwrap();
-        let probe_ext = assets_of(mount, probe_track).1.analysis_dat().unwrap().with_extension("EXT");
+        let probe_ext = assets_of(mount, Format::DeviceLibrary, probe_track).1.analysis_dat().unwrap().with_extension("EXT");
         assert!(probe_ext.is_file(), "{}", probe_ext.display());
         assert_ne!(rbl_anlz::Anlz::read(&probe_ext).unwrap().cue_entries().len(), 0);
         #[cfg(unix)]
@@ -2533,7 +3571,7 @@ mod tests {
                 .enumerate()
                 .map(|(at, track)| {
                     let mut row = device_row(mount, track, at);
-                    row.cues = device_cues(mount, track, format, &one_cues, &mut remaining);
+                    row.cues = device_cues(mount, track, format, &one_cues, &mut remaining).into();
                     row
                 })
                 .collect();
@@ -2583,7 +3621,7 @@ mod tests {
             .iter()
             .find(|track| track.title == "Track 0")
             .unwrap();
-        let ext = assets_of(mount, track)
+        let ext = assets_of(mount, Format::DeviceLibrary, track)
             .1
             .analysis_dat()
             .unwrap()
@@ -2591,11 +3629,11 @@ mod tests {
         std::fs::write(&ext, b"malformed analysis").unwrap();
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
         let mut damaged = device_row(mount, track, 0);
-        damaged.cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining);
+        damaged.cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).into();
         assert!(row_dto(&damaged).hot_cues.is_empty());
         let one_cues = one_library_cues(mount);
         let mut still_in_database = device_row(mount, track, 0);
-        still_in_database.cues = device_cues(mount, track, Format::OneLibrary, &one_cues, &mut remaining);
+        still_in_database.cues = device_cues(mount, track, Format::OneLibrary, &one_cues, &mut remaining).into();
         assert_eq!(row_dto(&still_in_database).memory_cues, [3_000]);
         #[cfg(unix)]
         {
@@ -2605,7 +3643,7 @@ mod tests {
             std::fs::remove_file(&ext).unwrap();
             std::os::unix::fs::symlink(&target, &ext).unwrap();
             let mut linked = device_row(mount, track, 0);
-            linked.cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining);
+            linked.cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).into();
             assert!(row_dto(&linked).hot_cues.is_empty(), "analysis symlinks outside the stick are not followed");
         }
     }
@@ -2629,7 +3667,7 @@ mod tests {
         let mount = rig.stick.path();
         let library = device::read(mount, Format::DeviceLibrary).unwrap();
         let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
-        let ext = assets_of(mount, track).1.analysis_dat().unwrap().with_extension("EXT");
+        let ext = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap().with_extension("EXT");
         let mut analysis = rbl_anlz::Anlz::read(&ext).unwrap();
         analysis.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; usize::try_from(MAX_BROWSER_EXT_BYTES).unwrap()]));
         std::fs::write(&ext, analysis.to_bytes()).unwrap();
@@ -2641,7 +3679,7 @@ mod tests {
             let cues = device_cues(mount, track, format, &one_cues, &mut remaining);
             assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES, "oversized file should not be read");
             let mut row = device_row(mount, track, 0);
-            row.cues = cues;
+            row.cues = cues.into();
             let dto = row_dto(&row);
             if format == Format::DeviceLibrary {
                 assert!(dto.hot_cues.is_empty());
@@ -2653,8 +3691,170 @@ mod tests {
         assert_eq!(contents_under(mount), before, "browsing must not write to the stick");
         std::fs::remove_file(&ext).unwrap();
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
-        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).len(), 2, "absent EXT permits the bounded DAT fallback");
         assert_ne!(device_cues(mount, track, Format::OneLibrary, &one_library_cues(mount), &mut remaining), [] as [rbl_index::Cue; 0]);
+    }
+
+    #[test]
+    fn duplicate_device_library_occurrences_keep_browser_cues() {
+        duplicate_browser_cues(Format::DeviceLibrary);
+    }
+
+    #[test]
+    fn duplicate_onelibrary_occurrences_keep_browser_memory_colours() {
+        duplicate_browser_cues(Format::OneLibrary);
+    }
+
+    fn duplicate_browser_cues(format: Format) {
+        use tauri::Manager;
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let mut tracks = Vec::new();
+        for id in 1..=2_u64 {
+            let path = source.path().join(format!("generated-{id}.wav"));
+            std::fs::write(&path, wav(44_100)).unwrap();
+            let mut track = rbl_export::SourceTrack { id, source_path: path, title: format!("Track {id}"), ..Default::default() };
+            analysed_on_the_stick(0, &mut track);
+            let (_, bytes) = track.analysis.iter_mut().find(|(extension, _)| extension == "EXT").unwrap();
+            let mut rich = rbl_anlz::parse(bytes).unwrap();
+            rich.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; 1024 * 1024]));
+            *bytes = rich.to_bytes();
+            // Different rows must keep their own cue source, even when the
+            // collection originally selected identical audio metadata.
+            track.cues.as_mut().unwrap()[1].color_id = if id == 1 { 3 } else { 5 };
+            tracks.push(track);
+        }
+        let playlists = [
+            rbl_export::SourcePlaylist { id: 10, name: "Repeated".into(), track_indices: [vec![0; 65], vec![1]].concat(), ..Default::default() },
+            rbl_export::SourcePlaylist { id: 20, name: "Independent".into(), track_indices: vec![1], ..Default::default() },
+        ];
+        rbl_export::export(stick.path(), &tracks, &playlists).unwrap();
+        let before = contents_under(stick.path());
+        let source_before = contents_under(source.path());
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(AppState::with_backups(source.path().join("backups"))));
+        let state = app.state::<Arc<AppState>>();
+        let spec: ViewSpecDto = serde_json::from_value(serde_json::json!({
+            "source": {"kind":"collection"}, "sort":"trackNo", "descending":false, "query":""
+        })).unwrap();
+        let library = device::read(stick.path(), format).unwrap();
+        let repeated = library.nodes.iter().find(|node| node.name == "Repeated").unwrap().id;
+        let independent = library.nodes.iter().find(|node| node.name == "Independent").unwrap().id;
+        let open = |playlist: u32| tauri::async_runtime::block_on(open_view(
+            &state, stick.path().to_string_lossy().into_owned(), format_name(format).into(), playlist.to_string(), &spec)).unwrap();
+        let handle = open(repeated);
+        let view = state.device_view(handle.view_id).unwrap();
+        assert_eq!(view.rows.len(), 66);
+        let other = open(independent);
+        let other = state.device_view(other.view_id).unwrap();
+        assert_eq!(other.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
+        let first = &view.rows[0];
+        assert!(!first.cues.is_empty());
+        for (index, row) in view.rows.iter().take(65).enumerate() {
+            assert_eq!(row.cues.len(), first.cues.len(), "{format:?}, occurrence {index}");
+            assert!(Arc::ptr_eq(&row.cues, &first.cues), "one allocation per exact device ID");
+            assert_eq!(row.cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(2), "{format:?}, occurrence {index}");
+        }
+        assert_eq!(view.rows[65].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
+        assert_eq!(contents_under(stick.path()), before);
+        let track = library.track(first.id).unwrap();
+        let ext = assets_of(stick.path(), format, track).1.analysis_dat().unwrap().with_extension("EXT");
+        let original_ext = std::fs::read(&ext).unwrap();
+        // Two different device IDs may refer to the same audio while keeping
+        // distinct analysis records. Do not key reuse by that shared path.
+        let other_track = &library.tracks[1];
+        assert_ne!(track.analysis_path, other_track.analysis_path);
+        let pdb = stick.path().join("PIONEER/rekordbox/export.pdb");
+        let mut pdb_bytes = std::fs::read(&pdb).unwrap();
+        let from = rbl_pdb::build::device_sql_string(&other_track.path);
+        let to = rbl_pdb::build::device_sql_string(&track.path);
+        assert_eq!(from.len(), to.len());
+        let at = pdb_bytes.windows(from.len()).position(|bytes| bytes == from).unwrap();
+        pdb_bytes[at..at + to.len()].copy_from_slice(&to);
+        std::fs::write(&pdb, pdb_bytes).unwrap();
+        let database = rbl_onelibrary::playlists::open_read_write(&stick.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        database.execute("UPDATE content SET path=?1 WHERE content_id=?2", rusqlite::params![track.path, other_track.id]).unwrap();
+        drop(database);
+        let aliased = device::read(stick.path(), format).unwrap();
+        assert_eq!(aliased.track(track.id).unwrap().path, aliased.track(other_track.id).unwrap().path);
+        let aliases_before = contents_under(stick.path());
+        let same_path = open(repeated);
+        let same_path = state.device_view(same_path.view_id).unwrap();
+        assert_eq!(same_path.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(2));
+        assert_eq!(same_path.rows[65].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
+        assert!(!Arc::ptr_eq(&same_path.rows[0].cues, &same_path.rows[65].cues));
+        assert_eq!(contents_under(stick.path()), aliases_before);
+        // A cached refusal is local to that ID, not to another audio alias.
+        std::fs::write(&ext, b"invalid generated analysis").unwrap();
+        let refused_before = contents_under(stick.path());
+        let refused = open(repeated);
+        let refused = state.device_view(refused.view_id).unwrap();
+        for row in refused.rows.iter().take(65) {
+            if format == Format::DeviceLibrary { assert!(row.cues.is_empty()); }
+            else { assert_eq!(row.cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, None); }
+        }
+        assert_eq!(refused.rows[65].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
+        assert_eq!(contents_under(stick.path()), refused_before);
+        let mut changed = rbl_anlz::parse(&original_ext).unwrap();
+        changed.sections.retain(|section| !section.is_cue_list());
+        let mut changed_cues = tracks[0].cues.clone().unwrap();
+        changed_cues[1].color_id = 5;
+        changed.sections.extend(rbl_anlz::cues::sections(&changed_cues, true));
+        std::fs::write(&ext, changed.to_bytes()).unwrap();
+        let rebuilt_before = contents_under(stick.path());
+        let rebuilt = open(repeated);
+        let rebuilt = state.device_view(rebuilt.view_id).unwrap();
+        assert_eq!(rebuilt.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
+        assert_eq!(view.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(2));
+        assert!(!Arc::ptr_eq(&rebuilt.rows[0].cues, &view.rows[0].cues), "rebuild owns a fresh snapshot");
+        assert_eq!(rebuilt.rows.iter().map(|row| (row.id, row.position)).collect::<Vec<_>>(),
+            view.rows.iter().map(|row| (row.id, row.position)).collect::<Vec<_>>());
+        assert_eq!(contents_under(stick.path()), rebuilt_before);
+        assert_eq!(contents_under(source.path()), source_before);
+    }
+
+    #[test]
+    fn unique_device_rows_still_share_the_real_view_budget() {
+        use tauri::Manager;
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let tracks: Vec<_> = (1..=17_u64).map(|id| {
+            let path = source.path().join(format!("generated-{id}.wav"));
+            std::fs::write(&path, wav(44_100)).unwrap();
+            let mut track = rbl_export::SourceTrack { id, source_path: path, title: format!("Track {id}"), ..Default::default() };
+            analysed_on_the_stick(0, &mut track);
+            track.cues.as_mut().unwrap()[1].color_id = 3;
+            let (_, bytes) = track.analysis.iter_mut().find(|(extension, _)| extension == "EXT").unwrap();
+            let mut rich = rbl_anlz::parse(bytes).unwrap();
+            rich.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; 4 * 1024 * 1024]));
+            *bytes = rich.to_bytes();
+            track
+        }).collect();
+        let playlists = [rbl_export::SourcePlaylist { id: 10, name: "Unique then repeat".into(),
+            track_indices: [(0..17).collect::<Vec<_>>(), vec![0]].concat(), ..Default::default() }];
+        rbl_export::export(stick.path(), &tracks, &playlists).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(AppState::with_backups(source.path().join("backups"))));
+        let state = app.state::<Arc<AppState>>();
+        let spec: ViewSpecDto = serde_json::from_value(serde_json::json!({
+            "source": {"kind":"collection"}, "sort":"trackNo", "descending":false, "query":""
+        })).unwrap();
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let library = device::read(stick.path(), format).unwrap();
+            let playlist = library.nodes.iter().find(|node| !node.folder).unwrap().id;
+            let handle = tauri::async_runtime::block_on(open_view(&state,
+                stick.path().to_string_lossy().into_owned(), format_name(format).into(), playlist.to_string(), &spec)).unwrap();
+            let view = state.device_view(handle.view_id).unwrap();
+            assert_eq!(view.rows.len(), 18);
+            for (index, row) in view.rows.iter().take(17).enumerate() {
+                if format == Format::DeviceLibrary { assert_eq!(row.cues.len(), if index < 15 { 2 } else { 0 }); }
+                else { assert_eq!(row.cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour,
+                    (index < 15).then_some(2)); }
+            }
+            assert_eq!(view.rows[17].id, view.rows[0].id);
+            assert_eq!(view.rows[17].cues.len(), 2);
+            assert_eq!(view.rows[17].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(2));
+        }
     }
 
     #[test]
@@ -2665,7 +3865,7 @@ mod tests {
         let mount = rig.stick.path();
         let library = device::read(mount, Format::DeviceLibrary).unwrap();
         let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
-        let ext = assets_of(mount, track).1.analysis_dat().unwrap().with_extension("EXT");
+        let ext = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap().with_extension("EXT");
         let size = std::fs::metadata(ext).unwrap().len();
         let mut remaining = size * 2;
         for _ in 0..2 {
@@ -2710,7 +3910,7 @@ mod tests {
             let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
             for row in &mut view.rows {
                 let track = library.track(row.id).unwrap();
-                row.cues = device_cues(stick.path(), track, format, &one_cues, &mut remaining);
+                row.cues = device_cues(stick.path(), track, format, &one_cues, &mut remaining).into();
             }
             assert_eq!(view.len(), 600);
             assert!(view.rows.iter().all(|row| !row.cues.is_empty()));
@@ -2718,4 +3918,8 @@ mod tests {
             assert!(elapsed < std::time::Duration::from_secs(10), "{format:?}: 600-track browser fixture took {elapsed:?}");
         }
     }
+    mod copied_analysis_tests {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/copied_device_analysis_tests.rs"));
+    }
+
 }

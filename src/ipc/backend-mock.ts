@@ -1,3 +1,4 @@
+import { formatShortDate, formatEpochDate } from "@/lib/format";
 /**
  * In-browser stand-in for the Rust backend.
  *
@@ -15,16 +16,17 @@ import { rowMemoryCueColours } from "@/lib/memoryCueColours";
 import { shiftByGridBeats } from "@/lib/player";
 
 import type {
-  AppErrorDto, Backend, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
+  AppErrorDto, Backend, JogImageState, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
   DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
-  DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
+  DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
 } from "./types";
 import { TREE_ROOT } from "./types";
-import { applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
+import { gridSourceKey, applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
 import { toCamelot } from "@/lib/camelot";
-import { COLOR_NAMES, wholeBpm } from "@/lib/trackFilter";
+import { wholeBpm } from "@/lib/trackFilter";
+import { STOCK_COLOR_NAMES } from "@/lib/colorNames";
 import { MY_TAG_LIMIT, newMyTagName } from "@/lib/myTags";
 import { referenceDeviceSettings } from "./mock-device-settings";
 import { createMockDeviceLibraries, type MockImportEntry } from "./mock-device-library";
@@ -135,7 +137,7 @@ function passesFilter(
   }
   if (filter.keys && !filter.keys.includes(row.key)) return false;
   if (filter.ratings && !filter.ratings.includes(row.rating)) return false;
-  if (filter.colors && !filter.colors.includes(COLOR_NAMES[color - 1] ?? "")) return false;
+  if (filter.colors && !filter.colors.includes(color)) return false;
   for (const pick of filter.tags ?? []) {
     if (pick.tags.length === 0) continue;
     const carries = (name: string) =>
@@ -714,6 +716,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
 
   // The library's My Tags. Edited in place by Adding My Tag, a rename and a
   // delete, as the real backend's table is.
+  // The library's colour names, `djmdColor.Commnt` by id: stock until
+  // renamed.
+  const colorNames: string[] = [...STOCK_COLOR_NAMES];
   const myTagCategories: { id: string; name: string; tags: { id: string; name: string }[] }[] = [
     { id: "3", name: "Situation", tags: [{ id: "t-peak", name: "Peak" }, { id: "t-warm", name: "Warm-up" }] },
     { id: "2", name: "Components", tags: [{ id: "t-synth", name: "Synth" }, { id: "t-vocal", name: "Vocal" }] },
@@ -928,6 +933,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   // What each stick's tabs hold. DJ STICK starts empty and gains a library
   // when something is exported to it; TEST carries the rows read off the
   // real stick.
+  const jogImages = new Map<string, JogImageState>();
+  const jogPreview = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#c76b29"/></svg>');
   const deviceSettings = new Map<string, DeviceSettings>([
     ["/Volumes/TEST", referenceDeviceSettings("TEST", true)],
   ]);
@@ -1036,6 +1043,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       hasDeviceLibrary: true,
       hasOneLibrary: true,
       hasLibrarySettings: true,
+      hasMenuSettings: true,
       deviceName: settings.deviceName || "RBXPORT",
     });
     const names = playlistIds.map((id) => findNode(id)?.name ?? id);
@@ -1474,8 +1482,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       }
       if (field === "bpm") {
         const bpm = Number.parseFloat(value.trim());
-        if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) {
-          return Promise.reject(new Error(`${JSON.stringify(value)} is not a BPM between 20 and 400`));
+        if (!/^\s*\d+(\.\d+)?\s*$/.test(value) || !Number.isFinite(bpm) || (bpm !== 0 && (bpm < 40 || bpm > 499))) {
+          return Promise.reject(new Error(`${JSON.stringify(value)} is not 0 or a BPM between 40 and 499`));
         }
         const row = all.find((r) => r.id === tracks[0]);
         const held = tracks[0] === undefined ? null : gridOf(tracks[0]);
@@ -1483,9 +1491,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           // As the real backend (#505): the grid editor's Set Tempo over the
           // whole track, one entry in the track's grid history.
           if (held.locked) return refuse("The beat grid is locked. Unlock it to edit.");
-          const next = applyEditFrom(held.beats, null, { kind: "tempo", bpmX100: Math.round(bpm * 100), anchorMs: 0 }, row.durationSec * 1000);
-          if (!sameGrid(next, held.beats)) {
-            held.undo.push({ beats: held.beats, label: "Set Tempo" });
+          const next = bpm === 0 ? held.beats : applyEditFrom(held.beats, null, { kind: "tempo", bpmX100: Math.round(bpm * 100), anchorMs: 0 }, row.durationSec * 1000);
+          if (!sameGrid(next, held.beats) || row.bpmX100 !== Math.round(bpm * 100)) {
+            held.undo.push({ beats: held.beats, label: "Set Tempo", bpm: row.bpmX100 });
             held.transaction = undefined;
             held.redo = [];
             held.beats = next;
@@ -1534,6 +1542,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (kind !== "memory" && !/^[A-P]$/.test(kind.hot)) {
         return refuse(`${JSON.stringify(kind.hot)} is not a hot cue slot rekordbox has`);
       }
+      if (kind !== "memory" && cuesOf(track).some(cue => !cue.memory && cue.letter === kind.hot)) {
+        return failed("conflict", `Hot Cue ${kind.hot} has been set since`);
+      }
       const id = `cue-${nextCueId++}`;
       cuesOf(track).push({
         id, positionMs, outMs: 0, letter: kind === "memory" ? "" : kind.hot, memory: kind === "memory",
@@ -1544,6 +1555,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     addLoop: (track, kind, inMs, outMs) => {
       if (!all.some((r) => r.id === track)) return refuse(`no track ${track}`);
       if (outMs <= inMs) return refuse("a loop has to end after it starts");
+      if (kind !== "memory" && cuesOf(track).some(cue => !cue.memory && cue.letter === kind.hot)) {
+        return failed("conflict", `Hot Cue ${kind.hot} has been set since`);
+      }
       const id = `cue-${nextCueId++}`;
       cuesOf(track).push({
         id, positionMs: inMs, outMs, letter: kind === "memory" ? "" : kind.hot, memory: kind === "memory",
@@ -1631,51 +1645,55 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return cuesChanged(found.track, undefined);
     },
     gridEdit: (track, edit, options) => {
-      const held = gridOf(track);
+      if (track.startsWith("file:") && !options?.deviceSource) return refuse("Reload this track from its device library before editing its grid.");
+      const held = gridOf(track, options?.deviceSource);
       if (!held) return notFound("That track has no beat grid to edit.");
       if (held.locked) return refuse("The beat grid is locked. Unlock it to edit.");
       const invalid = validateEdit(held.beats, options?.fromMs ?? null, edit);
       if (invalid) return refuse(invalid);
       if (["stretch", "tempo"].includes(edit.kind) && !options?.allowDynamic && isDynamicFrom(held.beats, options?.fromMs ?? null)) return refuse("Confirm replacing this section's tempo changes.");
-      const duration = options?.durationMs ?? (all[Number.parseInt(track, 10) - 100000]?.durationSec ?? 0) * 1000;
+      const duration = options?.durationMs ?? held.durationMs;
       const next = applyEditFrom(held.beats, options?.fromMs ?? null, edit, duration);
       if (next.length === 0) return failed("malformed", "That edit would leave the track without a beat.");
-      if (sameGrid(next, held.beats)) return wait(gridStateOf(held));
+      if (sameGrid(next, held.beats)) return wait(gridStateOf(held, track));
       const label = edit.kind === "nudge"
         ? (edit.ms < 0 ? "Shift Beat Grid Left" : "Shift Beat Grid Right")
         : { double: "Double Tempo", halve: "Halve Tempo", downbeat: "Set Downbeat",
           tempo: "Set Tempo", tap: "Tap Tempo", stretch: "Adjust Tempo", align: "Align Beat Grid" }[edit.kind];
-      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label });
+      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label, bpm: all.find((r) => r.id === track)?.bpmX100 });
       held.transaction = edit.kind === "tap" ? options?.transaction : undefined;
       held.redo = [];
       held.beats = next;
-      return gridChanged(track, held);
+      return gridChanged(track, held, options?.deviceSource);
     },
-    gridUndo: (track) => {
-      const held = gridOf(track);
+    gridUndo: (track, _deck, source) => {
+      if (track.startsWith("file:") && !source) return refuse("Reload this track from its device library before editing its grid.");
+      const held = gridOf(track, source);
       if (!held) return notFound("That track has no beat grid to edit.");
       held.transaction = undefined;
       const previous = held.undo.pop();
       if (!previous) return notFound("Nothing to undo.");
-      held.redo.push({ beats: held.beats, label: previous.label });
+      held.redo.push({ beats: held.beats, label: previous.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
       held.beats = previous.beats;
-      return gridChanged(track, held);
+      return gridChanged(track, held, source, source ? undefined : previous.bpm);
     },
-    gridRedo: (track) => {
-      const held = gridOf(track);
+    gridRedo: (track, _deck, source) => {
+      if (track.startsWith("file:") && !source) return refuse("Reload this track from its device library before editing its grid.");
+      const held = gridOf(track, source);
       if (!held) return notFound("That track has no beat grid to edit.");
       held.transaction = undefined;
       const next = held.redo.pop();
       if (!next) return notFound("Nothing to redo.");
-      held.undo.push({ beats: held.beats, label: next.label });
+      held.undo.push({ beats: held.beats, label: next.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
       held.beats = next.beats;
-      return gridChanged(track, held);
+      return gridChanged(track, held, source, source ? undefined : next.bpm);
     },
     gridLock: (track, on) => {
       const held = gridOf(track);
       if (!held) return notFound("That track has no beat grid to edit.");
+      if (track.startsWith("file:")) return refuse("Analysis Lock is set on a track in the collection, not on a device.");
       held.locked = on;
-      return gridChanged(track, held);
+      return gridChanged(track, held, undefined, all.find((r) => r.id === track)?.bpmX100);
     },
   };
 
@@ -1687,37 +1705,45 @@ export function createMockBackend(options: MockOptions = {}): Backend {
    * also bumps the generation, because the row's BPM column changed.
    */
   interface HeldGrid {
+    trackId: string;
+    durationMs: number;
     beats: EditableBeat[];
     transaction?: string | undefined;
-    undo: { beats: EditableBeat[]; label: string }[];
-    redo: { beats: EditableBeat[]; label: string }[];
+    undo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
+    redo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
     locked: boolean;
   }
   const gridStore = new Map<string, HeldGrid>();
   const gridListeners = new Set<(trackId: string) => void>();
+  const deviceListeners = new Set<() => void>();
   const analysisListeners = new Set<(trackId: string) => void>();
   const progressListeners = new Set<(trackId: string) => void>();
   // How far each drawing analysis has got through its track, 0 to 1.
   const drawn = new Map<string, number>();
-  const gridOf = (trackId: string): HeldGrid | null => {
-    const held = gridStore.get(trackId);
+  const gridOf = (trackId: string, source?: DeviceTrackSource): HeldGrid | null => {
+    const deviceRow = source && stickLibraries.rows(source.path, source.format, "0").find(row => row.id === trackId && row.deviceSource?.trackId === source.trackId);
+    if (source && !deviceRow) return null;
+    const key = gridSourceKey(trackId, source);
+    const held = gridStore.get(key);
     if (held) return held;
-    const row = all[Number.parseInt(trackId, 10) - 100000];
-    if (!row || row.analysed === 0 || row.bpmX100 === 0) return null;
+    // A Devices tree track's grid is the stick's (#660).
+    const row = deviceRow || all[Number.parseInt(trackId, 10) - 100000] || stickLibraries.track(trackId);
+    if (!row || ("analysed" in row && row.analysed === 0) || row.bpmX100 === 0) return null;
     const beatMs = (60 / (row.bpmX100 / 100)) * 1000;
     const count = Math.min(Math.floor((row.durationSec * 1000) / beatMs) + 1, 65536);
     const beats: EditableBeat[] = [];
     for (let n = 0; n < count; n++) {
       beats.push({ number: (n % 4) + 1, tempoX100: row.bpmX100, timeMs: Math.round(n * beatMs) });
     }
-    const made = { beats, undo: [], redo: [], locked: false };
-    gridStore.set(trackId, made);
+    const made = { trackId, beats, durationMs: row.durationSec * 1000, undo: [], redo: [], locked: false };
+    gridStore.set(key, made);
     return made;
   };
   const sameGrid = (a: readonly EditableBeat[], b: readonly EditableBeat[]) =>
     a.length === b.length
     && a.every((beat, i) => beat.timeMs === b[i]?.timeMs && beat.number === b[i]?.number && beat.tempoX100 === b[i]?.tempoX100);
-  const gridStateOf = (held: HeldGrid): GridState => ({
+  const gridStateOf = (held: HeldGrid, trackId?: string): GridState => ({
+    ...(trackId !== undefined && trackId.startsWith("file:") ? { lockable: false } : {}),
     bpmX100: tempoX100(held.beats),
     beats: held.beats.length,
     canUndo: held.undo.length > 0,
@@ -1726,9 +1752,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     redoLabel: held.redo.at(-1)?.label ?? null,
     locked: held.locked,
   });
-  const gridChanged = async (trackId: string, held: HeldGrid): Promise<GridState> => {
+  const gridChanged = async (trackId: string, held: HeldGrid, source?: DeviceTrackSource, metadataBpm = tempoX100(held.beats)): Promise<GridState> => {
     const row = all[Number.parseInt(trackId, 10) - 100000];
-    const bpm = tempoX100(held.beats);
+    const bpm = metadataBpm;
+    if (source) {
+      for (const other of gridStore.values()) if (other.trackId === trackId) other.beats = held.beats;
+      if (stickLibraries.setTempo(trackId, bpm)) for (const listener of deviceListeners) listener();
+    }
     for (const listener of gridListeners) listener(trackId);
     if (row && row.bpmX100 !== bpm) {
       row.bpmX100 = bpm;
@@ -1736,7 +1766,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (d) d.bpmX100 = bpm;
       await bump();
     }
-    return wait(gridStateOf(held));
+    return wait(gridStateOf(held, trackId));
   };
 
   /**
@@ -1784,6 +1814,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       sampleRate: 44_100,
       bitDepth: wav ? 16 : 0,
       dateCreated: row.dateAdded.slice(0, 10),
+      dateCreatedLabel: formatShortDate(row.dateAdded),
       releaseDate: row.releaseDate,
       path: `/Volumes/MUSIC/${row.artist || "Unknown Artist"}/${row.title}.${wav ? "wav" : "mp3"}`,
       hotCueAutoLoad: true,
@@ -1828,7 +1859,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     if (row && row.analysed !== 0) {
       const total = row.durationSec * 1000;
       made.push(
-        { id: `cue-${nextCueId++}`, positionMs: Math.round(total * 0.02), outMs: 0, letter: "", memory: true, colour: null, comment: "136 BPM" },
+        { id: `cue-${nextCueId++}`, positionMs: readFlagFromUrl("activeLoopNearStart") ? 0 : Math.round(total * 0.02), outMs: 0, letter: "", memory: true, colour: null, comment: "136 BPM" },
         ...row.hotCues.map(([letter, positionMs, colour]) => (
           { id: `cue-${nextCueId++}`, positionMs, outMs: 0, letter, memory: false, colour }
         )),
@@ -1840,7 +1871,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (readFlagFromUrl("memoryLoops")) {
         const fourBeats = Math.round((4 * 60_000) / 136);
         const loopAt = Math.round(total * 0.3);
-        const activeAt = Math.round(total * 0.85);
+        const activeAt = readFlagFromUrl("activeLoopNearStart") ? 2_000 : Math.round(total * 0.85);
         made.push(
           { id: `cue-${nextCueId++}`, positionMs: loopAt, outMs: loopAt + fourBeats, letter: "", memory: true, colour: null },
           { id: `cue-${nextCueId++}`, positionMs: activeAt, outMs: activeAt + fourBeats, letter: "", memory: true, activeLoop: true, colour: null },
@@ -1902,6 +1933,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     frames: 0, totalFrames: 0, generation: 0, playing: false, loaded: false, loadId: 0,
     tempo: 1, masterTempo: false, keyShift: 0, startInFrames: 0,
     loopInFrames: 0, loopOutFrames: 0, looping: false, startsAt: 0,
+    activeInFrames: 0, activeOutFrames: 0, activeFired: false, autoLooping: false,
   };
   // Deck B holds its own tempo and key lock even though a browser has no
   // audio to apply them to: a control that snapped back on the next tick would
@@ -1910,9 +1942,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     frames: 0, totalFrames: 0, generation: 0, playing: false, loaded: false, loadId: 0,
     tempo: 1, masterTempo: false, keyShift: 0, startInFrames: 0,
     loopInFrames: 0, loopOutFrames: 0, looping: false, startsAt: 0,
+    activeInFrames: 0, activeOutFrames: 0, activeFired: false, autoLooping: false,
   };
   /** The deck that a command names. */
   const deckOf = (deck: DeckId) => (deck === "a" ? deckA : deckB);
+  const loadedSources: Partial<Record<DeckId, { path: string; track: string; request: number }>> = {};
   /** The beat of the track on each deck, in seconds, or 0 for none. */
   const deckBeat = { a: 0, b: 0 };
   // Where each deck is, for an end-to-end test that compares the two.
@@ -2015,7 +2049,16 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         // A held start (see `deckPlayAfter`) or a move counts from then, not from the last step.
         const from = Math.max(clockAt, deck.startsAt);
         if (now <= from) continue;
+        const previous = deck.frames;
         deck.frames = Math.min(deck.frames + Math.round(((now - from) / 1000) * SAMPLE_RATE), deck.totalFrames);
+        if (!deck.looping && !deck.activeFired && deck.activeOutFrames > deck.activeInFrames &&
+          previous <= deck.activeInFrames && deck.frames >= deck.activeInFrames) {
+          deck.loopInFrames = deck.activeInFrames;
+          deck.loopOutFrames = deck.activeOutFrames;
+          deck.looping = true;
+          deck.autoLooping = true;
+          deck.activeFired = true;
+        }
         // Inside a loop the head rounds at the out point, as the deck does.
         if (deck.looping && deck.loopOutFrames > deck.loopInFrames && deck.frames >= deck.loopOutFrames) {
           deck.frames = deck.loopInFrames + ((deck.frames - deck.loopOutFrames) % (deck.loopOutFrames - deck.loopInFrames));
@@ -2176,16 +2219,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         folderViews.set(viewId, rows);
         return wait<ViewHandle>({ viewId, len: rows.length, gen: 1 });
       }
-      let candidates = candidatesFor(spec);
+      // Number playlist occurrences before narrowing them, as the native
+      // index does: a search for entry 88 must still display 88, including
+      // when the same track occurs more than once in the playlist.
+      let order = candidatesFor({ ...spec, query: "" }).map((row, position) => ({ row, trackNo: position + 1 }));
+      const query = fold(spec.query.trim());
+      if (query) order = order.filter(({ row }) => all[row] && matchesSearch(all[row], query, spec.searchField ?? "all"));
       const filter = spec.filter;
       if (filter) {
-        candidates = candidates.filter((i) => {
+        order = order.filter(({ row: i }) => {
           const row = all[i];
           return row ? passesFilter(row, colors[i] ?? 0, filter, detailsOf(row).myTags, myTagCategories) : false;
         });
       }
 
-      const order = candidates.map((row, position) => ({ row, trackNo: position + 1 }));
       const rows = all;
       // `trackNo` is not a column to rank by: it means "leave them in the
       // order this view produced them", which for a playlist is its
@@ -2228,6 +2275,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     fetchRows: (viewId, offset, len, extraColumns = []) => {
       const project = (row: RowDto): RowDto => {
         const { extra, ...base } = row;
+        const dateLabels: Record<string, string> = {};
+        for (const key of extraColumns) {
+          if (key === "dateAdded" || key === "releaseDate") dateLabels[key] = formatShortDate(row[key]);
+          else if (key === "dateCreated") dateLabels[key] = formatShortDate(typeof extra?.[key] === "string" ? extra[key] : "");
+          else if (key === "fileCreated") dateLabels[key] = formatEpochDate(typeof extra?.[key] === "number" ? extra[key] : null);
+        }
+        base.dateLabels = dateLabels;
         if (extraColumns.length === 0) return base;
         return {
           ...base,
@@ -2349,8 +2403,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // beats to draw without an analysis file behind it. Encoded as the
     // backend encodes it: seven bytes a beat, milliseconds, the beat's
     // number, then the tempo there x100.
-    trackBeats: (trackId) => {
-      const held = gridOf(trackId);
+    trackBeats: (trackId, source) => {
+      const held = gridOf(trackId, source);
       if (!held) return wait(new Uint8Array());
       const bytes = new Uint8Array(held.beats.length * 7);
       const view = new DataView(bytes.buffer);
@@ -2361,10 +2415,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       });
       return wait(bytes);
     },
-    gridState: (trackId) => {
-      const held = gridOf(trackId);
+    anyAnalysisLocked: (ids) => wait(ids.some(id => gridStore.get(gridSourceKey(id))?.locked === true)),
+    gridState: (trackId, source) => {
+      const held = gridOf(trackId, source);
       if (!held) return notFound("That track has no beat grid.");
-      return wait(gridStateOf(held));
+      return wait(gridStateOf(held, trackId));
     },
 
     // The memory cue and the row's own hot cues, so the player's markers and
@@ -2402,7 +2457,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const out = new Uint8Array(1200);
       for (let i = 0; i < out.length; i++) {
         const at = i / out.length;
-        out[i] = at > 0.25 && at < 0.85 && Math.floor(at * 40) % 3 !== 0 ? 200 : 0;
+        out[i] = at > 0.25 && at < 0.85 && Math.floor(at * 40) % 3 !== 0
+          ? 1 + Math.floor(at * 40) % 4 : 0;
       }
       return wait(out);
     },
@@ -2439,6 +2495,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     reportAttachment: () => wait("System information\nBrowser preview\n\nApplication log\nNo application log available.\n"),
     openReportAttachment: () => Promise.reject(new Error("Opening the text editor requires the desktop app.")),
     openSyncWindow: () => wait(false),
+    openMissingFiles: () => wait(false),
+    onMissingFilesRequested: () => () => {},
+    missingFilesReady: () => wait(false),
     // Stick after stick, each announced before and after, as the real run
     // is. A destination that is not a mock device is a stick that was
     // pulled: its entry carries the error and the others their reports.
@@ -2634,8 +2693,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       d.totalFrames = row ? row.durationSec * SAMPLE_RATE : 0;
       deckBeat[deck] = row && row.bpmX100 > 0 ? 6000 / row.bpmX100 : 0;
       d.playing = false;
+      d.activeInFrames = 0;
+      d.activeOutFrames = 0;
+      d.activeFired = false;
+      d.autoLooping = false;
       d.loaded = row !== undefined;
       d.loadId = row === undefined ? 0 : loadId;
+      loadedSources[deck] = { path: String(row?.extra?.location ?? ""), track: trackId, request: loadId };
       d.generation += 1;
       if (!deckA.playing && !deckB.playing) stopClock();
       for (const listener of deckEventListeners) {
@@ -2654,6 +2718,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const d = deckOf(deck);
       d.loaded = false;
       d.playing = false;
+      d.activeInFrames = 0;
+      d.activeOutFrames = 0;
+      d.activeFired = false;
+      d.autoLooping = false;
       d.frames = 0;
       d.loadId = 0;
       if (!deckA.playing && !deckB.playing) stopClock();
@@ -2694,6 +2762,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     deckSeek: (deck, positionMs) => {
       const d = deckOf(deck);
       d.frames = Math.max(-5 * SAMPLE_RATE, Math.round((positionMs / 1000) * SAMPLE_RATE));
+      if (d.frames < d.activeInFrames) d.activeFired = false;
       d.generation += 1;
       d.startsAt = Math.max(d.startsAt, performance.now());
       sendTick();
@@ -2725,6 +2794,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       d.loopInFrames = from;
       d.loopOutFrames = to;
       d.looping = true;
+      d.autoLooping = false;
       if (d.frames >= to || d.frames < from) {
         d.frames = from;
         d.generation += 1;
@@ -2745,9 +2815,23 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       d.loopInFrames = from;
       d.loopOutFrames = to;
       d.looping = true;
+      d.autoLooping = false;
       d.frames = target;
       d.generation += 1;
       d.startsAt = Math.max(d.startsAt, performance.now());
+      sendTick();
+      return wait(undefined);
+    },
+    deckSetActiveLoop: (deck, inMs, outMs) => {
+      const d = deckOf(deck);
+      const from = inMs === null ? 0 : Math.max(0, Math.round(inMs / 1000 * SAMPLE_RATE));
+      const to = outMs === null ? 0 : Math.max(0, Math.round(outMs / 1000 * SAMPLE_RATE));
+      if (d.activeInFrames === from && d.activeOutFrames === to) return wait(undefined);
+      if (d.autoLooping) d.looping = false;
+      d.autoLooping = false;
+      d.activeInFrames = from;
+      d.activeOutFrames = to > from ? to : 0;
+      d.activeFired = false;
       sendTick();
       return wait(undefined);
     },
@@ -2770,6 +2854,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         }
       }
       d.looping = on;
+      d.autoLooping = false;
       if (on) {
         d.frames = d.loopInFrames;
         d.generation += 1;
@@ -2783,6 +2868,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       d.loopInFrames = 0;
       d.loopOutFrames = 0;
       d.looping = false;
+      d.autoLooping = false;
       sendTick();
       return wait(undefined);
     },
@@ -3021,7 +3107,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // test can fire an item the way the shell would; this is the mock, which
     // exists to be driven, rather than a seam in the app.
     // The fake volumes never come or go.
-    onDevicesChanged: () => () => undefined,
+    onDevicesChanged: (listener) => { deviceListeners.add(listener); return () => { deviceListeners.delete(listener); }; },
 
     // A browser has no AppleScript to ask anything of the window.
     serveScripts: () => () => undefined,
@@ -3035,6 +3121,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       };
     },
     setMenuLabels: () => wait(undefined),
+    setMenuTargets: (targets) => {
+      Object.assign(window, { __menuTargets: targets });
+      return wait(undefined);
+    },
     // Kept where a test can read which items the shell would grey.
     setMenuEnabled: (items) => {
       const w = window as unknown as { __menuEnabled?: Record<string, boolean> };
@@ -3072,6 +3162,16 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return wait(mockLinkStatus());
     },
     onLinkStatus: () => () => undefined,
+    loadedRows: (rows, tracks) => {
+      const path = (id: string) => id.startsWith("file:") ? id.slice(5) : String(all.find(row => row.id === id)?.extra?.location ?? "");
+      if (rows.length > 128 || tracks.length > 2) return Promise.reject(new Error("Too many loaded-track candidates."));
+      const paths = (["a", "b"] as const).flatMap(deck => {
+        const source = loadedSources[deck];
+        return source && deckOf(deck).loaded && deckOf(deck).loadId === source.request &&
+          tracks.some(([id, request]) => id === source.track && request === source.request) ? [source.path] : [];
+      }).filter(Boolean);
+      return wait(rows.filter(id => path(id) !== "" && paths.includes(path(id))));
+    },
     playedTracks: () => wait([...new Set([...deckPlayed, ...(linkMode === "on" ? linkPlayed : [])])].sort()),
     resetPlayedTracks: () => {
       const had = deckPlayed.size + linkPlayed.size > 0;
@@ -3528,6 +3628,29 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The device tabs. Held per stick so a change survives switching tabs
     // and devices, the way a written file would.
     deviceSettings: (path) => wait(copySettings(settingsOf(path))),
+    jogImage: (path, volumeId, action, source) => {
+      if (path !== null && !devices.some(device => device.path === path && device.volumeId === volumeId)) {
+        return Promise.reject(new Error("That device is no longer connected."));
+      }
+      if (path === null && action !== "read" && action !== "import" && action !== "delete") {
+        return Promise.reject(new Error("Choose an image action."));
+      }
+      const key = path === null ? "preference" : JSON.stringify([path, volumeId]);
+      const next = { ...(jogImages.get(key) ?? { mode: null, image: null }) };
+      if (action === "artwork" || action === "custom") next.mode = action;
+      if (action === "import") {
+        if (!source) return Promise.reject(new Error("Choose an image file."));
+        next.image = jogPreview;
+      }
+      if (action === "copy") {
+        const image = jogImages.get("preference")?.image;
+        if (!image) return Promise.reject(new Error("Import an image in Preferences first."));
+        next.image = image;
+      }
+      if (action === "delete") next.image = null;
+      jogImages.set(key, next);
+      return wait({ ...next });
+    },
     ensureDeviceLibrary: (path, defaults) => {
       const current = settingsOf(path);
       if (current.hasDeviceLibrary) return wait(copySettings(current));
@@ -3538,6 +3661,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         hasDeviceLibrary: true,
         hasOneLibrary: true,
         hasLibrarySettings: true,
+        hasMenuSettings: true,
         hasDevSetting: true,
         deviceLibraryBackgroundColorType: current.deviceLibraryBackgroundColorType ?? 0,
         waveformColor: defaults?.waveformColor ?? current.waveformColor,
@@ -3558,12 +3682,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     writeDeviceDefaults: (path) => wait(copySettings(settingsOf(path))),
     saveDeviceSettings: (path, settings) => {
       const current = settingsOf(path);
-      // A stick without a library keeps its reference rows: nothing to
-      // write them into, as the real backend also refuses.
+      // Only owned menus can change without a OneLibrary settings owner.
       const next: DeviceSettings = current.hasLibrarySettings
         ? { ...copySettings(settings), hasDevSetting: true }
         : {
             ...current,
+            ...(current.hasMenuSettings ? { categories: settings.categories, sorts: settings.sorts, subColumn: settings.subColumn } : {}),
             hasDevSetting: true,
             waveformColor: settings.waveformColor,
             waveformPosition: settings.waveformPosition,
@@ -3589,6 +3713,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     reloadLibrary: () => bump(),
     // The mock's analysis rewrites no files, so nothing redraws.
 
+    colorNames: (source) => source ? wait(settingsOf(source.path).colors.map(color => color.name)) : (ready ? wait([...colorNames]) : notReady()),
     filterValues: (spec) => {
       if (!ready) return notReady();
       // Over the source and query alone, never the filter's own result.
@@ -3633,7 +3758,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return () => progressListeners.delete(listener);
     },
     // The fake disk above. Copies, as with the tree: the map is the mock's.
-    deviceLibraries: (path) => wait(stickLibraries.libraries(path)),
+    deviceLibraries: (path) => readFlagFromUrl("deviceConflictFixture")
+      ? Promise.reject(new Error("Both PIONEER and .PIONEER contain libraries. Reconcile them before syncing."))
+      : wait(stickLibraries.libraries(path)),
     devicePlaylistCollectionTracks: (path, format, tracks) =>
       wait(stickLibraries.collectionTracks(path, format, tracks, [...(looseTracks.get(path) ?? [])])),
     devicePlaylistEdit: (path, format, edit) => {
@@ -3749,7 +3876,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const row = all.find((r) => r.id === trackId);
       if (!row) return Promise.reject(new Error("That track is no longer in the library."));
       // A copy: the panel must not be able to edit the backend's own record.
-      return wait({ ...detailsOf(row) });
+      const detail = detailsOf(row);
+      return wait({ ...detail, dateCreatedLabel: formatShortDate(detail.dateCreated) });
     },
     trackPlaylists: (trackId) => {
       if (!ready) return notReady();

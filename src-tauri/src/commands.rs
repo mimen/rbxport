@@ -19,7 +19,7 @@ use crate::dto::{
     EditHistoryDto, FolderPlaylistDto, ImportReportDto, LibrarySummaryDto, LimiterDto, PhraseDto, RowDto, UnanalysedTrackDto, UnanalysedTracksDto,
     TreeNodeDto, ViewHandleDto, ViewSpecDto,
     BackupDto, CountedDto, DeviceSyncStateDto, DuplicateGroupDto, DuplicateTrackDto, DuplicatesDto,
-    ExportProgressDto, FilterValuesDto, ItunesLibraryDto, MissingExportFileDto, SmartConditionDto, SmartRuleDto, SyncDeviceReportDto, SyncPlaylistDto, SyncProgressDto, TagCategoryDto,
+    ExportProgressDto, FilterValuesDto, ItunesLibraryDto, MissingExportFileDto, MissingExportPlaylistDto, SmartConditionDto, SmartRuleDto, SyncDeviceReportDto, SyncPlaylistDto, SyncProgressDto, TagCategoryDto,
     XmlImportReportDto,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -312,11 +312,15 @@ pub async fn fetch_rows(
                 .with_detail(format!("len {len} exceeds the {MAX_ROWS}-row cap")),
         );
     }
+    let extra_columns = extra_columns.unwrap_or_default();
     if let Some(device) = state.device_view(view_id) {
-        return crate::device_library::fetch_rows(&device, offset, len);
+        return blocking("fetch_device_rows", move || {
+            let mut rows = crate::device_library::fetch_rows(&device, offset, len)?;
+            crate::system_dates::rows(&mut rows, &extra_columns);
+            Ok(rows)
+        }).await;
     }
     let library = state.library()?;
-    let extra_columns = extra_columns.unwrap_or_default();
     let handle = Arc::clone(&state);
     if let Some(folder) = state.folder_view(view_id) {
         let mut rows = crate::explorer::fetch_rows(library, folder, offset, len).await?;
@@ -325,6 +329,7 @@ pub async fn fetch_rows(
         } else {
             blocking("fetch_row_details", move || {
                 enrich_rows(&handle, &mut rows, &extra_columns)?;
+                crate::system_dates::rows(&mut rows, &extra_columns);
                 Ok(rows)
             }).await
         }
@@ -338,6 +343,7 @@ pub async fn fetch_rows(
                 row.track_no = view.track_no_at(offset.saturating_add(position));
             }
             if !extra_columns.is_empty() { enrich_rows(&handle, &mut rows, &extra_columns)?; }
+            crate::system_dates::rows(&mut rows, &extra_columns);
             Ok(rows)
         })
         .await
@@ -477,8 +483,7 @@ pub async fn track_waveform(
     // A stick's own track, from the Devices tree: its analysis is on the
     // stick, not in the library (#319).
     if let Some(assets) = state.device_assets(&track_id) {
-        let dat = assets.analysis_dat();
-        return blocking("track_waveform", move || Ok(dat.map(|dat| waveform_of(&dat, &kind, from, len)).unwrap_or_default()))
+        return blocking("track_waveform", move || Ok(device_waveform_of(&assets, &kind, from, len)))
             .await
             .map(tauri::ipc::Response::new);
     }
@@ -577,7 +582,16 @@ pub(crate) fn waveform_of(dat: &std::path::Path, kind: &str, from: Option<u32>, 
     let (sibling, tag, stride) = waveform_layout(kind);
     let file = sibling.map_or_else(|| dat.to_path_buf(), |ext| rbl_anlz::sibling(dat, ext));
 
-    let Ok(anlz) = rbl_anlz::Anlz::read(&file) else {
+    waveform_file(&file, tag, stride, from, len)
+}
+
+pub(crate) fn device_waveform_of(assets: &crate::device_library::DeviceAssets, kind: &str, from: Option<u32>, len: Option<u32>) -> Vec<u8> {
+    let (extension, tag, stride) = waveform_layout(kind);
+    assets.waveform_file(extension).map(|file| waveform_file(&file, tag, stride, from, len)).unwrap_or_default()
+}
+
+fn waveform_file(file: &std::path::Path, tag: [u8; 4], stride: usize, from: Option<u32>, len: Option<u32>) -> Vec<u8> {
+    let Ok(anlz) = rbl_anlz::Anlz::read(file) else {
         // Analysis missing on disk: draw nothing rather than fail the view.
         return Vec::new();
     };
@@ -1282,6 +1296,7 @@ pub async fn link_take_master_tempo(state: State<'_, Arc<AppState>>) -> AppResul
 /// rekordbox 7.2.18 manual p. 256); only the Sync Manager's SYNC makes a
 /// stick hold exactly a selection (#304).
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "USB export IPC fields captured as one immutable job")]
 pub async fn export_playlist<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -1292,6 +1307,7 @@ pub async fn export_playlist<R: tauri::Runtime>(
     defaults: Option<crate::device_settings::StickDefaultsDto>,
     delete_unlisted_music: Option<bool>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    xdj_r1_support: Option<bool>,
 ) -> AppResult<ExportReportDto> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1299,7 +1315,8 @@ pub async fn export_playlist<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_playlist", move || {
         let destination = std::path::Path::new(&destination);
-        let reservation = reserve_export(&progress_app, destination)?;
+        let mut reservation = reserve_export(&progress_app, destination)?;
+        reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
         let selection = playlist_export_selection(&state, &library, &share, destination, &playlist, delete_unlisted_music.unwrap_or(false))?;
         write_export_registered(&progress_app, destination, &selection, defaults.as_ref(), compatibility_format, &reservation)
     })
@@ -1389,6 +1406,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
     delete_unlisted_music: Option<bool>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
     verify_all: Option<bool>,
+    xdj_r1_support: Option<bool>,
 ) -> AppResult<Vec<SyncDeviceReportDto>> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1402,7 +1420,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
             unique.push(destination);
         }
         let reservations: Vec<_> = destinations.iter().map(|path| reserve_export(&app, std::path::Path::new(path)).map(|mut ticket| {
-            ticket.verify_all = verify_all.unwrap_or(false); ticket
+            ticket.verify_all = verify_all.unwrap_or(false); ticket.xdj_r1_support = xdj_r1_support.unwrap_or(false); ticket
         })).collect();
         let selection =
             ExportSelection::from_playlists(&state, &library, &share, &playlists, automatic.unwrap_or(false))?;
@@ -1454,22 +1472,54 @@ pub async fn validate_export_files(
     blocking("validate_export_files", move || {
         let selection =
             ExportSelection::from_playlists(&state, &library, &share, &playlists, false)?;
-        Ok(selection.tracks.into_iter().filter_map(|track| {
-            if track.source_path.is_file() {
-                return None;
-            }
-            Some(MissingExportFileDto {
-                title: if track.title.is_empty() {
-                    "Untitled track".to_owned()
-                } else {
-                    track.title
-                },
-                path: track.source_path.to_string_lossy().into_owned(),
-            })
-        })
-        .collect())
+        Ok(missing_export_files(&selection, std::path::Path::is_file))
     })
     .await
+}
+
+/// Uses only the already materialized selection: no library query, rule
+/// evaluation or filesystem walk is needed to attribute its missing tracks.
+fn missing_export_files(
+    selection: &ExportSelection,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Vec<MissingExportFileDto> {
+    let mut files = Vec::new();
+    let positions: Vec<_> = selection.tracks.iter().map(|track| {
+        if exists(&track.source_path) { return None; }
+        let at = files.len();
+        files.push(MissingExportFileDto {
+            id: track.id.to_string(),
+            title: if track.title.is_empty() { "Untitled track".to_owned() } else { track.title.clone() },
+            path: track.source_path.to_string_lossy().into_owned(),
+            playlists: Vec::new(),
+        });
+        Some(at)
+    }).collect();
+    if files.is_empty() { return files; }
+    let by_id: std::collections::HashMap<_, _> = selection.playlists.iter().map(|playlist| (playlist.id, playlist)).collect();
+    for playlist in selection.playlists.iter().filter(|playlist| !playlist.folder) {
+        // Repeated entries of one track are one containing playlist, while
+        // another selected playlist containing that track is still listed.
+        let mut seen = std::collections::HashSet::new();
+        let missing: Vec<_> = playlist.track_indices.iter()
+            .filter_map(|&index| positions.get(index).copied().flatten())
+            .filter(|&index| seen.insert(index)).collect();
+        if missing.is_empty() { continue; }
+        let mut parts = vec![playlist.name.as_str()];
+        let mut parent = playlist.parent_id;
+        let mut visited = std::collections::HashSet::from([playlist.id]);
+        while parent != 0 && visited.insert(parent) {
+            let Some(folder) = by_id.get(&parent).filter(|folder| folder.folder) else { break; };
+            parts.push(folder.name.as_str());
+            parent = folder.parent_id;
+        }
+        parts.reverse();
+        let path = parts.join(" / ");
+        for at in missing {
+            files[at].playlists.push(MissingExportPlaylistDto { id: playlist.id.to_string(), path: path.clone() });
+        }
+    }
+    files
 }
 
 #[allow(clippy::too_many_arguments, reason = "one independent USB sync worker")]
@@ -1555,6 +1605,7 @@ pub async fn estimate_sync(
     destinations: Vec<String>,
     delete_unlisted_music: Option<bool>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    xdj_r1_support: Option<bool>,
 ) -> AppResult<Vec<crate::dto::SyncEstimateDto>> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1573,7 +1624,7 @@ pub async fn estimate_sync(
                 let plan = match &selection {
                     Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
                     Ok(selection) => {
-                        let options = rbl_export::ExportOptions { sync: Some(&selection.sync), compatibility: compatibility_format,
+                        let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
                             cache: Some(&EXPORT_CACHE), ..Default::default() };
                         selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false)
                             .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
@@ -1624,6 +1675,7 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
     destination: String,
     defaults: Option<crate::device_settings::StickDefaultsDto>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    xdj_r1_support: Option<bool>,
 ) -> AppResult<ExportReportDto> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1631,7 +1683,8 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_tracks_to_device", move || {
         let stick = std::path::Path::new(&destination);
-        let reservation = reserve_export(&progress_app, stick)?;
+        let mut reservation = reserve_export(&progress_app, stick)?;
+        reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
         let selection = track_export_selection(&state, &library, &share, stick, &tracks)?;
         write_export_registered(&progress_app, stick, &selection, defaults.as_ref(), compatibility_format, &reservation)
     })
@@ -2125,6 +2178,7 @@ pub(crate) struct ExportReservation<R: tauri::Runtime> { // fork: remote-usb
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>, started: std::time::Instant, // fork: remote-usb
     pub(crate) volume: Option<rbl_core::durable::VolumeIdentity>, // fork: remote-usb
     pub(crate) verify_all: bool, // fork: remote-usb
+    pub(crate) xdj_r1_support: bool, // fork: remote-usb
 }
 
 impl<R: tauri::Runtime> ExportReservation<R> {
@@ -2173,7 +2227,7 @@ pub(crate) fn reserve_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>, desti
     jobs.insert(path.clone(), progress.clone());
     drop(jobs); drop(controls);
     let _ = tauri::Emitter::emit(app, "export:progress", progress);
-    Ok(ExportReservation { app: app.clone(), path, id, cancel, started: std::time::Instant::now(), volume: Some(volume), verify_all: false })
+    Ok(ExportReservation { app: app.clone(), path, id, cancel, started: std::time::Instant::now(), volume: Some(volume), verify_all: false, xdj_r1_support: false })
 }
 
 pub(crate) fn set_export_stage<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &std::path::Path, state: &'static str) { // fork: remote-usb
@@ -2310,6 +2364,10 @@ pub(crate) fn write_export_registered<R: tauri::Runtime>( // fork: remote-usb
     reservation: &ExportReservation<R>,
 ) -> AppResult<ExportReportDto> {
     reservation.check(destination)?;
+    // rekordbox keeps the computer from idle sleep while it runs, exports
+    // included. [ASSUME] Idle sleep part-way through a long sync may also
+    // cut the stick off under the writes; that is not established.
+    let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is writing to {}", destination.display()));
     let total = u32::try_from(selection.tracks.len()).unwrap_or(u32::MAX);
     let path = destination.to_string_lossy().into_owned();
     let cancel = &reservation.cancel;
@@ -2359,15 +2417,15 @@ pub(crate) fn write_export_registered<R: tauri::Runtime>( // fork: remote-usb
     };
     emit("preparing", 0, String::new(), None);
     let done = std::cell::Cell::new(0);
-    let result = write_export_with_phase(
+    let result = write_export(
         destination, selection, defaults, compatibility_format,
         reservation.volume.as_ref(),
         reservation.verify_all,
+        reservation.xdj_r1_support,
         &mut |p| {
             done.set(u32::try_from(p.done).unwrap_or(u32::MAX));
             emit(p.stage, done.get(), p.title.clone(), Some(p));
         },
-        &mut |phase| emit(phase, 0, String::new(), None),
         &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
     )
     .map_err(|error| disconnected_during_export(destination, error));
@@ -2401,20 +2459,108 @@ fn sync_error(e: &rbl_export::ExportError) -> AppError {
             ErrorKind::ReadOnly,
             "Not enough space available on the device",
         ).with_detail(format!("({io})")),
+        rbl_export::ExportError::Io(io) if media_failed(io) => AppError::new(ErrorKind::Internal, MEDIA_FAILED)
+            .with_detail(format!("({io})")),
+        _ if export_media_failed(e) => AppError::new(ErrorKind::Internal, MEDIA_FAILED)
+            .with_detail(format!("({e})")),
         _ => AppError::new(ErrorKind::Internal, e.to_string()),
     }
 }
 
+fn export_media_failed(error: &rbl_export::ExportError) -> bool {
+    use rbl_export::{ExportError, PublicationError};
+    match error {
+        ExportError::Io(io) => media_failure_source(io),
+        // The exporter also uses this for a read or write failure on media
+        // that is still mounted. The caller checks for a disconnected USB.
+        ExportError::DeviceGone => true,
+        ExportError::Publication(error) => match error {
+            PublicationError::CommitRecoveryRequired { cause, rollback } => {
+                media_failure_source(cause) || media_failure_source(rollback)
+            }
+            PublicationError::VerificationRecoveryRequired { cause, rollback } => {
+                export_media_failed(cause) || media_failure_source(rollback)
+            }
+            PublicationError::PreviousLibraryRestored(cause) => export_media_failed(cause),
+        },
+        _ => false,
+    }
+}
+
+/// What a sync says when the stick itself failed a read or write while it
+/// stayed connected (#661). rekordbox says only "An error occurred while
+/// exporting." (rekordbox 7.2.19, `BrowseBasicView::dbMessageExportError`);
+/// the operating system's "Input/output error (os error 5)" follows as the
+/// detail. Syncing again writes to the same failing drive, so the message
+/// says to stop and check it first.
+const MEDIA_FAILED: &str = "An error occurred while exporting: the USB drive could not read or write its data. \
+    The drive may be failing, or it lost power for a moment. Copy anything you need off it and check it with \
+    Disk Utility First Aid (Mac) or Error checking (Windows) before syncing to it again.";
+
+#[cfg(unix)]
+const MEDIA_FAILURE_CODES: &[i32] = &[5];
+#[cfg(windows)]
+const MEDIA_FAILURE_CODES: &[i32] = &[23, 483, 1117];
+#[cfg(not(any(unix, windows)))]
+const MEDIA_FAILURE_CODES: &[i32] = &[];
+
+/// EIO on Unix, or CRC, device hardware and I/O device errors on Windows.
+/// Recovery errors may contain arbitrary file names, so check the actual
+/// error sources and the narrowly formatted tempfile error.
+fn media_failure_source(error: &std::io::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(inner) = source {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            if io.raw_os_error().is_some_and(|code| MEDIA_FAILURE_CODES.contains(&code)) {
+                return true;
+            }
+            source = io.get_ref().map(|inner| inner as _);
+        } else {
+            source = inner.source();
+            // tempfile's opaque leaf exposes the OS error only at the
+            // start of "<OS error> at path <quoted path>". Never scan the path.
+            if source.is_none() {
+                let text = inner.to_string();
+                if MEDIA_FAILURE_CODES.iter().any(|&code| {
+                    let os_error = std::io::Error::from_raw_os_error(code).to_string();
+                    text.strip_prefix(&os_error)
+                        .is_some_and(|tail| tail.starts_with(" at path \"") && tail.ends_with('"'))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Older export errors may have only the OS text after losing their source.
+fn media_failed(error: &std::io::Error) -> bool {
+    if media_failure_source(error) { return true; }
+    // A filename can contain an OS-looking code. When the actual I/O kind
+    // says this is a collision, permission or other definite non-media
+    // failure, do not let that path turn the text fallback into evidence.
+    // Real raw/source errno evidence above still takes precedence.
+    if matches!(error.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        | std::io::ErrorKind::Unsupported | std::io::ErrorKind::StorageFull
+        | std::io::ErrorKind::IsADirectory) {
+        return false;
+    }
+    let text = error.to_string();
+    MEDIA_FAILURE_CODES.iter().any(|code| text.contains(&format!("(os error {code})")))
+}
+
 #[allow(clippy::too_many_arguments, reason = "export options and independent progress/cancellation callbacks")]
-fn write_export_with_phase(
+fn write_export(
     destination: &std::path::Path,
     selection: &ExportSelection,
     defaults: Option<&crate::device_settings::StickDefaultsDto>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
     expected_volume: Option<&rbl_core::durable::VolumeIdentity>,
     verify_all: bool,
+    xdj_r1_support: bool,
     progress: &mut dyn FnMut(&rbl_export::ExportProgress),
-    phase: &mut dyn FnMut(&'static str),
     cancelled: &dyn Fn() -> bool,
 ) -> AppResult<ExportReportDto> {
     if !destination.is_dir() {
@@ -2460,13 +2606,13 @@ fn write_export_with_phase(
             cache: Some(&EXPORT_CACHE),
             expected_volume,
             verify_all,
+            xdj_r1_support,
         },
         progress,
         cancelled,
     )
     .map_err(|e| sync_error(&e))?;
     if !report.verified { return Err(AppError::internal("The exported generation was not verified.")); }
-    phase("finalizing");
 
     Ok(ExportReportDto {
         up_to_date: report.up_to_date,
@@ -2514,29 +2660,44 @@ pub async fn list_devices() -> AppResult<Vec<DeviceDto>> {
     blocking("list_devices", || {
         let (devices, surveyed) = rbl_devices::list_surveyed();
         log_disks_if_changed(&surveyed);
-        Ok(devices
-            .into_iter()
-            .map(|device| {
-                let found = rbl_devices::inspect(&device.mount_point);
-                DeviceDto {
-                    name: device.name,
-                    path: device.mount_point.to_string_lossy().into_owned(),
-                    total_bytes: device.total_bytes,
-                    free_bytes: device.free_bytes,
-                    file_system: device.file_system,
-                    removable: device.removable,
-                    volume_id: device.volume_id,
-                    export: found.map(|export| DeviceExportDto {
-                        tracks: u32::try_from(export.tracks).unwrap_or(u32::MAX),
-                        playlists: u32::try_from(export.playlists).unwrap_or(u32::MAX),
-                        ours: export.ours,
-                        written: export.written,
-                    }),
-                }
-            })
-            .collect())
+        Ok(device_dtos(devices, rbl_devices::inspect_now))
     })
     .await
+}
+
+/// A device row for each volume, whatever `inspect` finds. A stick an export
+/// is writing stays listed, marked busy, rather than holding the list back.
+fn device_dtos(
+    devices: Vec<rbl_devices::Device>,
+    inspect: impl Fn(&std::path::Path) -> rbl_devices::Inspection,
+) -> Vec<DeviceDto> {
+    devices
+        .into_iter()
+        .map(|device| {
+            let inspection = inspect(&device.mount_point);
+            let busy = inspection == rbl_devices::Inspection::Busy;
+            let found = match inspection {
+                rbl_devices::Inspection::Found(export) => Some(export),
+                rbl_devices::Inspection::Empty | rbl_devices::Inspection::Busy => None,
+            };
+            DeviceDto {
+                name: device.name,
+                path: device.mount_point.to_string_lossy().into_owned(),
+                total_bytes: device.total_bytes,
+                free_bytes: device.free_bytes,
+                file_system: device.file_system,
+                removable: device.removable,
+                volume_id: device.volume_id,
+                export: found.map(|export| DeviceExportDto {
+                    tracks: u32::try_from(export.tracks).unwrap_or(u32::MAX),
+                    playlists: u32::try_from(export.playlists).unwrap_or(u32::MAX),
+                    ours: export.ours,
+                    written: export.written,
+                }),
+                busy,
+            }
+        })
+        .collect()
 }
 
 /// Where a track's audio is read from.
@@ -2609,15 +2770,17 @@ fn read_analysis(share: &std::path::Path, relative: &str) -> AppResult<Vec<(Stri
 pub async fn track_beats(
     state: State<'_, Arc<AppState>>,
     track: String,
+    device_source: Option<crate::dto::DeviceTrackSourceDto>,
 ) -> AppResult<tauri::ipc::Response> {
-    let dat = analysis_dat(&state, &track)?;
+    let dat = if device_source.is_none() { analysis_dat(&state, &track)? } else { None };
     blocking("track_beats", move || {
+        let _lease = device_source.as_ref().map(|source| rbl_core::durable::read_lease(std::path::Path::new(&source.path))).transpose().map_err(|e| AppError::internal(e.to_string()))?;
+        let dat = if let Some(source) = device_source {
+            crate::device_library::grid_assets(&source, &track)?.analysis_dat()
+        } else { dat };
         let Some(dat) = dat else { return Ok(Vec::new()) };
-        let beats = read_beat_grid(&dat);
-        Ok(encode_beat_grid(&beats))
-    })
-    .await
-    .map(tauri::ipc::Response::new)
+        Ok(encode_beat_grid(&read_beat_grid(&dat)))
+    }).await.map(tauri::ipc::Response::new)
 }
 
 /// A track's beat grid from its `.DAT`: milliseconds, the beat's number in
@@ -2698,7 +2861,13 @@ pub async fn deck_load<R: tauri::Runtime>(
     let engine = player.engine(&app)?;
     let which = crate::player::deck_of(&deck);
     // The engine's own thread does the opening; this only hands it the path.
-    engine.load_as(which, &path, load_id);
+    // Capture the actual resolved path before the worker can install it.
+    // Later library reloads/relocations cannot reinterpret this audio owner.
+    {
+        let mut sources = player.loaded_sources.lock();
+        sources.insert(which, (load_id.max(1), track.clone(), path.clone()));
+        engine.load_as(which, &path, load_id);
+    }
     player.loaded_tracks.lock().insert(which, track.clone());
     // And the grid, for the metronome. Read off the async thread: it is a
     // file, and the deck is loading on its own thread anyway.
@@ -2801,6 +2970,7 @@ pub async fn deck_unload(
     deck: String,
 ) -> AppResult<()> {
     player.loaded_tracks.lock().remove(&crate::player::deck_of(&deck));
+    player.loaded_sources.lock().remove(&crate::player::deck_of(&deck));
     if let Some(engine) = player.opened() {
         engine.unload(crate::player::deck_of(&deck));
     }
@@ -2882,20 +3052,25 @@ pub async fn deck_seek<R: tauri::Runtime>(
 
 /// Moves a deck's playhead by `by_ms` from where the engine has it.
 #[tauri::command]
-pub async fn deck_move(
+pub async fn deck_move<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     player: State<'_, Arc<crate::player::Player>>,
     deck: String,
     by_ms: f64,
 ) -> AppResult<()> {
     if let Some(engine) = player.opened() {
         engine.move_ms(crate::player::deck_of(&deck), by_ms);
+        // So the interface sees where it landed even while paused, when no
+        // tick is running.
+        crate::player::start_ticker(&app);
     }
     Ok(())
 }
 
 /// Count grid beats from the engine head when the command arrives.
 #[tauri::command]
-pub async fn deck_move_grid(
+pub async fn deck_move_grid<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     player: State<'_, Arc<crate::player::Player>>,
     deck: String,
     grid_times_ms: Vec<f64>,
@@ -2903,6 +3078,8 @@ pub async fn deck_move_grid(
 ) -> AppResult<()> {
     if let Some(engine) = player.opened() {
         engine.move_grid_beats(crate::player::deck_of(&deck), &grid_times_ms, beats);
+        // As `deck_seek`: a paused deck has no tick running to report the move.
+        crate::player::start_ticker(&app);
     }
     Ok(())
 }
@@ -2943,6 +3120,20 @@ pub async fn deck_move_loop<R: tauri::Runtime>(
             crate::player::deck_of(&deck), in_ms, out_ms, head_by_ms, &grid_times_ms, beats,
         );
         crate::player::start_ticker(&app);
+    }
+    Ok(())
+}
+
+/// Arms or clears the loaded track's saved Active Loop without seeking.
+#[tauri::command]
+pub async fn deck_set_active_loop(
+    player: State<'_, Arc<crate::player::Player>>,
+    deck: String,
+    in_ms: Option<f64>,
+    out_ms: Option<f64>,
+) -> AppResult<()> {
+    if let Some(engine) = player.opened() {
+        engine.set_active_loop_ms(crate::player::deck_of(&deck), in_ms.zip(out_ms));
     }
     Ok(())
 }
@@ -3458,7 +3649,7 @@ pub async fn track_vocals(
         let Ok(two) = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")) else {
             return Ok(Vec::new());
         };
-        Ok(window_of(two.vocals().unwrap_or_default(), 1, from, len))
+        Ok(window_of(two.vocals().as_deref().unwrap_or_default(), 1, from, len))
     })
     .await
     .map(tauri::ipc::Response::new)
@@ -4661,11 +4852,16 @@ pub async fn open_backup_directory<R: tauri::Runtime>(
 ) -> AppResult<()> {
     let path = state.backup_destination();
     blocking("open_backup_directory", move || {
+        // `internal` logs its argument and the webview shows it after the
+        // generic sentence, so the folder and the cause go in that one string.
+        // A later `with_detail` would replace the explanation with the bare
+        // error, leaving the log without the cause and the alert without the
+        // explanation.
         crate::durable::create_dir_all(&path).map_err(|e| {
-            AppError::internal("The backup folder could not be created.").with_detail(e.to_string())
+            AppError::internal(format!("The backup folder {} could not be created: {e}", path.display()))
         })?;
         app.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| {
-            AppError::internal("The backup folder could not be opened.").with_detail(e.to_string())
+            AppError::internal(format!("The backup folder {} could not be opened: {e}", path.display()))
         })
     }).await
 }
@@ -4738,6 +4934,31 @@ pub async fn record_play<R: tauri::Runtime>(
         let _ = tauri::Emitter::emit(&emitter, crate::link::PLAYED_CHANGED, ());
     }
     Ok(generation)
+}
+
+/// Match the visible window to confirmed deck owners using indexed audio
+/// paths. No database/file IO, transport polling or collection scan.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri injects State by value")]
+pub fn loaded_rows(state: State<'_, Arc<AppState>>, player: State<'_, Arc<crate::player::Player>>, rows: Vec<String>, tracks: Vec<(String, u64)>) -> AppResult<Vec<String>> {
+    if rows.len() > MAX_ROWS as usize || tracks.len() > 2 {
+        return Err(AppError::new(ErrorKind::Malformed, "Too many loaded-track candidates."));
+    }
+    let Some(engine) = player.opened() else { return Ok(Vec::new()) };
+    // Same ordering as the handoff: observe the receipt after its clock
+    // has been handed the corresponding request.
+    let sources = player.loaded_sources.lock();
+    let snapshot = engine.snapshot();
+    let paths: Vec<_> = [(rbl_deck::Deck::A, snapshot.a), (rbl_deck::Deck::B, snapshot.b)].into_iter()
+        .filter_map(|(deck, current)| sources.get(&deck).filter(|(request, id, _)|
+            current.loaded && current.load_id == *request && tracks.iter().any(|(owner, expected)| owner == id && expected == request)).map(|(_, id, path)| (id, path))).collect();
+    let library = state.library()?;
+    // A device file ID keeps the DB spelling even when opening resolved its
+    // case on the stick. Its exact captured alias remains bound to this load;
+    // numeric library IDs must still match their current audio path.
+    Ok(rows.into_iter().filter(|id| library.audio_path_of(id).is_some_and(|path|
+        !path.is_empty() && paths.iter().any(|(source, loaded)|
+            std::path::Path::new(path) == loaded.as_path() || (id.starts_with("file:") && id == *source)))).collect())
 }
 
 /// The tracks the track list colours as played, by id (#540).
@@ -4972,7 +5193,82 @@ pub async fn filter_values(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{expand_import_paths, read_analysis};
+    use super::{device_dtos, expand_import_paths, read_analysis};
+
+
+    #[test]
+    fn missing_export_context_checks_each_selected_track_once_without_library_access() {
+        use rbl_export::{SourcePlaylist, SourceTrack};
+        let checked = std::cell::Cell::new(0);
+        let selection = super::ExportSelection {
+            tracks: vec![
+                SourceTrack { id: 1, title: "Play".into(), source_path: "same.wav".into(), ..Default::default() },
+                SourceTrack { id: 2, title: "Play".into(), source_path: "same.wav".into(), ..Default::default() },
+                SourceTrack { id: 3, title: String::new(), source_path: "present.wav".into(), ..Default::default() },
+            ],
+            playlists: vec![
+                SourcePlaylist { id: 7, name: "Folder".into(), folder: true, track_indices: vec![0], ..Default::default() },
+                SourcePlaylist { id: 8, name: "Play".into(), parent_id: 7, track_indices: vec![0, 0, 2, usize::MAX], ..Default::default() },
+                SourcePlaylist { id: 9, name: "Play".into(), track_indices: vec![0, 1], ..Default::default() },
+            ],
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false,
+        };
+        let files = super::missing_export_files(&selection, |path| {
+            checked.set(checked.get() + 1);
+            path == std::path::Path::new("present.wav")
+        });
+        assert_eq!(checked.get(), 3, "one existence check per unique export track, not playlist occurrence");
+        assert_eq!(files.len(), 2, "identity is not inferred from shared title or audio path");
+        assert_eq!((files[0].id.as_str(), files[1].id.as_str()), ("1", "2"));
+        assert_eq!(files[0].playlists.iter().map(|p| (p.id.as_str(), p.path.as_str())).collect::<Vec<_>>(),
+            [("8", "Folder / Play"), ("9", "Play")]);
+        assert_eq!(files[1].playlists.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["9"]);
+    }
+
+    #[test]
+    fn missing_export_context_bounds_malformed_folder_ancestry() {
+        use rbl_export::{SourcePlaylist, SourceTrack};
+        let selection = super::ExportSelection {
+            tracks: vec![SourceTrack { id: 1, ..Default::default() }],
+            playlists: vec![
+                SourcePlaylist { id: 7, parent_id: 7, name: "Cycle".into(), folder: true, ..Default::default() },
+                SourcePlaylist { id: 8, parent_id: 7, name: "Play".into(), track_indices: vec![0], ..Default::default() },
+                SourcePlaylist { id: 9, parent_id: 99, name: "Other".into(), track_indices: vec![0], ..Default::default() },
+            ],
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false,
+        };
+        let files = super::missing_export_files(&selection, |_| false);
+        assert_eq!(files[0].title, "Untitled track");
+        assert_eq!(files[0].playlists.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["Cycle / Play", "Other"]);
+    }
+
+    fn volume(name: &str) -> rbl_devices::Device {
+        rbl_devices::Device {
+            name: name.into(),
+            mount_point: std::path::PathBuf::from(name),
+            total_bytes: 8,
+            free_bytes: 4,
+            file_system: "FAT32".into(),
+            removable: true,
+            volume_id: name.into(),
+        }
+    }
+
+    /// #798: a stick an export is writing stays in the list, marked busy,
+    /// and does not hide the other sticks.
+    #[test]
+    fn a_busy_stick_stays_listed_beside_the_others() {
+        let listed = device_dtos(vec![volume("G"), volume("H")], |path| {
+            if path.ends_with("G") {
+                rbl_devices::Inspection::Busy
+            } else {
+                rbl_devices::Inspection::Empty
+            }
+        });
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].busy && listed[0].export.is_none());
+        assert!(!listed[1].busy);
+    }
 
     #[test]
     fn imported_dat_grid_correction_reaches_track_beats_and_metronome() {
@@ -5024,6 +5320,242 @@ mod tests {
         assert_eq!(super::sync_error(&rbl_export::ExportError::Cancelled).kind, crate::error::ErrorKind::Cancelled);
         let other = super::sync_error(&rbl_export::ExportError::Io(std::io::Error::other("bad sector")));
         assert_eq!((other.kind, other.message.as_str()), (crate::error::ErrorKind::Internal, "bad sector"));
+    }
+
+    /// A stick that fails a write while still mounted says the drive failed
+    /// and to check it before syncing again, not only the OS error, which
+    /// stays as the detail (#661). The staging error is the one the reporter
+    /// saw: `tempfile` and the export's context each re-wrap it, dropping
+    /// the code but keeping the OS text.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_fails_a_write_says_to_check_it_before_syncing_again() {
+        let eio = std::io::Error::from_raw_os_error(5);
+        let staging = std::io::Error::new(eio.kind(), format!(
+            "Could not create a staging folder in /Volumes/MUSIC USB: {eio} at path \"/Volumes/MUSIC USB/.rbxport-staging-Qx6Fvi\""
+        ));
+        let error = super::sync_error(&rbl_export::ExportError::Io(staging));
+        assert_eq!(error.message, super::MEDIA_FAILED);
+        assert!(error.message.starts_with("An error occurred while exporting"));
+        assert!(error.full_message().ends_with("(Could not create a staging folder in /Volumes/MUSIC USB: Input/output error (os error 5) at path \"/Volumes/MUSIC USB/.rbxport-staging-Qx6Fvi\")"));
+        // The code itself, and the code behind a wrapper that keeps it.
+        assert_eq!(super::sync_error(&rbl_export::ExportError::Io(std::io::Error::from_raw_os_error(5))).message, super::MEDIA_FAILED);
+        let wrapped = std::io::Error::other(std::io::Error::from_raw_os_error(5));
+        assert!(super::media_failed(&wrapped));
+        // A write the export reports as the device going away, with the stick
+        // still mounted, is the same failure.
+        assert_eq!(super::sync_error(&rbl_export::ExportError::DeviceGone).message, super::MEDIA_FAILED);
+        // Other failures keep their own words.
+        assert!(!super::media_failed(&std::io::Error::from_raw_os_error(30)));
+        assert!(!super::media_failed(&std::io::Error::other("Read-only file system (os error 50)")));
+        assert!(!super::media_failed(&std::io::Error::other("bad sector")));
+        let read_only = super::sync_error(&rbl_export::ExportError::Io(std::io::Error::from_raw_os_error(30)));
+        assert_eq!(read_only.message, "Read-only file system (os error 30)");
+    }
+
+    /// Windows reports a failing stick as a CRC (data) error or an I/O
+    /// device error, never as code 5, which is "Access is denied" there.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_that_fails_a_write_on_windows_says_to_check_it() {
+        assert!(super::media_failed(&std::io::Error::from_raw_os_error(23)));
+        assert!(super::media_failed(&std::io::Error::from_raw_os_error(1117)));
+        assert!(!super::media_failed(&std::io::Error::from_raw_os_error(5)));
+        // A write-protected stick or a file another program holds keeps the
+        // operating system's own words, not "the drive may be failing".
+        for code in [5, 19, 32] {
+            let error = super::sync_error(&rbl_export::ExportError::Io(std::io::Error::from_raw_os_error(code)));
+            assert_ne!(error.message, super::MEDIA_FAILED, "os error {code}");
+        }
+    }
+
+    #[test]
+    fn database_io_errors_keep_the_existing_sync_classification() {
+        fn flush_error(code: i32) -> rbl_export::ExportError {
+            let raw = std::io::Error::from_raw_os_error(code);
+            rbl_export::ExportError::from(rbl_onelibrary::Error::Io(std::io::Error::new(
+                raw.kind(), format!("could not flush the new database: {raw}"),
+            )))
+        }
+        #[cfg(unix)]
+        let media = [5];
+        #[cfg(windows)]
+        let media = [23, 483, 1117];
+        #[cfg(not(any(unix, windows)))]
+        let media: [i32; 0] = [];
+        for code in media {
+            let mapped = flush_error(code);
+            let error = super::sync_error(&mapped);
+            assert_eq!(error.message, super::MEDIA_FAILED, "os error {code}");
+            assert_eq!(error.detail, Some(format!("({mapped})")));
+            // The other export-error consumer keeps its existing generic
+            // device-library wording and the identical detailed context.
+            let device = crate::device_library::device_error(&mapped);
+            assert_eq!(device.kind, crate::error::ErrorKind::Internal);
+            assert_eq!(device.message, "The device library could not be read or written.");
+            assert_eq!(device.detail, Some(mapped.to_string()));
+        }
+        #[cfg(unix)]
+        let full_code = 28;
+        #[cfg(windows)]
+        let full_code = 112;
+        #[cfg(any(unix, windows))]
+        {
+            let mapped = flush_error(full_code);
+            let error = super::sync_error(&mapped);
+            assert_eq!(error.kind, crate::error::ErrorKind::ReadOnly);
+            assert_eq!(error.message, "Not enough space available on the device");
+            assert_eq!(error.detail, Some(format!("({mapped})")));
+        }
+        #[cfg(target_vendor = "apple")]
+        let controls = [2, 13, 30, 45, 102];
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let controls = [2, 13, 30, 95];
+        #[cfg(windows)]
+        let controls = [2, 5, 19, 32, 50];
+        #[cfg(not(any(unix, windows)))]
+        let controls: [i32; 0] = [];
+        for code in controls {
+            let mapped = flush_error(code);
+            let error = super::sync_error(&mapped);
+            assert_eq!(error.message, mapped.to_string(), "os error {code}");
+            assert_ne!(error.message, super::MEDIA_FAILED);
+        }
+        // OS-looking SQL text is not a typed filesystem failure.
+        let sql = rbl_onelibrary::Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some("user text (os error 5) (os error 23)".into()),
+        ));
+        let mapped = rbl_export::ExportError::from(sql);
+        assert!(matches!(&mapped, rbl_export::ExportError::OneLibrary(_)));
+        assert_eq!(super::sync_error(&mapped).message, mapped.to_string());
+    }
+
+    #[test]
+    fn database_path_text_is_not_evidence_of_media_failure() {
+        #[cfg(unix)]
+        let media_code = 5;
+        #[cfg(windows)]
+        let media_code = 23;
+        #[cfg(not(any(unix, windows)))]
+        let media_code = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join(format!("ordinary name (os error {media_code})"));
+        std::fs::create_dir(&parent).unwrap();
+        let target = parent.join("exportLibrary.db");
+        let builder = rbl_onelibrary::build::Builder::create(&target).unwrap();
+        std::fs::write(&target, b"preserve existing bytes").unwrap();
+        let collision = builder.finish("fixture", "2026-11-25", 0).unwrap_err();
+        let mapped = rbl_export::ExportError::from(collision);
+        let kind = match &mapped {
+            rbl_export::ExportError::Io(io) => io.kind(),
+            _ => std::io::ErrorKind::Other,
+        };
+        assert_eq!(kind, std::io::ErrorKind::AlreadyExists, "collision lost its I/O kind");
+        assert_eq!(super::sync_error(&mapped).message, mapped.to_string());
+        // On filesystems lacking exclusive rename, durable::persist_new
+        // returns this path-bearing AlreadyExists context. Reproduce that
+        // existing fallback shape without mounting a removable filesystem.
+        let fallback = std::io::Error::new(kind, format!("{} already exists", target.display()));
+        let fallback = rbl_onelibrary::Error::Io(std::io::Error::new(fallback.kind(),
+            format!("could not move the new database into place: {fallback}")));
+        let mapped = rbl_export::ExportError::from(fallback);
+        assert_eq!(super::sync_error(&mapped).message, mapped.to_string(), "a path is not an OS failure code");
+        assert_eq!(std::fs::read(target).unwrap(), b"preserve existing bytes");
+        // Definite typed/source evidence still takes precedence; only the
+        // fallback from an otherwise unstructured message is constrained.
+        #[cfg(any(unix, windows))]
+        assert!(super::media_failed(&std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+            std::io::Error::from_raw_os_error(media_code))));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn publication_recovery_keeps_media_failure_and_recovery_details() {
+        use rbl_export::{ExportError, PublicationError};
+        use std::io::Error;
+
+        #[cfg(unix)]
+        let media_code = 5;
+        #[cfg(windows)]
+        let media_code = 1117;
+        let media = || Error::from_raw_os_error(media_code);
+        let tempfile_error = || Error::new(media().kind(), format!("{} at path \"fixture\"", media()));
+        let conflict = || ExportError::Conflict(format!("Database disagrees with Track (os error {media_code})"));
+        let permission = || Error::new(std::io::ErrorKind::PermissionDenied, "could not write the rollback marker");
+        for failure in [
+            PublicationError::CommitRecoveryRequired { cause: media(), rollback: permission() },
+            PublicationError::VerificationRecoveryRequired { cause: Box::new(conflict()), rollback: media() },
+            PublicationError::VerificationRecoveryRequired { cause: Box::new(conflict()), rollback: tempfile_error() },
+            PublicationError::PreviousLibraryRestored(Box::new(media().into())),
+        ] {
+            let failure = ExportError::from(failure);
+            let error = super::sync_error(&failure);
+            assert_eq!(error.message, super::MEDIA_FAILED);
+            assert_eq!(error.detail, Some(format!("({failure})")));
+        }
+        for failure in [
+            PublicationError::CommitRecoveryRequired { cause: permission(), rollback: permission() },
+            PublicationError::VerificationRecoveryRequired { cause: Box::new(conflict()), rollback: permission() },
+            PublicationError::PreviousLibraryRestored(Box::new(conflict())),
+        ] {
+            let expected_device_message = failure.to_string();
+            let failure = ExportError::from(failure);
+            assert_eq!(super::sync_error(&failure).message, failure.to_string());
+            let device_error = crate::device_library::device_error(&failure);
+            assert_eq!(device_error.kind, crate::error::ErrorKind::Malformed);
+            assert_eq!(device_error.message, expected_device_message);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn publication_conflict_with_an_os_code_in_the_path_is_not_media_failure() {
+        use rbl_core::durable::{self, Publication};
+        use rbl_export::{ExportError, PublicationError};
+
+        #[cfg(unix)]
+        let media_code = 5;
+        #[cfg(windows)]
+        let media_code = 1117;
+        let root = tempfile::tempdir().unwrap();
+        let database = std::path::PathBuf::from("database");
+        durable::write(&root.path().join(&database), b"old database").unwrap();
+        let path = std::path::PathBuf::from(format!("Track (os error {media_code})"));
+        let directory = root.path().join(&path);
+        std::fs::create_dir(&directory).unwrap();
+        durable::write(&directory.join("keep"), b"untouched").unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        durable::write(&publication.stage().join(&database), b"new database").unwrap();
+        durable::write(&publication.stage().join(&path), b"test image").unwrap();
+        let cause = publication.commit_retained(&[database.clone(), path]).unwrap_err();
+        assert!(cause.to_string().contains(&format!("Publication target is a directory: Track (os error {media_code})")));
+        assert!(Publication::validation_pending(root.path(), ".journal"));
+        assert_eq!(std::fs::read(root.path().join(&database)).unwrap(), b"new database");
+
+        publication.rollback().unwrap();
+        assert!(!root.path().join(".journal").exists());
+        assert_eq!(std::fs::read(root.path().join(&database)).unwrap(), b"old database");
+        assert_eq!(std::fs::read(directory.join("keep")).unwrap(), b"untouched");
+
+        // A successful rollback leaves the exporter returning the bare I/O error.
+        let failure = ExportError::from(cause);
+        assert_eq!(super::sync_error(&failure).message, failure.to_string());
+        let cause = match failure {
+            ExportError::Io(cause) => Some(cause),
+            _ => None,
+        }.expect("expected a bare publication I/O error");
+        assert_eq!(cause.kind(), std::io::ErrorKind::IsADirectory);
+
+        let failure = ExportError::from(PublicationError::CommitRecoveryRequired {
+            cause,
+            rollback: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "could not write the rollback marker"),
+        });
+        assert_eq!(super::sync_error(&failure).message, failure.to_string());
+
+        let media = std::io::Error::from_raw_os_error(media_code);
+        let failure = ExportError::from(std::io::Error::new(std::io::ErrorKind::IsADirectory, media));
+        assert_eq!(super::sync_error(&failure).message, super::MEDIA_FAILED);
     }
 
     /// A track whose analysis folder is gone from disk is exported without
@@ -5081,13 +5613,13 @@ mod tests {
     fn export_playlist_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, playlist: &str) {
         let library = state.library().unwrap();
         let selection = super::playlist_export_selection(state, &library, &location.share_root, stick, playlist, false).unwrap();
-        super::write_export_with_phase(stick, &selection, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export(stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
     }
 
     fn export_track_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, track: &str) {
         let library = state.library().unwrap();
         let selection = super::track_export_selection(state, &library, &location.share_root, stick, &[track.to_owned()]).unwrap();
-        super::write_export_with_phase(stick, &selection, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export(stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
     }
 
     /// Export Playlist from the tree adds the playlist to what the stick
@@ -5207,7 +5739,7 @@ mod tests {
         let library = state.library().unwrap();
         let everything: Vec<String> = [&first, &second, &in_first, &in_second].iter().map(|s| (*s).clone()).collect();
         let selection = super::ExportSelection::from_playlists(&state, &library, &location.share_root, &everything, false).unwrap();
-        super::write_export_with_phase(&stick, &selection, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export(&stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
 
         let order: Vec<String> = on_stick(&stick).into_iter().map(|(id, _)| id).collect();
         let expected = [second.clone(), in_second.clone(), first.clone(), in_first.clone()];
@@ -5247,7 +5779,7 @@ mod tests {
         let options = rbl_export::ExportOptions { sync: Some(&selection.sync), ..Default::default() };
         let plan = rbl_export::plan::preview(&stick, &selection.tracks, &selection.playlists, &selection.my_tags, &options).unwrap();
         assert!(plan.estimate.tracks_new > 0, "the estimate counts the tracks");
-        super::write_export_with_phase(&stick, &selection, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export(&stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
         assert!(rbl_export::verify(&stick).unwrap().is_ok());
     }
 
@@ -5442,5 +5974,33 @@ mod tests {
 
         let files = expand_import_paths(&[dir.path().to_string_lossy().into_owned()]);
         assert_eq!(names(&files), ["real.mp3"]);
+    }
+
+    /// The Backups page shows one line for a folder that cannot be opened.
+    /// It names the folder and the cause; the explanation used to be
+    /// replaced by the bare I/O error on its way to the webview (#639).
+    #[test]
+    fn opening_an_unusable_backup_folder_names_the_folder_and_the_cause() {
+        use crate::state::AppState;
+        use tauri::Manager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not a folder");
+        std::fs::write(&file, b"a file where the backup folder should be").unwrap();
+        let destination = file.join("backups");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join(rbl_backup::DESTINATION_FILE), serde_json::to_vec(&destination).unwrap()).unwrap();
+        let state = std::sync::Arc::new(AppState::with_backups(state_dir));
+        assert_eq!(state.backup_destination(), destination);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+
+        let error = tauri::async_runtime::block_on(super::open_backup_directory(app.handle().clone(), app.state())).unwrap_err();
+        let shown = error.full_message();
+        assert!(shown.starts_with("Something went wrong inside rbxport. The backup folder "), "{shown}");
+        assert!(shown.contains(&destination.display().to_string()), "{shown}");
+        assert!(shown.contains("could not be created: "), "{shown}");
+        assert!(shown.contains("os error"), "{shown}");
     }
 }

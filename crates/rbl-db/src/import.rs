@@ -22,9 +22,18 @@ pub const AUDIO_EXTENSIONS: &[&str] =
 /// still importable, it just arrives with its filename as its title.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackTags {
+    /// Confirmed MP4 codec: 4 for AAC, 6 for ALAC. None retains the extension fallback.
+    pub mp4_file_type: Option<i64>,
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub album_artist: String,
+    pub original_artist: String,
+    pub composer: String,
+    pub remixer: String,
+    pub lyricist: String,
+    pub subtitle: String,
+    pub isrc: String,
     pub genre: String,
     pub label: String,
     pub comment: String,
@@ -33,7 +42,10 @@ pub struct TrackTags {
     pub bitrate: u32,
     pub sample_rate: u32,
     pub year: u16,
+    pub release_date: Option<String>,
     pub track_no: u16,
+    pub disc_no: u16,
+    pub bpm_x100: Option<u32>,
     pub file_size: u64,
     /// Bits per sample; 16 when the format does not say (an MP3), which is
     /// what rekordbox records for one.
@@ -155,11 +167,14 @@ fn field_sources(tagged: &TaggedFile) -> (Vec<&Tag>, Vec<&Tag>) {
 
 /// `djmdContent.FileType` for a file, by extension: what rekordbox writes on
 /// 38,681 reference rows [OBS] — 1 on every `.mp3`, 4 on `.m4a`, 5 on `.flac`,
-/// 11 on `.wav`, 12 on `.aiff`/`.aif`. Anything else is unseen and left unset.
+/// 11 on `.wav`, 12 on `.aiff`/`.aif`. The standalone `.aac` parser returns
+/// type 2; AAC carried in `.m4a` remains type 4. Confirmed ALAC from
+/// [`read_tags`] overrides this extension fallback with type 6. Other extensions stay unset.
 #[must_use]
 pub fn file_type(path: &Path) -> Option<i64> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "mp3" => Some(1),
+        "aac" => Some(2),
         "m4a" => Some(4),
         "flac" => Some(5),
         "wav" => Some(11),
@@ -283,7 +298,24 @@ fn walk(dir: &Path, depth: usize, budget: &mut WalkBudget, files: &mut Vec<std::
 /// plays, so it is read again in relaxed mode, which leaves the bad field
 /// empty. The first error is the one reported if both reads fail.
 fn read_tagged(path: &Path, options: ParseOptions) -> Result<TaggedFile, ImportError> {
-    let read = |options: ParseOptions| Probe::open(path).map(|probe| probe.options(options)).and_then(Probe::read);
+    read_tagged_with_type(path, options).map(|(tagged, _)| tagged)
+}
+
+fn read_tagged_with_type(path: &Path, options: ParseOptions) -> Result<(TaggedFile, Option<i64>), ImportError> {
+    let read = |options: ParseOptions| -> lofty::error::Result<(TaggedFile, Option<i64>)> {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
+            let mut source = std::io::BufReader::new(std::fs::File::open(path)?);
+            let file = lofty::mp4::Mp4File::read_from(&mut source, options)?;
+            let kind = match file.properties().codec() {
+                lofty::mp4::Mp4Codec::AAC => Some(4),
+                lofty::mp4::Mp4Codec::ALAC => Some(6),
+                _ => None,
+            };
+            Ok((file.into(), kind))
+        } else {
+            Probe::open(path).map(|probe| probe.options(options)).and_then(Probe::read).map(|tagged| (tagged, None))
+        }
+    };
     let mut relaxed = options;
     relaxed.parsing_mode(ParsingMode::Relaxed);
     read(options)
@@ -329,10 +361,11 @@ pub fn read_tags(path: &Path) -> Result<TrackTags, ImportError> {
     // disk and 56 ms cold from an SD card against under a millisecond
     // without [OBS], which is the difference between an Explorer page that
     // lands and one that stalls.
-    let tagged = read_tagged(path, ParseOptions::new().read_cover_art(false))?;
+    let (tagged, mp4_file_type) = read_tagged_with_type(path, ParseOptions::new().read_cover_art(false))?;
 
     let properties = tagged.properties();
     let mut tags = TrackTags {
+        mp4_file_type,
         duration_sec: u32::try_from(properties.duration().as_secs()).unwrap_or(0),
         bitrate: properties.audio_bitrate().unwrap_or(0),
         sample_rate: properties.sample_rate().unwrap_or(0),
@@ -343,19 +376,66 @@ pub fn read_tags(path: &Path) -> Result<TrackTags, ImportError> {
 
     // Each field from the tag rekordbox takes it from; see [`field_sources`].
     let (text_from, numbers_from) = field_sources(&tagged);
-    let text = |key: &ItemKey| {
-        text_from
+    let find_text = |sources: &[&Tag], key: &ItemKey| {
+        sources
             .iter()
             .find_map(|tag| tag.get_string(key).filter(|v| !v.is_empty()))
             .unwrap_or_default()
             .to_owned()
     };
+    let text = |key: &ItemKey| find_text(&text_from, key);
     tags.title = text(&ItemKey::TrackTitle);
     tags.artist = text(&ItemKey::TrackArtist);
     tags.album = text(&ItemKey::AlbumTitle);
     tags.genre = text(&ItemKey::Genre);
     tags.comment = text(&ItemKey::Comment);
     tags.label = tag_label(&tagged);
+    // WAV keeps RIFF INFO precedence for its core fields. Its ID3 chunk
+    // can still supply extended fields that RIFF INFO does not carry.
+    let wav_id3 = (tagged.file_type() == FileType::Wav)
+        .then(|| tagged.tag(TagType::Id3v2))
+        .flatten();
+    let extended_from: Vec<_> = numbers_from.iter().copied().chain(wav_id3).collect();
+    let extended_text = |key: &ItemKey| find_text(&extended_from, key);
+    tags.album_artist = extended_text(&ItemKey::AlbumArtist);
+    tags.original_artist = extended_text(&ItemKey::OriginalArtist);
+    tags.composer = extended_text(&ItemKey::Composer);
+    tags.remixer = extended_text(&ItemKey::Remixer);
+    tags.lyricist = extended_text(&ItemKey::Lyricist);
+    if tags.lyricist.is_empty() {
+        // Lofty can map ID3's TEXT frame to Writer.
+        if let Some(lyricist) = tagged.tag(TagType::Id3v2)
+            .and_then(|tag| tag.get_string(&ItemKey::Writer))
+        {
+            tags.lyricist.push_str(lyricist);
+        }
+    }
+    tags.subtitle = extended_text(&ItemKey::TrackSubtitle);
+    tags.isrc = extended_text(&ItemKey::Isrc);
+    // ID3 can store the release date as TDRL or a user-text RELEASEDATE frame.
+    let release_dates = || {
+        extended_from.iter().flat_map(|tag| {
+            let custom = tag.items().filter_map(|item| match item.key() {
+                ItemKey::Unknown(name)
+                    if name.eq_ignore_ascii_case("RELEASEDATE") || name.eq_ignore_ascii_case("RELEASE DATE") =>
+                {
+                    item.value().text()
+                }
+                _ => None,
+            });
+            tag.get_strings(&ItemKey::ReleaseDate).chain(custom)
+        })
+    };
+    tags.release_date = release_dates().find_map(|value| {
+        let date = value.trim().split('T').next()?;
+        match date.as_bytes() {
+            [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'-',
+             b'0'..=b'9', b'0'..=b'9', b'-', b'0'..=b'9', b'0'..=b'9'] => {
+                Some(date.to_owned())
+            }
+            _ => None,
+        }
+    });
     tags.year = numbers_from
         .iter()
         .find_map(|tag| {
@@ -364,16 +444,36 @@ pub fn read_tags(path: &Path) -> Result<TrackTags, ImportError> {
                 .or_else(|| tag.get_string(&ItemKey::Year).and_then(|v| v.parse().ok()))
                 .filter(|&y: &u16| y != 0)
         })
-        .unwrap_or(0);
-    tags.track_no = numbers_from
-        .iter()
-        .find_map(|tag| {
-            tag.get_string(&ItemKey::TrackNumber)
-                // "3/12" is a legal track number; take the part before the slash.
-                .and_then(|v| v.split('/').next().and_then(|n| n.trim().parse().ok()))
-                .filter(|&n: &u16| n != 0)
+        .or_else(|| {
+            release_dates()
+                .find_map(|value| {
+                    let year = value.trim().split('-').next()?;
+                    if year.len() != 4 || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    year.parse::<u16>().ok().filter(|&year| year > 0)
+                })
         })
         .unwrap_or(0);
+    let number = |sources: &[&Tag], key: &ItemKey| {
+        sources.iter().find_map(|tag| {
+            // "3/12" stores both a number and a total. The library needs the number.
+            tag.get_string(key)?
+                .split('/').next()?.trim().parse::<u16>().ok()
+                .filter(|&n| n > 0)
+        }).unwrap_or(0)
+    };
+    tags.track_no = number(&numbers_from, &ItemKey::TrackNumber);
+    tags.disc_no = number(&extended_from, &ItemKey::DiscNumber);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "validated tempo range")]
+    {
+        tags.bpm_x100 = extended_from.iter().find_map(|tag| {
+            let bpm = tag.get_string(&ItemKey::Bpm)
+                .or_else(|| tag.get_string(&ItemKey::IntegerBpm))?
+                .trim().parse::<f64>().ok()?;
+            (20.0..=400.0).contains(&bpm).then(|| (bpm * 100.0).round() as u32)
+        });
+    }
     tags.key = tag_key(&tagged);
 
     if tags.title.is_empty() {
@@ -561,6 +661,41 @@ mod tests {
         std::fs::write(path, out).unwrap();
     }
 
+    #[test]
+    fn typed_mp4_probe_preserves_generic_reader_and_relaxed_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let payloads: &[&[u8]] = &[
+            include_bytes!("../tests/fixtures/silent.m4a"),
+            include_bytes!("../tests/fixtures/generated-alac.m4a"),
+            // Ordinary valid ADTS with an incorrect container extension.
+            include_bytes!("../tests/fixtures/generated-tone.aac"),
+        ];
+        for payload in payloads {
+            let path = root.path().join("Generated.M4A");
+            std::fs::write(&path, payload).unwrap();
+            for options in [ParseOptions::new().read_cover_art(false), ParseOptions::new().read_properties(false)] {
+                let read = |options: ParseOptions| Probe::open(&path).map(|probe| probe.options(options)).and_then(Probe::read);
+                let mut relaxed = options;
+                relaxed.parsing_mode(ParsingMode::Relaxed);
+                let before = read(options).or_else(|first| read(relaxed).map_err(|_| first));
+                let after = read_tagged(&path, options);
+                match (before, after) {
+                    (Ok(before), Ok(after)) => {
+                        assert_eq!(before.file_type(), after.file_type());
+                        assert_eq!(before.properties().duration(), after.properties().duration());
+                        assert_eq!(before.properties().sample_rate(), after.properties().sample_rate());
+                        assert_eq!(before.properties().bit_depth(), after.properties().bit_depth());
+                        assert_eq!(before.tags().len(), after.tags().len());
+                    }
+                    (Err(before), Err(after)) => assert_eq!(after.to_string(), ImportError::Unreadable {
+                        path: path.display().to_string(), reason: before.to_string(),
+                    }.to_string()),
+                    _ => panic!("the typed MP4 reader changed container admission"),
+                }
+            }
+        }
+    }
+
     /// A tenth of a second of silent AAC in an M4A, made by `afconvert`, with
     /// no tags of its own worth reading.
     fn write_m4a(path: &Path) {
@@ -648,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wav_reads_its_riff_info_and_not_its_id3_chunk() {
+    fn a_wav_reads_core_fields_from_riff_info_and_extended_fields_from_id3() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("both.wav");
         write_wav(&path);
@@ -662,12 +797,15 @@ mod tests {
             (ItemKey::AlbumTitle, "Id3 Album"),
             (ItemKey::Label, "Id3 Label"),
             (ItemKey::InitialKey, "2A"),
+            (ItemKey::ReleaseDate, "2024-07-02"),
         ]);
 
         let tags = read_tags(&path).unwrap();
         assert_eq!((tags.title.as_str(), tags.artist.as_str()), ("Info Title", "Info Artist"));
         assert_eq!((tags.album.as_str(), tags.label.as_str(), tags.key.as_str()), ("", "", ""));
         assert_eq!(tags.track_no, 2);
+        assert_eq!(tags.release_date.as_deref(), Some("2024-07-02"));
+        assert_eq!(tags.year, 2024);
     }
 
     #[test]
@@ -737,12 +875,14 @@ mod tests {
     }
 
     #[test]
-    fn a_flac_takes_its_key_and_label_from_its_vorbis_comments() {
+    fn a_flac_takes_its_key_label_and_release_date_from_its_vorbis_comments() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keyed.flac");
-        write_flac(&path, &["TITLE=T", "INITIALKEY=Am", "ORGANIZATION=Org"]);
+        write_flac(&path, &["TITLE=T", "INITIALKEY=Am", "ORGANIZATION=Org", "RELEASEDATE=2024-03-15"]);
         let tags = read_tags(&path).unwrap();
         assert_eq!((tags.title.as_str(), tags.key.as_str(), tags.label.as_str()), ("T", "Am", "Org"));
+        assert_eq!(tags.release_date.as_deref(), Some("2024-03-15"));
+        assert_eq!(tags.year, 2024);
     }
 
     #[test]

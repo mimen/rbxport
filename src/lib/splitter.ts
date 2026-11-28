@@ -70,3 +70,24 @@ export function subBounds(available: number): SplitterBounds {
 export function subTreeBounds(available: number): SplitterBounds {
   return { ...TREE_BOUNDS, available };
 }
+
+/** Existing CSS chrome: --s-right-rail-w (24) and --s-tree-gutter-w (1). */
+const INFO_CHROME_RESERVE = 25;
+
+/**
+ * The Information panel's splitter, on its left edge.
+ *
+ * `body` is the browser row's width; `tree` the main tree's width, and
+ * `subOpen` whether the sub-browser sits between. Rekordbox 7.2.19's
+ * LowerContainer gives the Information pane a 1px minimum and a full-width
+ * maximum. Preserve the browser's existing list/sub-browser floors within
+ * that range; there is no separate half-row or 280px limit.
+ */
+export function infoBounds(body: number, tree: number, subOpen: boolean): SplitterBounds {
+  return {
+    available: body,
+    min: 1,
+    maxFraction: 1,
+    minOther: tree + INFO_CHROME_RESERVE + (subOpen ? subBounds(body).min : 0) + TREE_BOUNDS.minOther,
+  };
+}

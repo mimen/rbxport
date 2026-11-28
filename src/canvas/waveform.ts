@@ -456,9 +456,16 @@ export function drawPcmWave(
   height: number,
   palette: WavePalette,
   visible: { from: number; to: number } = { from: 0, to: 1 },
+  /** Rows left clear at the top and bottom, in device pixels, as `drawBands` takes them. */
+  inset: { top: number; bottom: number } = { top: 0, bottom: 0 },
 ): void {
   ctx.clearRect(0, 0, width, height);
-  const lanes = [height * 0.25 + 0.5, height * 0.75 + 0.5] as const;
+  // The stereo lanes share the PWV7 waveform's band, keeping the same
+  // cue lane and lower inset when switching to close zoom.
+  const top = Math.max(0, Math.min(inset.top, height / 2 - 1));
+  const bottom = Math.max(0, Math.min(inset.bottom, height / 2 - 1));
+  const usable = Math.max(1, height - top - bottom);
+  const lanes = [top + usable * 0.25 + 0.5, top + usable * 0.75 + 0.5] as const;
   const from = visible.from;
   const to = Math.max(from + 1e-6, visible.to);
   // Silence has a visible zero-amplitude line in each stereo lane, rather
@@ -488,7 +495,7 @@ export function drawPcmWave(
       peak = Math.max(peak, Math.abs(values.getInt16(column * 8 + part * 2, true)));
     }
   }
-  const scale = Math.max(1, height / 4 - 2) / Math.max(peak, 1);
+  const scale = Math.max(1, usable / 4 - 2) / Math.max(peak, 1);
   const sampleAt = (fraction: number, lane: number, edge: number): number => {
     const at = Math.max(0, Math.min(fraction * (columns - 1), columns - 1));
     const column = Math.floor(at);
@@ -770,15 +777,15 @@ export async function renderPreview(
 
 /** Bounded cache of rendered previews, keyed by track and size. */
 export class WaveformCache {
-  #entries = new Map<string, RenderedWaveform>();
+  #entries = new Map<string, { trackId: string; rendered: RenderedWaveform }>();
   #max: number;
 
   constructor(max = 500) {
     this.#max = max;
   }
 
-  static key(trackId: string, width: number, dpr: number): string {
-    return `${trackId}:${Math.round(width)}:${dpr}`;
+  static key(trackId: string, width: number, height: number, dpr: number): string {
+    return `${trackId}:${Math.round(width)}:${Math.round(height)}:${dpr}`;
   }
 
   get(key: string): RenderedWaveform | undefined {
@@ -787,16 +794,16 @@ export class WaveformCache {
       this.#entries.delete(key);
       this.#entries.set(key, hit);
     }
-    return hit;
+    return hit?.rendered;
   }
 
-  set(key: string, value: RenderedWaveform): void {
+  set(key: string, trackId: string, rendered: RenderedWaveform): void {
     this.#entries.delete(key);
-    this.#entries.set(key, value);
+    this.#entries.set(key, { trackId, rendered });
     while (this.#entries.size > this.#max) {
       const oldest = this.#entries.keys().next();
       if (oldest.done) break;
-      const evicted = this.#entries.get(oldest.value);
+      const evicted = this.#entries.get(oldest.value)?.rendered;
       // Release the GPU-side copy explicitly; the GC will not do it promptly.
       if (evicted && "close" in evicted.bitmap) evicted.bitmap.close();
       this.#entries.delete(oldest.value);
@@ -809,17 +816,16 @@ export class WaveformCache {
 
   /** Drops every rendering of one track: its analysis was rewritten. */
   forget(trackId: string): void {
-    const marker = `:${trackId}:`;
     for (const [key, entry] of this.#entries) {
-      if (!key.includes(marker)) continue;
-      if ("close" in entry.bitmap) entry.bitmap.close();
+      if (entry.trackId !== trackId) continue;
+      if ("close" in entry.rendered.bitmap) entry.rendered.bitmap.close();
       this.#entries.delete(key);
     }
   }
 
   clear(): void {
-    for (const entry of this.#entries.values()) {
-      if ("close" in entry.bitmap) entry.bitmap.close();
+    for (const { rendered } of this.#entries.values()) {
+      if ("close" in rendered.bitmap) rendered.bitmap.close();
     }
     this.#entries.clear();
   }

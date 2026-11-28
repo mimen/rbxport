@@ -30,6 +30,7 @@ describe("sanitiseSession", () => {
       layout: "two",
       subWidth: 700,
       subTreeWidth: 240,
+      infoWidth: 420,
       trafficLight: "b",
       artworkMode: "full",
       waveformZoom: { a: 4, b: 32 },
@@ -52,6 +53,15 @@ describe("sanitiseSession", () => {
     const session = sanitiseSession({ treeWidth: 300, subWidth: "wide" });
     expect(session.subWidth).toBe(DEFAULT_SUB_WIDTH);
     expect(session.subTreeWidth).toBe(DEFAULT_SUB_TREE_WIDTH);
+  });
+
+  it("leaves the information panel at its default unless a usable width was stored", () => {
+    expect(DEFAULT_SESSION.infoWidth).toBeNull();
+    expect(sanitiseSession({}).infoWidth).toBeNull();
+    expect(sanitiseSession({ infoWidth: "wide" }).infoWidth).toBeNull();
+    expect(sanitiseSession({ infoWidth: -5 }).infoWidth).toBeNull();
+    expect(sanitiseSession({ infoWidth: NaN }).infoWidth).toBeNull();
+    expect(sanitiseSession({ infoWidth: 400.4 }).infoWidth).toBe(400);
   });
 
   it("keeps only records that could be drawn", () => {
@@ -169,5 +179,22 @@ describe("sanitiseSession", () => {
     expect(sanitiseSession({}).dualControl).toBe(false);
     expect(sanitiseSession({ dualControl: "yes" }).dualControl).toBe(false);
     expect(DEFAULT_SESSION.dualControl).toBe(false);
+  });
+});
+
+it("drops cached OS date labels from a previous process but preserves the stored day", () => {
+  const restored = sanitiseSession({ rows: [{ id: "one", dateAdded: "2025-03-04", dateLabels: { dateAdded: "old OS pattern" } }] });
+  expect(restored.rows[0]?.dateAdded).toBe("2025-03-04");
+  expect(restored.rows[0]?.dateLabels).toBeUndefined();
+});
+
+describe("Summary header restoration", () => {
+  it("keeps independent valid Summary ownership without inferring it for ordinary sorts", () => {
+    const main = { column: "artist", descending: true, summary: true };
+    const sub = { column: "key", descending: false, summary: true };
+    expect(sanitiseSession({ sort: main, subSummarySort: sub })).toMatchObject({ sort: main, subSummarySort: sub });
+    expect(sanitiseSession({ sort: { column: "artist" }, subSummarySort: { column: "key" } })).toMatchObject({ sort: { column: "artist", descending: false }, subSummarySort: null });
+    expect(sanitiseSession({ sort: { column: "comment", summary: true }, subSummarySort: { column: "trackNo", summary: true } })).toMatchObject({ sort: { column: "comment", descending: false }, subSummarySort: null });
+    expect(sanitiseSession({ subSummarySort: null }).subSummarySort).toBeNull();
   });
 });

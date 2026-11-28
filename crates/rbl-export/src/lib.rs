@@ -11,16 +11,24 @@
 //! Nothing here touches the user's library: it reads from an already-loaded
 //! index and writes only under the destination directory.
 
+pub mod cbm;
+mod r1;
 pub mod device_import;
 pub mod device_library;
 pub mod estimate;
 pub mod ext_pdb;
+pub mod flac_seek;
 pub mod manifest;
 pub mod incremental;
 pub mod cache;
 pub mod plan;
 pub mod sync_record;
 pub mod snapshot;
+mod playlist_order;
+mod prepared_audio;
+mod legacy_menus;
+mod legacy_recovery;
+pub use legacy_menus::{DeviceMenus, read_owned as read_device_menus};
 mod reconcile;
 mod verification;
 
@@ -47,12 +55,44 @@ pub enum ExportError {
     DeviceGone,
     #[error("USB sync conflict: {0}")]
     Conflict(String),
+    #[error("USB sync conflict: {0}")]
+    Publication(#[from] PublicationError),
     #[error("nothing to export")]
     Empty,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("could not write exportLibrary.db: {0}")]
     OneLibrary(String),
+}
+
+/// A save failure together with the outcome of restoring the old library.
+#[derive(Debug, thiserror::Error)]
+pub enum PublicationError {
+    #[error("Publication failed: {cause}; recovery required: {rollback}")]
+    CommitRecoveryRequired {
+        #[source]
+        cause: std::io::Error,
+        rollback: std::io::Error,
+    },
+    #[error("{cause}; recovery required: {rollback}")]
+    VerificationRecoveryRequired {
+        #[source]
+        cause: Box<ExportError>,
+        rollback: std::io::Error,
+    },
+    #[error("{0}; the previous library was restored")]
+    PreviousLibraryRestored(#[source] Box<ExportError>),
+}
+
+// Keep actual filesystem failures typed until the app classifies them. SQL,
+// key and schema errors retain their own category rather than matching text.
+impl From<rbl_onelibrary::Error> for ExportError {
+    fn from(error: rbl_onelibrary::Error) -> Self {
+        match error {
+            rbl_onelibrary::Error::Io(error) => Self::Io(context("could not write exportLibrary.db".into())(error)),
+            error => Self::OneLibrary(error.to_string()),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ExportError>;
@@ -129,7 +169,9 @@ pub struct SourceTrack {
     pub file_size: u64,
     /// Analysis to copy alongside, as (extension, bytes).
     pub analysis: Vec<(String, Vec<u8>)>,
-    /// Deferred companion location. Selection and estimates never open it.
+    /// Exact stored pathname of the primary DAT, including its spelling.
+    /// EXT/2EX sibling extensions are derived from it. Loading is deferred;
+    /// selection and estimates do not read the file contents.
     #[serde(default)]
     pub analysis_source: Option<PathBuf>,
     /// Reconciliation kept the device version because its source was unavailable.
@@ -294,11 +336,9 @@ fn dir_name(name: &str) -> String {
     if safe.chars().count() <= DIR_NAME_MAX {
         return safe;
     }
-    let mut cut: String = safe.chars().take(DIR_NAME_MAX).collect();
-    while cut.ends_with('.') || cut.ends_with(' ') {
-        cut.pop();
-    }
-    if cut.is_empty() { "Unknown".to_owned() } else { cut }
+    let cut: String = safe.chars().take(DIR_NAME_MAX).collect();
+    // The cut can turn a longer, ordinary name into a reserved basename.
+    fat_safe(&cut)
 }
 
 /// Makes a name safe for FAT32, which is what a DJ stick is formatted as.
@@ -334,8 +374,15 @@ fn is_reserved_device_name(stem: &str) -> bool {
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
+            // Win32 also recognizes these console devices (CreateFileW,
+            // Consoles; RtlIsDosDeviceName_U). Apply the same portable
+            // basename/extension rule as for the other reserved devices.
+            | "CONIN$" | "CONOUT$"
             | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
             | "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            // Win32 also treats the Latin-1 superscript digits as device
+            // numbers, including when the basename has an extension.
+            | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
     )
 }
 
@@ -358,6 +405,11 @@ fn fat_file_name(name: &str) -> String {
     let mut shortened = stem[..end].trim_end_matches(['.', ' ']).to_owned();
     if shortened.is_empty() { shortened.push_str("Unknown"); }
     shortened.push_str(&suffix);
+    if is_reserved_device_name(shortened.split('.').next().unwrap_or(&shortened)) {
+        // Budget the escape prefix before cutting, rather than adding a byte
+        // beyond the limit. The leading underscore makes this a single retry.
+        return fat_file_name(&format!("_{safe}"));
+    }
     shortened
 }
 
@@ -655,7 +707,50 @@ fn adopted_paths(destination: &Path, tracks: &[SourceTrack], previous: Option<&M
     }).collect()
 }
 
-fn layouts(tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Manifest>, in_place: &[Option<String>], previous_in_place: &BTreeSet<String>) -> Vec<Layout> {
+/// `name` beside `audio` on the stick. A stick path is always `/`-separated:
+/// `Path::join` would put a `\` before `name` on a Windows host, which a
+/// player on any other system reads as part of the file name (#788).
+fn sibling(audio: &str, name: &str) -> String {
+    let parent = audio.rsplit_once('/').map_or("/Contents", |(parent, _)| parent);
+    format!("{parent}/{name}")
+}
+
+/// The shape the former Windows collision writer produced. Do not interpret
+/// arbitrary backslashes (including literal Unix filenames) as separators.
+fn historical_audio_spelling(audio: &str) -> Option<String> {
+    let (parent, name) = audio.split_once('\\')?;
+    let folders: Vec<_> = parent.strip_prefix("/Contents/")?.split('/').collect();
+    let safe = |part: &str| part != "." && part != ".." && fat_safe(part) == part;
+    if folders.len() != 2 || !folders.iter().all(|part| safe(part)) || !safe(name) {
+        return None;
+    }
+    Some(format!("{parent}/{name}"))
+}
+
+fn historical_audio_alias(destination: &Path, audio: &str) -> Option<String> {
+    if !cfg!(windows) { return None; }
+    let portable = historical_audio_spelling(audio)?;
+    let old = checked_under(destination, audio).ok()?;
+    let new = checked_under(destination, &portable).ok()?;
+    (new.is_file() && same_file(&old, &new)).then_some(portable)
+}
+
+fn requested_audio_migration(destination: &Path, tracks: &[SourceTrack], previous: Option<&Manifest>) -> bool {
+    if !cfg!(windows) { return false; }
+    let Some(previous) = previous else { return false };
+    // Well-formed generations need no filesystem work beyond their existing
+    // receipts. Only requested, owned entries may force a metadata rebuild.
+    let candidates: BTreeMap<_, _> = previous.tracks.iter()
+        .filter(|old| !old.in_place && old.preserved != Some(true) && old.conversion.is_empty()
+            && historical_audio_spelling(&old.audio).is_some())
+        .map(|old| (old.key(), old)).collect();
+    if candidates.is_empty() { return false; }
+    tracks.iter().filter(|track| !track.device.as_ref().is_some_and(|device| device.preserve))
+        .any(|track| candidates.get(&track_key(track.id, &track.source_path.to_string_lossy()))
+            .is_some_and(|old| historical_audio_alias(destination, &old.audio).is_some()))
+}
+
+fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Manifest>, in_place: &[Option<String>], previous_in_place: &BTreeSet<String>) -> Vec<Layout> {
     let recorded: BTreeMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
     // Library files on the stick keep their names, and nothing copied may land
     // on one: not this run's, nor one an earlier run pointed at and left.
@@ -694,7 +789,9 @@ fn layouts(tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Ma
         // Keep a previous collision suffix when another colliding track goes away.
         if let Some(old) = recorded.get(&track_key(track.id, &track.source_path.to_string_lossy())) {
             if old.conversion.is_empty() && Path::new(&old.audio).parent() == Path::new(&place.audio).parent() && old.source == track.source_path.to_string_lossy() {
-                place.audio.clone_from(&old.audio);
+                place.audio = if !old.in_place && old.preserved != Some(true) {
+                    historical_audio_alias(destination, &old.audio).unwrap_or_else(|| old.audio.clone())
+                } else { old.audio.clone() };
                 place.file_name = Path::new(&old.audio).file_name().map_or_else(|| place.file_name.clone(), |f| f.to_string_lossy().into_owned());
             }
         }
@@ -702,12 +799,11 @@ fn layouts(tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Ma
             let original = Path::new(&place.audio);
             let stem = original.file_stem().unwrap_or_default().to_string_lossy();
             let ext = original.extension().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
-            let parent = original.parent().unwrap_or(Path::new("/Contents"));
             let mut serial = 0_u32;
             loop {
                 let suffix = if serial == 0 { format!("-{id}") } else { format!("-{id}-{serial}") };
                 let name = format!("{stem}{suffix}{ext}");
-                let audio = parent.join(&name).to_string_lossy().into_owned();
+                let audio = sibling(&place.audio, &name);
                 if used.insert(path_key(&audio)) { place.audio = audio; place.file_name = name; break; }
                 serial += 1;
             }
@@ -952,6 +1048,18 @@ pub fn add_in_place_to_playlist(
     playlist_id: u32,
     sources: &[SourceTrack],
 ) -> Result<ExportReport> {
+    add_in_place_to_playlist_with_options(root, format, playlist_id, sources, &ExportOptions::default())
+}
+
+/// Add USB-resident files with the same immutable options as other exports.
+/// Device ownership and volume identity remain bound to this existing stick.
+pub fn add_in_place_to_playlist_with_options(
+    root: &Path,
+    format: device_library::Format,
+    playlist_id: u32,
+    sources: &[SourceTrack],
+    options: &ExportOptions<'_>,
+) -> Result<ExportReport> {
     use device_library::Format;
     let volume = rbl_core::durable::VolumeIdentity::capture(root)?;
     let legacy = device_library::read(root, Format::DeviceLibrary)?;
@@ -1027,7 +1135,7 @@ pub fn add_in_place_to_playlist(
             expected_volume: Some(&volume),
             db_id_override: Some(db_id),
             my_tag_master_db_id_override: Some(tag_id),
-            ..Default::default()
+            ..*options
         },
         &mut |_| {},
     )
@@ -1048,6 +1156,8 @@ impl CompatibilityFormat {
 
 #[derive(Default)]
 pub struct ExportOptions<'a> {
+    /// Immutable global preference captured when this job starts.
+    pub xdj_r1_support: bool,
     pub defaults: Option<&'a rbl_onelibrary::settings::StickSettings>,
     pub sync: Option<&'a SyncSource>,
     pub compatibility: Option<CompatibilityFormat>,
@@ -1066,6 +1176,17 @@ pub struct ExportOptions<'a> {
     pub keep_unlisted: bool,
     pub db_id_override: Option<u64>,
     pub my_tag_master_db_id_override: Option<u32>,
+}
+
+/// Aggregate diagnostic boundaries only: never log paths, titles or errors here.
+/// A begin record also identifies the owning call when it has not returned.
+fn save_phase<T, E>(phase: &'static str, operation: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    tracing::info!(phase, "USB save phase started");
+    let started = std::time::Instant::now();
+    let result = operation();
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(phase, elapsed_ms, ok = result.is_ok(), "USB save phase finished");
+    result
 }
 
 /// Export with optional conversion of audio outside the common CDJ formats.
@@ -1113,7 +1234,7 @@ fn export_cancellable_inner(
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
-    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
+    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override, xdj_r1_support } = options;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
@@ -1134,9 +1255,10 @@ fn export_cancellable_inner(
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let mut previous = Manifest::load(destination);
+    r1::protect(destination, previous.as_ref())?;
     let mut full_source_hashes = BTreeMap::new();
     if verify_all && previous.is_some() {
-        progress(&ExportProgress { stage: "verifying", ..Default::default() });
+        progress(&ExportProgress { stage: "verifying-all", ..Default::default() });
         let check = verification::verify_content(destination)?;
         if !check.is_ok() { return Err(ExportError::Conflict(format!("Full integrity check failed: {}", verification_failure(&check)))); }
         if let Some(manifest) = &mut previous {
@@ -1167,7 +1289,8 @@ fn export_cancellable_inner(
         .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION && g.databases == database_signatures);
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
         if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs == source_revisions)
-            && settings_files.is_empty() && incremental::receipts_match(destination, old.generation.as_ref().ok_or_else(|| ExportError::Conflict("Missing generation receipt".into()))?)? {
+            && settings_files.is_empty() && !requested_audio_migration(destination, tracks, previous.as_ref())
+            && incremental::receipts_match(destination, old.generation.as_ref().ok_or_else(|| ExportError::Conflict("Missing generation receipt".into()))?)? {
             return Ok(ExportReport {
                 verified: true, up_to_date: true, tracks: old.tracks.len(), playlists: old.playlists.len(),
                 kept_existing: old.generation.as_ref().map_or(0, |g| g.kept_existing),
@@ -1269,10 +1392,7 @@ fn export_cancellable_inner(
         }
     }
     let tracks = tracks.as_slice();
-    let mut merged_tags = my_tags.to_vec();
-    for tag in &before.my_tags {
-        if !merged_tags.iter().any(|t|t.id==tag.id) { merged_tags.push(tag.clone()); }
-    }
+    let merged_tags = snapshot::merge_my_tags(&before.my_tags, my_tags);
     let my_tags = merged_tags.as_slice();
     let playlists = playlists.as_slice();
     let playlist_ids = playlist_ids(playlists, previous.as_ref())?;
@@ -1337,7 +1457,7 @@ fn export_cancellable_inner(
     // An adopted copy keeps its place as a library file on the stick does:
     // never renamed, and nothing else copied over it.
     let kept_paths: Vec<Option<String>> = in_place_paths.iter().zip(&adopted_paths).map(|(a, b)| a.clone().or_else(|| b.clone())).collect();
-    let layouts = layouts(tracks, &ids, root_name, previous.as_ref(), &kept_paths, &previous_in_place);
+    let layouts = layouts(destination, tracks, &ids, root_name, previous.as_ref(), &kept_paths, &previous_in_place);
     // Losing access to a selected source must never delete its good USB copy.
     // A track only carried from the stick has no other source; its missing
     // audio is the stick's own state, kept below as it is.
@@ -1345,16 +1465,33 @@ fn export_cancellable_inner(
     // Audio a carried track names that was already missing from the stick
     // before this export: the databases keep naming it, as they did.
     let mut absent_audio: BTreeSet<String> = BTreeSet::new();
-    let mut written_audio_paths = BTreeSet::new();
-    // A carried track holds its directory's slot, not the whole directory: a
-    // carried track in rekordbox's `ANLZ0001` leaves `ANLZ0000` there to the
-    // selected track whose path hashes to it, which keeps its path and
-    // analysis rather than being copied again under a new name (#599).
-    let mut written_analysis_paths: BTreeSet<String> = tracks.iter().zip(&layouts)
-        .filter(|(t, _)| t.device.as_ref().is_some_and(|d| d.preserve))
-        .map(|(_, place)| analysis_slot_key(&place.anlz_dir, &place.anlz_name))
-        .collect();
-    for (index, track) in tracks.iter().enumerate() {
+    let audio_plan = prepared_audio::batch(destination, tracks, &ids, layouts, previous.as_ref(), root_name,
+        &in_place_paths, &adopted_paths, compatibility, cache, &source_contents_unchanged, &inspected_source_hashes,
+        xdj_r1_support, cancelled, &mut |index, track| {
+            publication.check_root()?;
+            progress(&ExportProgress { stage: "planning", done: index, total: tracks.len(), title: track.title.clone(), unit: "tracks", ..Default::default() });
+            Ok(())
+        }, false)?;
+    publication.check_root()?;
+    if cancelled() { return Err(ExportError::Cancelled); }
+    // Copies accepted outside a trusted generation keep their observed stamp
+    // bound across upfront preparation, including a relocation's original.
+    let mut inspected_copies = Vec::new();
+    for entry in &audio_plan {
+        if let Ok(prepared_audio::AudioPreparation::Ready(audio)) = entry {
+            let moved_from = stale.get(&audio.key).map_or("", |old| old.audio.as_str());
+            for (path, stamp) in [(audio.placement.place.audio.as_str(), audio.inspected_copy_stamp), (moved_from, audio.moved_copy_stamp)] {
+                if let Some(stamp) = stamp.filter(|_| !trusted.contains(path.trim_start_matches('/'))) {
+                    inspected_copies.push((path.to_owned(), stamp));
+                }
+            }
+        }
+    }
+    let allocation_unit = plan::allocation_unit(destination);
+    let overlap_space = prepared_audio::overlap_space(destination, previous.as_ref(), &audio_plan, &trusted, allocation_unit)?;
+    prepared_audio::preflight(&audio_plan, plan.peak_bytes, plan.overlap_bytes, overlap_space, plan.unknown_size, allocation_unit,
+        || fs2::available_space(destination))?;
+    for (index, (track, audio)) in tracks.iter().zip(audio_plan).enumerate() {
         // Reported before the track is dealt with, so a skip reports too:
         // whatever happens below, the count moves on by one.
         publication.check_root()?;
@@ -1369,104 +1506,20 @@ fn export_cancellable_inner(
             report.warnings.push(ExportWarning { track_id: track.id, title: track.title.clone(), reason: if track.retained_reason.is_some() { "update-failed" } else { "source-unavailable" }.into(), detail: track.retained_reason.clone() });
         }
         let export_id = ids.get(index).copied().unwrap_or(0);
-        let mut place = layouts[index].clone();
         let source = track.source_path.to_string_lossy().into_owned();
         let key = track_key(track.id, &source);
-
-        // Read the source before claiming the previous entry: a track whose
-        // audio has gone leaves its entry in `stale`, so the copy on the stick
-        // is removed rather than orphaned by databases that no longer name it.
+        let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion },
+            in_place, adopted, retained_audio, moved, source_receipt_matches, copy_now, source_hash,
+            existing_audio_hash, unchanged, .. } = match audio? {
+            prepared_audio::AudioPreparation::Missing => { report.skipped.push(track.title.clone()); continue; }
+            prepared_audio::AudioPreparation::Failed(error) => { fail_track(&mut report, track, &error); continue; }
+            prepared_audio::AudioPreparation::Ready(ready) => ready,
+        };
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
-        // A track the stick holds without its audio (deleted by hand, or
-        // left by another writer) is carried as the stick has it: its rows,
-        // path and analysis stay and nothing is copied. Leaving it out would
-        // take another writer's track, its cues and its playlist entries off
-        // the stick, which the conflict check refuses, and every later sync
-        // to that stick with it (#317). rekordbox's export never revisits a
-        // device track it was not given, so it leaves such a row in place.
-        let mut absent = false;
-        let (size, modified) = match std::fs::metadata(&track.source_path) {
-            Ok(meta) => source_stamp(&meta),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && preserved => {
-                tracing::warn!(title = %track.title, path = %track.source_path.display(), "device track kept without its audio file");
-                absent = true;
-                (track.file_size, 0)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                report.skipped.push(track.title.clone());
-                continue;
-            }
-            Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
-            Err(e) => return Err(e.into()),
-        };
-
-        // Reconciliation may carry unrelated device tracks alongside this
-        // selection. Their files remain untouched by compatibility conversion.
-        let conversion = compatibility.filter(|_| !track.device.as_ref().is_some_and(|d| d.preserve))
-            .map(CompatibilityFormat::audio);
-        let conversion = match conversion {
-            Some(target) => match cache.map_or_else(
-                || rbl_audio::compatibility::needs_conversion(&track.source_path).map_err(|e| std::io::Error::other(e.to_string()).into()),
-                |cache| cache.needs_conversion(&track.source_path),
-            ) {
-                Ok(true) => Some(target),
-                Ok(false) => None,
-                Err(e) => {
-                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        if let Some(target) = conversion {
-            let stem = Path::new(&place.file_name).file_stem().unwrap_or_default().to_string_lossy();
-            let name = fat_file_name(&format!("{stem}-rbx-cdj-{export_id}.{}", target.extension()));
-            let parent = place.audio.rsplit_once('/').map_or("/Contents", |(parent, _)| parent);
-            place.audio = format!("{parent}/{name}");
-            place.file_name = name;
-        }
-        if let Some(old) = stale.get(&key).filter(|old| path_key(&old.audio) == path_key(&place.audio)) {
-            place.audio.clone_from(&old.audio);
-            place.file_name = Path::new(&old.audio).file_name().unwrap_or_default().to_string_lossy().into_owned();
-        }
-        if !track.device.as_ref().is_some_and(|d| d.preserve) {
-            place.anlz_dir = analysis_directory(&place.audio, root_name);
-            let original = PathBuf::from(&place.audio);
-            let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = original.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
-            let parent = original.parent().unwrap_or(Path::new("/Contents"));
-            let mut suffix = 0_u32;
-            while !written_analysis_paths.insert(analysis_slot_key(&place.anlz_dir, &place.anlz_name)) {
-                suffix += 1;
-                if suffix > 200_003 { return Err(ExportError::Conflict("Analysis directory space exhausted".into())); }
-                place.file_name = format!("{stem}-{export_id}-{suffix}{ext}");
-                place.audio = format!("{}/{}", parent.display(), place.file_name);
-                place.anlz_dir = analysis_directory(&place.audio, root_name);
-            }
-        }
-        if !written_audio_paths.insert(path_key(&place.audio)) {
-            return Err(ExportError::Conflict(format!("Conversion would create duplicate audio path: {}", place.audio)));
-        }
-        // Still the library's own file on the stick, not renamed for a
-        // conversion or an analysis collision: point at it, copy nothing.
-        let in_place = absent || in_place_paths.get(index).and_then(Option::as_deref) == Some(place.audio.as_str());
         if absent { absent_audio.insert(path_key(&place.audio)); }
-        // The stick's own copy, still where its row says and not renamed for
-        // a conversion or an analysis collision: kept, nothing copied.
-        let adopted = !in_place && adopted_paths.get(index).and_then(Option::as_deref) == Some(place.audio.as_str());
         let profile = conversion.map_or("", rbl_audio::compatibility::Format::profile);
         let audio_dest = under(destination, &place.audio);
-        let retained_audio = preserved && same_file(&track.source_path, &audio_dest);
-        // Looked at, not yet claimed: a track that fails below must leave
-        // its entry in `stale`.
-        let previous_entry = stale.get(&key).copied();
-        let source_receipt_matches = previous.as_ref().and_then(|m| m.generation.as_ref()).is_none_or(|g| {
-            g.inputs.get(&source).is_none_or(|old| incremental::revision(&track.source_path).is_ok_and(|now| now == *old))
-        });
-        let moved = previous_entry.filter(|c| c.audio != place.audio && c.size == size && c.conversion == profile
-            && ((c.modified == modified && source_receipt_matches) || source_contents_unchanged.contains(&key))
-            && !owns_library_file(destination, c) && !audio_dest.exists()
-            && copy_stamp(&under(destination, &c.audio)).is_ok_and(|now| same_copy(c.copy_stamp, now)));
+        let moved = stale.get(&key).copied().filter(|_| moved);
         if let Some(old) = moved {
             let from = PathBuf::from(old.audio.trim_start_matches('/'));
             let to = PathBuf::from(place.audio.trim_start_matches('/'));
@@ -1474,65 +1527,8 @@ fn export_cancellable_inner(
             relocated_sources.insert(from.to_string_lossy().into_owned());
             moved_audio.push(to);
         }
-        // Unchanged means: same source bytes by size and time, same place on
-        // the stick, and still actually there.
-        let unchanged_metadata = !in_place && previous_entry.is_some_and(|c| {
-            c.audio == place.audio && c.size == size && c.conversion == profile
-                && ((c.modified == modified && source_receipt_matches) || source_contents_unchanged.contains(&key))
-        });
-        // The stick's copy as it is now, by size and time only.
-        let copy_now = if unchanged_metadata { copy_stamp(&audio_dest)? } else { None };
-        // The copy is still the one this export recorded: nothing has
-        // written to it since, so the bytes `audio_hash` names are the bytes
-        // there. Trusting that, as rekordbox trusts its device database for
-        // a track already exported, saves reading the whole stick back.
-        let copy_unchanged = previous_entry.is_some_and(|c| c.audio_hash != 0 && same_copy(c.copy_stamp, copy_now));
-        let source_hash = if let Some(c) = previous_entry.filter(|_| conversion.is_some() && copy_unchanged) {
-            c.conversion_source_hash
-        } else if conversion.is_some() {
-            match inspected_source_hashes.get(&key).map_or_else(|| cache.map_or_else(|| file_hash_cancellable(&track.source_path, cancelled), |cache| cache.source_hash(&track.source_path, cancelled).map_err(std::io::Error::other)), |hash| Ok(*hash)) {
-                Ok(hash) => hash,
-                Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
-                Err(e) if e.kind() == std::io::ErrorKind::StorageFull => return Err(e.into()),
-                Err(e) => {
-                    fail_track(&mut report, track, &format!("Could not read the audio: {e}"));
-                    continue;
-                }
-            }
-        } else { 0 };
         let carried = stale.remove(&key);
-        // A track kept without its audio writes nothing, so adds nothing;
-        // nor does one whose copy the stick already holds.
         if carried.is_none() && !absent && !adopted { report.tracks_added += 1; }
-        // Otherwise the copy was written since this export recorded it, or
-        // the record predates `copy_stamp`. Hash the USB copy once against
-        // the recorded hash and the source: a same-size rewrite on the stick
-        // is caught here, and the copy's new stamp is recorded so the next
-        // sync can trust it again.
-        let existing_audio_hash = if copy_unchanged {
-            carried.map(|c| c.audio_hash)
-        } else if unchanged_metadata {
-            match carried.filter(|c| c.audio_hash != 0) {
-                Some(_) => match file_hash_cancellable(&audio_dest, cancelled) {
-                    Ok(hash) => Some(hash),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.into()),
-                },
-                None => None,
-            }
-        } else { None };
-        let current_source_hash = if unchanged_metadata && !copy_unchanged && conversion.is_none() {
-            Some(inspected_source_hashes.get(&key).copied().map_or_else(|| file_hash_cancellable(&track.source_path, cancelled), Ok)?)
-        } else { None };
-        let unchanged = unchanged_metadata && if let Some(c) = carried {
-            if copy_unchanged { true }
-            else if conversion.is_some() && c.conversion_source_hash != source_hash { false }
-            else if c.audio_hash != 0 {
-                existing_audio_hash == Some(c.audio_hash)
-                    && (conversion.is_some() || current_source_hash == existing_audio_hash)
-            }
-            else { files_equal(&track.source_path, &audio_dest)? }
-        } else { false };
 
         let output_size;
         let copied_hash = std::cell::Cell::new(None);
@@ -1643,15 +1639,37 @@ fn export_cancellable_inner(
                 && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))));
         let mut hydrated = track.clone();
         let source_changed = !source_receipt_matches && !source_contents_unchanged.contains(&key) && !track.source_unavailable && !preserved;
-        let content_changed = source_changed && carried.is_some_and(|c| {
+        let content_hashes = carried.map(|c| {
             let old_hash = if c.conversion.is_empty() { c.audio_hash } else { c.conversion_source_hash };
             let now = if conversion.is_some() { Some(source_hash) } else { copied_hash.get() };
-            now.is_none_or(|now| old_hash == 0 || old_hash != now)
+            (old_hash, now)
         });
+        let content_changed = source_changed && content_hashes.is_some_and(|(old, now)| now.is_none_or(|now| old == 0 || old != now));
+        let proven_content_change = source_changed && content_hashes.is_some_and(|(old, now)| old != 0 && now.is_some_and(|now| old != now));
+        // Only a rebuilt database needs codec refinement. The receipt no-op
+        // returned before this loop; conversion's final filename stays authoritative.
+        let classify_mp4 = rbl_pdb::rows::audio_file_type(&place.file_name) == 4
+            && !track.source_unavailable && (source_changed || track.metadata.audio_file_type != Some(6));
+        let properties = if content_changed || classify_mp4 {
+            match cache.map_or_else(|| rbl_audio::compatibility::inspect(&track.source_path).map_err(|e| std::io::Error::other(e.to_string()).into()), |cache| cache.properties(&track.source_path)) {
+                Ok(properties) => Some(properties),
+                Err(error @ ExportError::Conflict(_)) => return Err(error),
+                Err(_) => None, // Keep the existing metadata fallback for unreadable properties.
+            }
+        } else { None };
+        if classify_mp4 {
+            match properties.as_ref().and_then(|properties| properties.mp4_file_type) {
+                Some(6) => hydrated.metadata.audio_file_type = Some(6),
+                Some(4) => hydrated.metadata.audio_file_type = None,
+                // An uncertain read cannot attach an obsolete codec to proven
+                // replacement bytes. Unknown/equal content keeps its known type.
+                _ if proven_content_change => hydrated.metadata.audio_file_type = None,
+                _ => {}
+            }
+        }
         if content_changed {
             hydrated.file_size = size;
-            let properties = cache.map_or_else(|| rbl_audio::compatibility::inspect(&track.source_path).map_err(|e| std::io::Error::other(e.to_string()).into()), |cache| cache.properties(&track.source_path));
-            if let Ok(properties) = properties {
+            if let Some(properties) = properties {
                 if let Some(rate) = properties.sample_rate.filter(|r| *r > 0) {
                     hydrated.sample_rate = rate;
                     if let Some(frames) = properties.frames { hydrated.duration_sec = u16::try_from(frames / u64::from(rate)).unwrap_or(u16::MAX); }
@@ -1660,9 +1678,8 @@ fn export_cancellable_inner(
             }
         }
         let analysis_not_updated = track.analysis_source.as_ref().is_some_and(|base| previous.as_ref().and_then(|m| m.generation.as_ref()).is_some_and(|g| {
-            ["DAT", "EXT", "2EX"].iter().all(|ext| {
-                let path = base.with_extension(ext);
-                g.inputs.get(&path.to_string_lossy().into_owned()).is_some_and(|old| incremental::revision(&path).is_ok_and(|now| now == *old))
+            incremental::analysis_paths(base).iter().all(|(_, path)| {
+                g.inputs.get(&path.to_string_lossy().into_owned()).is_some_and(|old| incremental::revision(path).is_ok_and(|now| now == *old))
             })
         }));
         if content_changed && analysis_not_updated { analysis_reused = None; }
@@ -1746,8 +1763,27 @@ fn export_cancellable_inner(
                 parsed.sections = parsed.sections.iter().map(rbl_anlz::encode::with_device_preview).collect();
                 if let Some(cues) = &track.cues {
                     if extension == "DAT" || extension == "EXT" {
+                        // The lists go where the file's own were, as
+                        // rekordbox orders them (an EXT is `PWV3`, the
+                        // cue lists, then `PWV5` and `PWV4`), not after
+                        // the last waveform (#822). Nothing before the
+                        // first list is removed, so its index still holds.
+                        let at = parsed.sections.iter().position(rbl_anlz::Section::is_cue_list).unwrap_or(parsed.sections.len());
                         parsed.sections.retain(|s| !s.is_cue_list());
-                        parsed.sections.extend(rbl_anlz::cues::sections(cues, extension == "EXT"));
+                        parsed.sections.splice(at..at, rbl_anlz::cues::sections(cues, extension == "EXT"));
+                    }
+                }
+                // Add a missing FLAC seek index to the EXT. A converted
+                // track is no longer that FLAC, so its offsets cannot stay.
+                if extension.eq_ignore_ascii_case("EXT") {
+                    let pvb2 = rbl_core::FourCc::new(b"PVB2");
+                    let flac = conversion.is_none() && place.audio.to_ascii_lowercase().ends_with(".flac");
+                    if !flac {
+                        parsed.sections.retain(|s| s.tag != pvb2);
+                    } else if parsed.section(b"PVB2").is_none() {
+                        if let Some(seek) = flac_seek::section(&track.source_path).ok().flatten() {
+                            parsed.sections.push(seek);
+                        }
                     }
                 }
                 Ok::<_, std::io::Error>((extension.clone(), parsed.to_bytes()))
@@ -1908,6 +1944,7 @@ fn export_cancellable_inner(
         });
 
         track_rows.push(track_row(&TrackInput {
+            audio_file_type: Some(output_audio_file_type(&place.file_name, &track.metadata)),
             hot_cue_auto_load: track.metadata.hot_cue_auto_load,
             id: export_id,
             artwork_id,
@@ -1996,8 +2033,8 @@ fn export_cancellable_inner(
     // Carry device colour labels into both database formats.
     let existing_database = db_dir.join("exportLibrary.db");
     let settings = if existing_database.exists() {
-        Some(rbl_onelibrary::settings::StickSettings::read(&existing_database).map_err(|e| one_library_error(&e))?)
-    } else { None };
+        Some(rbl_onelibrary::settings::StickSettings::read(&existing_database).map_err(ExportError::from)?)
+    } else { legacy_menus::read(&db_dir.join("export.pdb"), defaults)? };
     // The artwork table names the small image of each; a player derives the
     // others from the same name [ASSUME: what the `artwork` row of a
     // rekordbox export names, of the four files it writes per image].
@@ -2070,6 +2107,13 @@ fn export_cancellable_inner(
 
     write_one_library(&staged_db, &one_library_tracks, playlists, &playlist_ids, &export_ids, &artwork_paths, my_tags, settings.as_ref().or(defaults), master_db_id, &before, Some(&existing_database))?;
     report.one_library = true;
+    let r1_files = if xdj_r1_support {
+        r1::stage(publication.stage(), destination, root_name, &one_library_tracks, tracks, &artists, &albums, playlists,
+            &playlist_ids, &export_ids, previous.as_ref(), &mut report.warnings, cancelled)?
+    } else { BTreeMap::new() };
+
+    report.analysis_files += r1_files.keys().filter(|path| Path::new(path).extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("dat"))).count();
+    report.artwork_files += r1_files.keys().filter(|path| Path::new(path).extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("jpg"))).count();
 
     // The DJ's My Settings, as rekordbox puts them on every stick it writes.
     if let Some(source) = rbl_core::paths::rekordbox_settings_dir() {
@@ -2111,10 +2155,13 @@ fn export_cancellable_inner(
     before.check_changes_except(previous.as_ref(), &after, &device_additions)?;
     progress(&ExportProgress { stage: "verifying", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let verified_reused: BTreeSet<String> = trusted.iter().filter(|p| !publication.stage().join(p).is_file()).cloned().collect();
-    let verified = verification::verify_staged_incremental(publication.stage(), destination, &after, &absent_audio, &verified_reused)?;
-    if !verified.is_ok() {
-        return Err(ExportError::Conflict(format!("The export did not verify, so the USB was left as it was: {}", verification_failure(&verified))));
-    }
+    save_phase("staged_verify", || -> Result<()> {
+        let verified = verification::verify_staged_incremental(publication.stage(), destination, &after, &absent_audio, &verified_reused)?;
+        if !verified.is_ok() {
+            return Err(ExportError::Conflict(format!("The export did not verify, so the USB was left as it was: {}", verification_failure(&verified))));
+        }
+        Ok(())
+    })?;
     for (name, bytes) in settings_files {
         if !MY_SETTINGS_FILES.contains(&name.as_str()) && name != "DEVSETTING.DAT" {
             return Err(ExportError::Conflict("Unrecognized export settings file".into()));
@@ -2125,6 +2172,7 @@ fn export_cancellable_inner(
     let mut manifest = Manifest {
         generation: Some(incremental::Generation {
             structure: String::new(),
+            r1_files,
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
             kept_existing: report.kept_existing, warnings: report.warnings.clone(),
             request, inputs: source_revisions.clone(), outputs: BTreeMap::new(), databases: BTreeMap::new(),
@@ -2155,6 +2203,18 @@ fn export_cancellable_inner(
     // A rebuilt database never inherits WAL pages from its previous image.
     files.splice(0..0, [format!("{root_name}/rekordbox/exportLibrary.db-wal").into(), format!("{root_name}/rekordbox/exportLibrary.db-shm").into()]);
     files.extend(deletions);
+    // Remove only unchanged, owned R1 outputs, inside the same retained journal.
+    // Shared base DATs remain owned by the normal library when support is OFF.
+    let shared = incremental::output_paths(&manifest.tracks);
+    let current_r1 = manifest.generation.as_ref().map(|g| &g.r1_files);
+    if let Some(old) = previous.as_ref().and_then(|m| m.generation.as_ref()) {
+        for path in old.r1_files.keys() {
+            if !shared.contains(path) && !current_r1.is_some_and(|files| files.contains_key(path)) {
+                files.push(path.into());
+            }
+        }
+    }
+
     // Reclaim only our known files, inside the recoverable transaction. Never
     // recursively remove an analysis directory: another writer may own extras.
     for (path, directory) in &obsolete {
@@ -2173,64 +2233,118 @@ fn export_cancellable_inner(
         }
     }
     files.sort(); files.dedup();
+    let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
+        copy_staged_observed(from, to, &mut |done, total| {
+            progress(&ExportProgress { stage: "copying", title: from.file_name().unwrap_or_default().to_string_lossy().into_owned(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, ..Default::default() });
+            !cancelled()
+        }).map(|(bytes, _)| bytes)
+    });
+    let (materialized, copied) = match prepared {
+        Err(_) if cancelled() => return Err(ExportError::Cancelled),
+        result => result?,
+    };
+    report.bytes_copied += copied;
+    report.bytes_reused = report.bytes_reused.saturating_sub(copied);
+    report.reused = report.reused.saturating_sub(materialized);
+    report.tracks_updated += materialized;
     // Catch another writer changing a database while this export was staging.
     incremental::recheck();
     for (path, expected) in &full_source_hashes {
         if file_hash_cancellable(path, cancelled)? != *expected { return Err(ExportError::Conflict("Source changed while it was being prepared".into())); }
     }
+    for (path, expected) in &inspected_copies {
+        if copy_stamp(&under(destination, path))? != Some(*expected) {
+            return Err(ExportError::Conflict("Exported media changed during sync. Retry after closing other writers.".into()));
+        }
+    }
     let trusted_after = incremental::trusted_paths(destination, previous.as_ref())?;
     if !trusted.is_subset(&trusted_after) {
         return Err(ExportError::Conflict("Exported media changed during sync. Retry after closing other writers.".into()));
     }
-    if incremental::databases(destination)? != database_signatures || snapshot::analysis_stamp(destination, &before)? != analysis_before || incremental::inputs(requested_tracks)? != source_revisions {
+    r1::protect(destination, previous.as_ref())?;
+    // SQLite readers can rebuild or update the WAL index themselves. It is
+    // shared coordination/cache state, not database content (sqlite.org/walformat.html).
+    // Ignore only that file in this late conflict check. Keep committed receipt
+    // matching unchanged, and still journal the old DB, WAL and SHM together.
+    let shm = format!("{root_name}/rekordbox/exportLibrary.db-shm");
+    let mut current_databases = incremental::databases(destination)?;
+    current_databases.remove(&shm);
+    let mut initial_databases = database_signatures;
+    initial_databases.remove(&shm);
+    let changed_input = if current_databases != initial_databases {
+        Some("databases")
+    } else if snapshot::analysis_stamp(destination, &before)? != analysis_before {
+        Some("analysis")
+    } else if incremental::inputs(requested_tracks)? != source_revisions {
+        Some("source")
+    } else {
+        None
+    };
+    if let Some(input_role) = changed_input {
+        tracing::warn!(input_role, "USB sync input changed");
         return Err(ExportError::Conflict("The device changed during sync. Close other writers and retry.".into()));
     }
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
-    if let Err(error) = publication.commit_retained(&files) {
+    if let Err(error) = save_phase("publication", || publication.commit_retained(&files)) {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
-                return Err(ExportError::Conflict(format!("Publication failed: {error}; recovery required: {rollback}")));
+                return Err(PublicationError::CommitRecoveryRequired { cause: error, rollback }.into());
             }
         }
         return Err(error.into());
     }
+    progress(&ExportProgress {
+        stage: "finalizing",
+        reused: report.reused,
+        copied: report.tracks_added + report.tracks_updated,
+        converted: report.converted,
+        ..Default::default()
+    });
     let validate = (|| -> Result<()> {
         incremental::recheck();
-        let check = verification::verify_databases(destination)?;
-        if !check.is_ok() || check.tracks != report.tracks {
-            return Err(ExportError::Conflict(format!("Published generation did not verify: {}", verification_failure(&check))));
-        }
-        if let Some(g) = &mut manifest.generation {
-            g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
-            g.databases = incremental::databases(destination)?;
-        }
-        let bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
-        publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;
-        Ok(())
+        save_phase("published_verify", || -> Result<()> {
+            let check = verification::verify_databases(destination)?;
+            if !check.is_ok() || check.tracks != report.tracks {
+                return Err(ExportError::Conflict(format!("Published generation did not verify: {}", verification_failure(&check))));
+            }
+            Ok(())
+        })?;
+        save_phase("receipt_seal", || -> Result<()> {
+            if let Some(g) = &mut manifest.generation {
+                g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
+                g.databases = incremental::databases(destination)?;
+            }
+            let bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
+            publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;
+            Ok(())
+        })
     })();
     if let Err(error) = validate {
         if let Err(rollback) = publication.rollback() {
-            return Err(ExportError::Conflict(format!("{error}; recovery required: {rollback}")));
+            return Err(PublicationError::VerificationRecoveryRequired { cause: Box::new(error), rollback }.into());
         }
-        return Err(ExportError::Conflict(format!("{error}; the previous library was restored")));
+        return Err(PublicationError::PreviousLibraryRestored(Box::new(error)).into());
     }
-    publication.finalize()?;
-    report.verified = true;
-    publication.check_root()?;
-    // Content reclamation was journaled. Empty folders are only cosmetic;
-    // remove_dir refuses any directory another writer has populated.
-    for (relative, directory) in obsolete {
-        if relative.is_empty() || retained.contains(&relative.to_lowercase()) { continue; }
-        let path = checked_under(destination, &relative).map_err(|error| {
-            ExportError::Conflict(format!("Could not clean obsolete device path {relative:?} after publication: {error}"))
-        })?;
-        let mut empty = if directory { Some(path.as_path()) } else { path.parent() };
-        while let Some(dir) = empty.filter(|p| *p != destination && p.starts_with(destination)) {
-            if std::fs::remove_dir(dir).is_err() { break; }
-            empty = dir.parent();
+    save_phase("finalization", || -> Result<()> {
+        publication.finalize()?;
+        report.verified = true;
+        publication.check_root()?;
+        // Content reclamation was journaled. Empty folders are only cosmetic;
+        // remove_dir refuses any directory another writer has populated.
+        for (relative, directory) in obsolete {
+            if relative.is_empty() || retained.contains(&relative.to_lowercase()) { continue; }
+            let path = checked_under(destination, &relative).map_err(|error| {
+                ExportError::Conflict(format!("Could not clean obsolete device path {relative:?} after publication: {error}"))
+            })?;
+            let mut empty = if directory { Some(path.as_path()) } else { path.parent() };
+            while let Some(dir) = empty.filter(|p| *p != destination && p.starts_with(destination)) {
+                if std::fs::remove_dir(dir).is_err() { break; }
+                empty = dir.parent();
+            }
         }
-    }
+        Ok(())
+    })?;
 
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     report.metrics = incremental::metrics();
@@ -2268,7 +2382,7 @@ struct PdbTables<'a> {
 /// its Category, Sort and Column settings from these rows, not from
 /// `exportLibrary.db` (#619). The slots are numbered and filtered as
 /// `exportLibrary.db` gets them, so both describe the same menu. The
-/// defaults give rekordbox's reference bytes.
+/// defaults retain the reference browse order without selecting a sub-column.
 #[must_use]
 pub fn menu_rows(settings: &rbl_onelibrary::settings::StickSettings) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     use rbl_onelibrary::build::reference::MENU_ITEMS;
@@ -2462,6 +2576,13 @@ fn my_tag_master_db_id(sync: Option<&SyncSource>) -> u32 {
     })
 }
 
+// Both database writers use the same resolved output type. An ALAC source
+// converted to WAV/AIFF/MP3 must never carry type 6 into its converted record.
+fn output_audio_file_type(filename: &str, metadata: &rbl_core::ExportMetadata) -> u16 {
+    let extension = rbl_pdb::rows::audio_file_type(filename);
+    if extension == 4 && metadata.audio_file_type == Some(6) { 6 } else { extension }
+}
+
 /// The subset of a track `exportLibrary.db` needs.
 struct OneLibraryTrack {
     metadata: rbl_core::ExportMetadata,
@@ -2584,7 +2705,7 @@ fn write_one_library(
     // An unreadable existing database is refused, preserving its settings.
     let fresh = || defaults.cloned().unwrap_or_default();
     let settings = if path.exists() {
-        StickSettings::read(&path).map_err(|e| one_library_error(&e))?
+        StickSettings::read(&path).map_err(ExportError::from)?
     } else {
         fresh()
     };
@@ -2592,15 +2713,16 @@ fn write_one_library(
     // the previous attempt's file; replacing it is correct, keeping it is not.
     let staging = tempfile::tempdir_in(db_dir)?;
     let staged = staging.path().join("exportLibrary.db");
-    let mut builder = Builder::create_with(&staged, &settings).map_err(|e| one_library_error(&e))?;
+    let mut builder = Builder::create_with(&staged, &settings).map_err(ExportError::from)?;
 
     for (id, image) in artwork_paths {
-        builder.add_image(i64::from(*id), image).map_err(|e| one_library_error(&e))?;
+        builder.add_image(i64::from(*id), image).map_err(ExportError::from)?;
     }
     // Every tag the library has, whether or not a track here carries it,
     // which is what rekordbox lists; then only the memberships of tags that
     // exist, so a stale membership cannot point at nothing.
     let mut known_tags: BTreeSet<u64> = BTreeSet::new();
+    let positions = snapshot::zero_based_tag_positions(my_tags);
     for tag in my_tags {
         let id = i64::try_from(tag.id).unwrap_or(0);
         if id == 0 {
@@ -2609,12 +2731,12 @@ fn write_one_library(
         builder
             .add_my_tag(
                 id,
-                i64::from(tag.seq),
+                i64::from(positions.get(&tag.id).copied().unwrap_or(0)),
                 &tag.name,
                 i64::from(tag.attribute),
                 i64::try_from(tag.parent).unwrap_or(0),
             )
-            .map_err(|e| one_library_error(&e))?;
+            .map_err(ExportError::from)?;
         known_tags.insert(tag.id);
     }
 
@@ -2626,14 +2748,14 @@ fn write_one_library(
         let parent = playlists.iter().position(|p| p.id != 0 && p.id == playlist.parent_id).map_or(0, |p| i64::from(playlist_ids[p]));
         builder
             .add_playlist_node(playlist_id, &playlist.name, parent, i64::from(positions[i]), playlist.folder)
-            .map_err(|e| one_library_error(&e))?;
+            .map_err(ExportError::from)?;
         let mut position: i64 = 0;
         for &track_index in &playlist.track_indices {
             let Some(Some(export_id)) = export_ids.get(track_index).copied() else { continue };
             position += 1;
             builder
                 .add_to_playlist(playlist_id, i64::from(export_id), position)
-                .map_err(|e| one_library_error(&e))?;
+                .map_err(ExportError::from)?;
         }
     }
 
@@ -2641,22 +2763,22 @@ fn write_one_library(
     // device name is the one the stick has been given, and empty until
     // then: rekordbox writes it empty on a fresh export [OBS 7.2.11].
     if let Some(path) = existing_database.filter(|p| p.exists()) {
-        builder.preserve_cues(path).map_err(|e| one_library_error(&e))?;
+        builder.preserve_cues(path).map_err(ExportError::from)?;
     }
     for track in tracks {
         if let Some(cues) = &track.cues {
-            builder.replace_cues(i64::from(track.export_id), cues).map_err(|e| one_library_error(&e))?;
+            builder.replace_cues(i64::from(track.export_id), cues).map_err(ExportError::from)?;
         }
     }
     for history in &before.history {
-        builder.add_history(history.id, &history.name, history.parent, history.sequence, history.folder).map_err(|e| one_library_error(&e))?;
+        builder.add_history(history.id, &history.name, history.parent, history.sequence, history.folder).map_err(ExportError::from)?;
         for (position, id) in history.tracks.iter().enumerate() {
-            builder.add_history_track(history.id, i64::from(*id), i64::try_from(position + 1).unwrap_or(0)).map_err(|e| one_library_error(&e))?;
+            builder.add_history_track(history.id, i64::from(*id), i64::try_from(position + 1).unwrap_or(0)).map_err(ExportError::from)?;
         }
     }
     let created = rbl_core::time::local_date();
-    builder.finish(&settings.device_name, &created, master_db_id).map_err(|e| one_library_error(&e))?;
-    rbl_core::durable::replace(&staged, &path).map_err(|e| ExportError::OneLibrary(format!("could not stage it: {e}")))?;
+    builder.finish(&settings.device_name, &created, master_db_id).map_err(ExportError::from)?;
+    rbl_core::durable::replace(&staged, &path).map_err(context("could not write exportLibrary.db: could not stage it".into()))?;
     Ok(())
 }
 
@@ -2669,15 +2791,15 @@ fn add_tracks(
 ) -> Result<()> {
     use rbl_onelibrary::build::{LookupTable, Track};
     for track in tracks {
-        let artist = builder.intern(LookupTable::Artist, &track.artist).map_err(|e| one_library_error(&e))?;
-        let album = builder.intern(LookupTable::Album, &track.album).map_err(|e| one_library_error(&e))?;
-        let genre = builder.intern(LookupTable::Genre, &track.genre).map_err(|e| one_library_error(&e))?;
-        let label = builder.intern(LookupTable::Label, &track.label).map_err(|e| one_library_error(&e))?;
-        let key = builder.intern(LookupTable::Key, &track.key).map_err(|e| one_library_error(&e))?;
+        let artist = builder.intern(LookupTable::Artist, &track.artist).map_err(ExportError::from)?;
+        let album = builder.intern(LookupTable::Album, &track.album).map_err(ExportError::from)?;
+        let genre = builder.intern(LookupTable::Genre, &track.genre).map_err(ExportError::from)?;
+        let label = builder.intern(LookupTable::Label, &track.label).map_err(ExportError::from)?;
+        let key = builder.intern(LookupTable::Key, &track.key).map_err(ExportError::from)?;
         builder
             .add_track(&Track {
                 metadata: track.metadata.clone(),
-                file_type: i64::from(rbl_pdb::rows::audio_file_type(&track.file_name)),
+                file_type: i64::from(output_audio_file_type(&track.file_name, &track.metadata)),
                 year: i64::from(track.year), release_date: track.release_date.clone(),
                 bitrate: i64::from(track.bitrate), sample_rate: i64::from(track.sample_rate),
                 content_id: i64::from(track.export_id),
@@ -2703,21 +2825,17 @@ fn add_tracks(
                 date_added: track.date_added.clone(),
                 image_id: (track.image_id != 0).then_some(i64::from(track.image_id)),
             })
-            .map_err(|e| one_library_error(&e))?;
+            .map_err(ExportError::from)?;
         for tag in &track.my_tags {
             if !known_tags.contains(tag) {
                 continue;
             }
             builder
                 .tag_track(i64::try_from(*tag).unwrap_or(0), i64::from(track.export_id))
-                .map_err(|e| one_library_error(&e))?;
+                .map_err(ExportError::from)?;
         }
     }
     Ok(())
-}
-
-fn one_library_error(error: &rbl_onelibrary::Error) -> ExportError {
-    ExportError::OneLibrary(error.to_string())
 }
 
 /// Copies a file's bytes and nothing else, reading the next chunk while the
@@ -2848,13 +2966,22 @@ fn context(what: String) -> impl Fn(std::io::Error) -> std::io::Error {
     move |error| std::io::Error::new(error.kind(), format!("{what}: {error}"))
 }
 
-/// Errors that mean the media was unplugged mid-write.
+/// Errors that mean the media was unplugged or stopped answering mid-write.
+///
+/// The raw numbers differ by OS: on Windows 5, 6 and 19 are
+/// `ERROR_ACCESS_DENIED`, `ERROR_INVALID_HANDLE` and `ERROR_WRITE_PROTECT`,
+/// which say nothing about the device going away, so they are not matched
+/// there.
 fn is_device_gone(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        // ENXIO, ENODEV, EIO
-        Some(6 | 19 | 5)
-    )
+    #[cfg(unix)]
+    // ENXIO, ENODEV, EIO
+    const CODES: &[i32] = &[6, 19, 5];
+    #[cfg(windows)]
+    // ERROR_NOT_READY, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED
+    const CODES: &[i32] = &[21, 55, 1167];
+    #[cfg(not(any(unix, windows)))]
+    const CODES: &[i32] = &[];
+    e.raw_os_error().is_some_and(|code| CODES.contains(&code))
 }
 
 /// Re-reads an export with the independent parser and checks it is coherent.
@@ -2905,7 +3032,12 @@ const PUBLICATION: &str = ".rbxport-publication";
 pub fn recovery_pending(destination: &Path) -> bool { destination.join(PUBLICATION).exists() }
 
 pub fn recover(destination: &Path) -> std::io::Result<()> {
-    match rbl_core::durable::Publication::recover(destination, PUBLICATION) {
+    let recovered = if legacy_recovery::pending(destination) {
+        rbl_core::durable::Publication::recover_with(destination, PUBLICATION, legacy_recovery::recover)
+    } else {
+        rbl_core::durable::Publication::recover(destination, PUBLICATION)
+    };
+    match recovered {
         Err(error) if rbl_core::durable::is_device_changed(&error) && (rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) || destination.join(PUBLICATION).join(".moves.json").exists()) => return Err(error),
         Err(error) if rbl_core::durable::is_device_changed(&error) => {
             let root_name = export_root_name(destination).unwrap_or("PIONEER");
@@ -2985,6 +3117,99 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn one_library_io_keeps_the_os_kind_and_flush_context() {
+        #[cfg(unix)]
+        let codes = [5, 28, 13, 30, 45];
+        #[cfg(windows)]
+        let codes = [23, 483, 1117, 112, 5];
+        #[cfg(not(any(unix, windows)))]
+        let codes = [28];
+        for code in codes {
+            let raw = std::io::Error::from_raw_os_error(code);
+            let kind = raw.kind();
+            let expected = format!("could not write exportLibrary.db: could not flush the new database: {raw}");
+            let error = rbl_onelibrary::Error::Io(std::io::Error::new(kind, format!("could not flush the new database: {raw}")));
+            let mapped = super::ExportError::from(error);
+            assert_eq!(mapped.to_string(), expected);
+            let super::ExportError::Io(mapped) = mapped else { panic!("a typed database I/O error became text"); };
+            assert_eq!(mapped.kind(), kind);
+        }
+    }
+
+    #[test]
+    fn one_library_non_io_errors_keep_their_original_category_and_text() {
+        for error in [
+            rbl_onelibrary::Error::Sqlite(rusqlite::Error::InvalidQuery),
+            rbl_onelibrary::Error::Sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), Some("SQL I/O error (os error 5)".into()))),
+            rbl_onelibrary::Error::Sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA), Some("schema changed (os error 5)".into()))),
+            rbl_onelibrary::Error::Key(rbl_onelibrary::key::KeyError::WrongPrefix),
+            rbl_onelibrary::Error::Open { path: "fixture.db".into(), source: rusqlite::Error::InvalidQuery },
+            rbl_onelibrary::Error::Exists("fixture.db".into()),
+        ] {
+            let expected = error.to_string();
+            let super::ExportError::OneLibrary(mapped) = super::ExportError::from(error) else { panic!("non-I/O error was reclassified"); };
+            assert_eq!(mapped, expected);
+        }
+    }
+
+    #[test]
+    fn one_library_target_collision_keeps_the_move_label_and_existing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("exportLibrary.db");
+        let builder = rbl_onelibrary::build::Builder::create(&target).unwrap();
+        std::fs::write(&target, b"another writer's bytes").unwrap();
+        let error = builder.finish("fixture", "2026-11-25", 0).unwrap_err();
+        let mapped = super::ExportError::from(error);
+        assert!(mapped.to_string().contains("could not move the new database into place"));
+        assert!(!mapped.to_string().contains("could not flush"));
+        let super::ExportError::Io(mapped) = mapped else { panic!("the typed move failure became text"); };
+        assert_eq!(mapped.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(target).unwrap(), b"another writer's bytes");
+    }
+
+    #[test]
+    fn historical_collision_spelling_has_a_narrow_relative_shape() {
+        assert_eq!(super::historical_audio_spelling("/Contents/A/B\\one-7.mp3"), Some("/Contents/A/B/one-7.mp3".into()));
+        for unsupported in ["/Contents/A/B/one-7.mp3", "C:\\Contents\\one.mp3", "/Contents/A\\one.mp3",
+            "/Contents/A/B/C\\one.mp3", "/Contents/A/..\\one.mp3", "/Contents/A/B\\../one.mp3",
+            "/Contents/A/B\\one\\two.mp3", "/Contents/A/B\\", "/Contents/A/B\\one:stream"] {
+            assert_eq!(super::historical_audio_spelling(unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_historical_audio_alias_requires_an_existing_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = "/Contents/A/B\\one-7.mp3";
+        assert_eq!(super::historical_audio_alias(root.path(), audio), None);
+        let target = root.path().join("Contents/A/B/one-7.mp3");
+        std::fs::create_dir_all(&target).unwrap();
+        assert_eq!(super::historical_audio_alias(root.path(), audio), None);
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(&target, b"audio").unwrap();
+        assert_eq!(super::historical_audio_alias(root.path(), audio), Some("/Contents/A/B/one-7.mp3".into()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_unix_literal_backslash_is_not_a_windows_audio_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let literal = root.path().join("Contents/A/B\\one-7.mp3");
+        std::fs::create_dir_all(literal.parent().unwrap()).unwrap();
+        std::fs::write(&literal, b"literal Unix filename").unwrap();
+        assert_eq!(super::historical_audio_alias(root.path(), "/Contents/A/B\\one-7.mp3"), None);
+        assert_eq!(std::fs::read(literal).unwrap(), b"literal Unix filename");
+    }
+
+    #[test]
+    fn a_collision_suffixed_path_keeps_forward_slashes_whatever_the_host() {
+        // `Path::join` on Windows gave `/Contents/A/B\\one-7.mp3` (#788).
+        assert_eq!(super::sibling("/Contents/A/B/one.mp3", "one-7.mp3"), "/Contents/A/B/one-7.mp3");
+        assert_eq!(super::sibling("one.mp3", "two.mp3"), "/Contents/two.mp3");
+    }
+
     use super::*;
 
     /// rekordbox 7's `syncMyTag` takes `DBID + 1` and the cloud id as its
@@ -2997,6 +3222,24 @@ mod tests {
         assert_eq!(my_tag_master_db_id(Some(&sync(u64::from(u32::MAX), 0))), 0, "a 32-bit add, as rekordbox's");
         assert_eq!(my_tag_master_db_id(Some(&sync(0, 0))), 0);
         assert_eq!(my_tag_master_db_id(None), 0);
+    }
+
+    /// ENXIO, ENODEV and EIO mean the stick went away on macOS and Linux.
+    /// The same numbers on Windows are Access denied, Invalid handle and
+    /// Write protected, which are not a vanished device; Windows has its own
+    /// not-ready and not-connected codes.
+    #[test]
+    fn device_gone_codes_are_the_operating_systems_own() {
+        let gone = |code| is_device_gone(&std::io::Error::from_raw_os_error(code));
+        if cfg!(unix) {
+            assert!(gone(5) && gone(6) && gone(19));
+            assert!(!gone(30) && !gone(2) && !gone(13));
+        }
+        if cfg!(windows) {
+            assert!(!gone(5) && !gone(6) && !gone(19), "access denied, invalid handle, write protected");
+            assert!(gone(21) && gone(55) && gone(1167));
+        }
+        assert!(!is_device_gone(&std::io::Error::other("Input/output error")));
     }
 
     #[test]
@@ -3039,10 +3282,59 @@ mod tests {
         assert_eq!(fat_safe("lpt9"), "_lpt9");
         assert_eq!(dir_name("AUX"), "_AUX");
         assert_eq!(fat_file_name("PRN.mp3"), "_PRN.mp3");
+        // Win32 also reserves the Latin-1 superscript digits, including
+        // names with extensions; other Unicode digits are not aliases.
+        for prefix in ["COM", "com", "LPT", "lPt"] {
+            for digit in ["¹", "²", "³"] {
+                for extension in ["", ".mp3", ".tar.gz"] {
+                    let name = format!("{prefix}{digit}{extension}");
+                    assert_eq!(fat_safe(&name), format!("_{name}"));
+                }
+            }
+        }
+        assert_eq!(fat_safe("COM¹. "), "_COM¹");
+        assert_eq!(fat_safe("lpt².mp3 "), "_lpt².mp3");
+        for name in ["COM⁴", "COM₁", "COM١", "COM１", "LPT⁵", "LPTⅢ", "LPT³music", "music COM¹"] {
+            assert_eq!(fat_safe(name), name);
+        }
         // Not reserved: longer names and non-matching digits stay untouched.
         assert_eq!(fat_safe("Content"), "Content");
         assert_eq!(fat_safe("COM10"), "COM10");
         assert_eq!(fat_safe("CONTACT"), "CONTACT");
+    }
+
+    #[test]
+    fn console_device_names_are_escaped_without_matching_nearby_names() {
+        for base in ["CONIN$", "CONOUT$", "conin$", "ConOut$"] {
+            assert_eq!(dir_name(base), format!("_{base}"));
+            for suffix in ["", ".mp3", ".one.two"] {
+                let name = format!("{base}{suffix}");
+                assert_eq!(fat_file_name(&name), format!("_{name}"));
+            }
+        }
+        for allowed in ["CONIN", "CONOUT", "CONIN$X", "XCONOUT$", "CONIN$ Band", "CONIN＄"] {
+            assert_eq!(dir_name(allowed), allowed);
+            let name = format!("{allowed}.mp3");
+            assert_eq!(fat_file_name(&name), name);
+        }
+    }
+
+    #[test]
+    fn truncation_cannot_create_a_reserved_device_basename() {
+        for base in ["CON", "NUL", "AUX", "com1", "LPT¹"] {
+            let original = format!("{base}{}Band", " ".repeat(DIR_NAME_MAX - base.chars().count()));
+            assert_eq!(dir_name(&original), format!("_{base}"));
+            let filename = format!("{base}{}x.mp3", " ".repeat(FILE_NAME_MAX - 4 - base.len()));
+            assert_eq!(fat_file_name(&filename), format!("_{base}.mp3"));
+        }
+        let allowed = format!("COM⁴{}Band", " ".repeat(DIR_NAME_MAX - 4));
+        assert_eq!(dir_name(&allowed), "COM⁴");
+        assert_eq!(fat_file_name("CON Band.mp3"), "CON Band.mp3");
+        let extension = "e".repeat(FILE_NAME_MAX - 5);
+        let original = format!("COM1X.{extension}");
+        let escaped = fat_file_name(&original);
+        assert_eq!(escaped, format!("_COM.{extension}"));
+        assert_eq!(escaped.len(), FILE_NAME_MAX);
     }
 
     #[test]

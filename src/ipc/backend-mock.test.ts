@@ -11,6 +11,46 @@ import { createMockBackend } from "./backend-mock";
 import { TREE_ROOT } from "./types";
 
 describe("USB-only playlist files", () => {
+  it("refreshes already loaded paired device grids after edit, undo and redo", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    const sourceView = async (format: "deviceLibrary" | "oneLibrary") => {
+      const view = await backend.openView({ source: { kind: "device", path: "/Volumes/TEST", format, playlist: "0" }, sort: "title", descending: false, query: "" });
+      return (await backend.fetchRows(view.viewId, 0, 1))[0]!;
+    };
+    const first = await sourceView("deviceLibrary"), paired = await sourceView("oneLibrary");
+    if (!first.deviceSource || !paired.deviceSource) throw new Error("Expected paired device rows");
+    expect(paired.id).toBe(first.id);
+    const before = await backend.trackBeats(first.id, first.deviceSource);
+    expect(await backend.trackBeats(paired.id, paired.deviceSource)).toEqual(before);
+
+    await backend.edits.gridEdit(first.id, { kind: "nudge", ms: 5 }, { deviceSource: first.deviceSource });
+    const edited = await backend.trackBeats(first.id, first.deviceSource);
+    expect(edited).not.toEqual(before);
+    expect(await backend.trackBeats(paired.id, paired.deviceSource)).toEqual(edited);
+
+    await backend.edits.gridUndo(first.id, undefined, first.deviceSource);
+    expect(await backend.trackBeats(paired.id, paired.deviceSource)).toEqual(before);
+    await backend.edits.gridRedo(first.id, undefined, first.deviceSource);
+    expect(await backend.trackBeats(paired.id, paired.deviceSource)).toEqual(edited);
+  });
+
+  it("requires the loaded device source for grid writes and history", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    const view = await backend.openView({ source: { kind: "device", path: "/Volumes/TEST", format: "deviceLibrary", playlist: "0" }, sort: "title", descending: false, query: "" });
+    const row = (await backend.fetchRows(view.viewId, 0, 1))[0]!;
+    const source = row.deviceSource;
+    if (!source) throw new Error("Expected a device row");
+    const before = await backend.gridState(row.id, source);
+    await expect(backend.edits.gridEdit(row.id, { kind: "nudge", ms: 5 })).rejects.toThrow("Reload this track from its device library");
+    expect(await backend.gridState(row.id, source)).toEqual(before);
+    await backend.edits.gridEdit(row.id, { kind: "nudge", ms: 5 }, { deviceSource: source });
+    const edited = await backend.gridState(row.id, source);
+    expect(edited.canUndo).toBe(true);
+    await expect(backend.edits.gridUndo(row.id)).rejects.toThrow("Reload this track from its device library");
+    await expect(backend.edits.gridRedo(row.id)).rejects.toThrow("Reload this track from its device library");
+    expect(await backend.gridState(row.id, source)).toEqual(edited);
+  });
+
   it("adds a loose device file once to both libraries without collection import", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const path = "/Volumes/TEST";
@@ -340,6 +380,26 @@ describe("mock edits", () => {
     expect(generation).toBeGreaterThan(4);
   });
 
+  it("keeps each playlist occurrence's original number through search and filtering", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createPlaylist("Occurrences", TREE_ROOT);
+    const list = (await backend.playlistTree()).find((node) => node.name === "Occurrences")!;
+    await backend.edits.addTracksToPlaylist(list.id, ["100000", "100002", "100001", "100002"], true);
+    const spec = { source: { kind: "playlist", id: list.id }, sort: "trackNo", descending: false, query: "" } as const;
+    const full = await backend.openView(spec);
+    const original = await backend.fetchRows(full.viewId, 0, 10);
+    const target = original[1]!;
+    for (const narrowing of [{ query: target.title, searchField: "title" as const }, { filter: { ratings: [target.rating] } }]) {
+      for (const descending of [false, true]) {
+        const view = await backend.openView({ ...spec, ...narrowing, descending });
+        const rows = await backend.fetchRows(view.viewId, 0, 10);
+        expect(rows.filter((row) => row.id === target.id).map((row) => row.trackNo))
+          .toEqual(descending ? [4, 2] : [2, 4]);
+        expect(view.totals?.tracks).toBe(4);
+      }
+    }
+  });
+
   it("undoes one add sent in slices, and a reorder, as one step each (#499)", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     await backend.edits.createPlaylist("Set", TREE_ROOT);
@@ -441,6 +501,34 @@ describe("mock edits", () => {
     expect(undone.undoLabel).toBe("Shift Beat Grid Right");
     expect((await backend.trackDetails(id)).bpmX100).toBe(original);
     expect((await backend.edits.gridRedo(id)).bpmX100).toBe(15_000);
+  });
+
+  it("keeps a zero BPM marker separate from the grid through Undo/Redo and later tempo edits", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    let id = "";
+    for (let n = 100000; n < 100020 && !id; n++) {
+      if (await backend.gridState(String(n)).then(() => true, () => false)) id = String(n);
+    }
+    const grid = await backend.gridState(id);
+    const original = (await backend.trackDetails(id)).bpmX100;
+    await backend.edits.setTrackField([id], "bpm", "0");
+    expect((await backend.trackDetails(id)).bpmX100).toBe(0);
+    expect((await backend.gridState(id)).bpmX100).toBe(grid.bpmX100);
+    expect((await backend.gridState(id)).beats).toBe(grid.beats);
+    await backend.edits.gridUndo(id);
+    expect((await backend.trackDetails(id)).bpmX100).toBe(original);
+    await backend.edits.gridRedo(id);
+    expect((await backend.trackDetails(id)).bpmX100).toBe(0);
+    await backend.edits.setTrackField([id], "bpm", "150");
+    await backend.edits.gridUndo(id);
+    expect((await backend.trackDetails(id)).bpmX100).toBe(0);
+    expect((await backend.gridState(id)).bpmX100).toBe(grid.bpmX100);
+    await backend.edits.gridRedo(id);
+    expect((await backend.trackDetails(id)).bpmX100).toBe(15_000);
+    for (const value of ["-1", "NaN", "Infinity", "1e999", "1000", "120junk"]) {
+      await expect(backend.edits.setTrackField([id], "bpm", value)).rejects.toThrow();
+      expect((await backend.trackDetails(id)).bpmX100).toBe(15_000);
+    }
   });
 
   it("refuses a title for several tracks, as rekordbox greys the box", async () => {
@@ -616,4 +704,39 @@ describe("mock Relocate Undo (#502)", () => {
     expect(history).toMatchObject({ canUndo: false, redoLabel: "Relocate" });
     expect(await missingIds(backend)).toEqual(missing);
   });
+});
+
+it("keeps a manually moved saved loop active when Active Loop Playback is turned off", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const backend = createMockBackend({ trackCount: 2 });
+  try {
+    await backend.deckLoad("a", "100000", 1);
+    await backend.deckSetActiveLoop("a", 1000, 2000);
+    await backend.deckPlay("a");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect((await backend.deckState()).a.looping).toBe(true);
+    await backend.deckMoveLoop("a", 2000, 3000, 1000, [], 0);
+    await backend.deckSetActiveLoop("a", null, null);
+    const moved = (await backend.deckState()).a;
+    expect(moved.looping).toBe(true);
+    expect(moved.loopInFrames).toBe(2 * 44_100);
+    expect(moved.loopOutFrames).toBe(3 * 44_100);
+  } finally {
+    await backend.deckPause("a");
+    vi.useRealTimers();
+  }
+});
+
+it("keeps explicit jog mode separate from image source, copy and deletion", async () => {
+  const backend = createMockBackend({ trackCount: 1 });
+  const device = (await backend.listDevices())[0]!;
+  await expect(backend.jogImage(device.path, device.volumeId, "copy")).rejects.toThrow("Import an image");
+  const source = await backend.jogImage(null, null, "import", "/generated/image.png");
+  expect(source.image).toBeTruthy();
+  await backend.jogImage(device.path, device.volumeId, "custom");
+  expect(await backend.jogImage(device.path, device.volumeId, "copy")).toEqual({ mode: "custom", image: source.image });
+  await backend.jogImage(device.path, device.volumeId, "delete");
+  expect(await backend.jogImage(device.path, device.volumeId, "read")).toEqual({ mode: "custom", image: null });
+  expect((await backend.jogImage(null, null, "read")).image).toBe(source.image);
+  await expect(backend.jogImage(device.path, "replaced", "custom")).rejects.toThrow("no longer connected");
 });

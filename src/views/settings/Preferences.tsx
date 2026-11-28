@@ -1,3 +1,4 @@
+import { useReportWindow } from "@/store/useReportWindow";
 import type { VuDisplay } from "@/lib/vuMeter";
 /**
  * The Preferences window.
@@ -20,7 +21,7 @@ import {
   PrefKeyboardIcon, PrefViewIcon,
   LinkIcon,
 } from "@/components/icons";
-import { getBackend } from "@/ipc/client";
+import { useTranslation } from "@/i18n";
 import { ReportBug } from "@/views/report/ReportBug";
 import type { LibrarySummary, Limiter } from "@/ipc/types";
 import { usePreferencesContext } from "@/store/usePreferences";
@@ -168,20 +169,16 @@ export function Preferences({
   }, [initialPane]);
   const [tabs, setTabs] = useState<Tabs>(FIRST_TABS);
   const [query, setQuery] = useState("");
+  const t = useTranslation();
   const { reset } = usePreferencesContext();
-  const [reportOpen, setReportOpen] = useState(false);
-  const openReport = () => {
-    void getBackend().then((backend) => backend.openReportWindow()).then((opened) => {
-      if (!opened) setReportOpen(true);
-    });
-  };
+  const { reportOpen, openReport, closeReport } = useReportWindow();
 
   useEffect(() => {
     // Focus the window so Escape reaches it and a reader lands inside.
     if (!reportOpen) window_.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (reportOpen) setReportOpen(false);
+        if (reportOpen) closeReport();
         else onClose();
       }
     };
@@ -189,7 +186,7 @@ export function Preferences({
     return () => {
       window.removeEventListener("keydown", onKey);
     };
-  }, [onClose, reportOpen]);
+  }, [onClose, reportOpen, closeReport]);
 
   // A section target lands on its section, once its pane is the one shown.
   useLayoutEffect(() => {
@@ -300,7 +297,7 @@ export function Preferences({
               : pane === "audio"
                 ? tabStrip(AUDIO_TABS, tabs.audio, (audio) => setTabs((t) => ({ ...t, audio })))
                 : pane === "analysis"
-                  ? tabStrip(ANALYSIS_TABS, tabs.analysis, (analysis) => setTabs((t) => ({ ...t, analysis })))
+                  ? tabStrip(ANALYSIS_TABS.map(tab => ({ ...tab, label: t(tab.label) })), tabs.analysis, (analysis) => setTabs((t) => ({ ...t, analysis })))
                   : pane === "djSystem"
                     ? tabStrip(DJ_SYSTEM_TABS, tabs.djSystem, (djSystem) => setTabs((t) => ({ ...t, djSystem })))
                     : pane === "advanced"
@@ -358,7 +355,7 @@ export function Preferences({
           {body}
         </div>
       )}
-      {reportOpen ? <ReportBug onClose={() => setReportOpen(false)} /> : null}
+      {reportOpen ? <ReportBug onClose={closeReport} /> : null}
     </>
   );
 }

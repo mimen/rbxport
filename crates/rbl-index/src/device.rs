@@ -7,7 +7,7 @@
 //! searches what it read the way a [`crate::View`] orders and searches the
 //! collection, so the two lists behave alike under the same header click.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::strings::fold;
 use crate::{Cue, SearchField, SortColumn, ViewSpec};
@@ -39,14 +39,16 @@ pub struct DeviceRow {
     pub analysed: bool,
     /// Whether the stick's library names artwork for the track.
     pub has_artwork: bool,
-    /// Cues read from this device library when the view was opened.
-    pub cues: Vec<Cue>,
+    /// Immutable cues read when the view opened, shared by playlist occurrences.
+    pub cues: Arc<[Cue]>,
 }
 
 /// The rows a view shows, ordered and searched.
 #[derive(Debug, Default)]
 pub struct DeviceView {
     pub rows: Vec<DeviceRow>,
+    /// Source identity retained across sorting and paging.
+    pub source: Option<(PathBuf, String)>,
 }
 
 impl DeviceView {
@@ -79,7 +81,13 @@ impl DeviceView {
         if spec.descending {
             rows.reverse();
         }
-        Self { rows }
+        Self { rows, source: None }
+    }
+
+    #[must_use]
+    pub fn with_source(mut self, mount: PathBuf, format: String) -> Self {
+        self.source = Some((mount, format));
+        self
     }
 
     #[must_use]
@@ -179,5 +187,21 @@ mod tests {
         assert_eq!(ids(&DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "apple meduza"), SearchField::All)), vec![2]);
         assert_eq!(ids(&DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "am"), SearchField::All)), vec![1, 3]);
         assert!(DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "zebra"), SearchField::Artist).is_empty());
+    }
+
+    /// rbxport#891: a Japanese-only query used to fold to "", which this view
+    /// also treated as no filter, leaving the stick's full list visible.
+    fn japanese_rows() -> Vec<DeviceRow> {
+        vec![
+            DeviceRow { id: 1, position: 1, title: "ナイト・テスト曲".into(), comment: "RBXTEST001".into(), ..DeviceRow::default() },
+            DeviceRow { id: 2, position: 2, title: "Daylight Groove".into(), comment: "RBXTEST002".into(), ..DeviceRow::default() },
+        ]
+    }
+
+    #[test]
+    fn a_japanese_only_query_filters_the_device_view_too() {
+        assert_eq!(ids(&DeviceView::open(japanese_rows(), &spec(SortColumn::TrackNo, false, "ナイト・テスト曲"), SearchField::All)), vec![1]);
+        assert!(DeviceView::open(japanese_rows(), &spec(SortColumn::TrackNo, false, "見つからない"), SearchField::All).is_empty());
+        assert_eq!(ids(&DeviceView::open(japanese_rows(), &spec(SortColumn::TrackNo, false, "RBXTEST001"), SearchField::All)), vec![1]);
     }
 }

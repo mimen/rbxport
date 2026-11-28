@@ -8,6 +8,7 @@
 pub mod appimage_wayland;
 mod windowfit;
 mod file_drop;
+mod system_dates;
 mod file_drag;
 mod startup;
 mod screen_cache;
@@ -46,10 +47,13 @@ mod preferences;
 mod browse_settings;
 mod protocol;
 mod relocate;
+mod missing_files;
+mod missing_files_request;
 mod sync_window;
 mod report;
 mod scripting;
 mod device_settings;
+mod jog_image;
 pub mod dto;
 mod error;
 pub mod state;
@@ -135,6 +139,12 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         let moved = library.recheck_cloud_paths(&db.track_paths());
                         if moved > 0 {
                             tracing::debug!(moved, "cloud track files moved since the snapshot");
+                        }
+                        // The colour names are not in the snapshot: a rename
+                        // touches no row its fingerprint counts.
+                        match rbl_index::read_color_names(&db) {
+                            Ok(names) => library.set_color_names(names),
+                            Err(e) => tracing::warn!(error = %e, "could not read the colour names"),
                         }
                         let load_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -324,6 +334,13 @@ fn window_geometry() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 fn fit_window<R: tauri::Runtime>(window: &tauri::Window<R>) {
     use tauri::{PhysicalPosition, PhysicalSize};
 
+    // Windows' maximized outer frame extends beyond the work area. Moving or
+    // resizing it clears maximization in Tao, undoing the restored state.
+    // An unreadable state is also a reason to leave native geometry alone.
+    if !matches!(window.is_maximized(), Ok(false)) {
+        return;
+    }
+
     // The monitor the window is on, or the primary one when it is off every
     // screen and Tauri cannot say which it belongs to.
     let monitor = match window.current_monitor() {
@@ -438,6 +455,7 @@ pub fn run() {
         .manage(Arc::new(crate::preview::Preview::default()))
         .manage(Arc::new(crate::grid::GridEditor::default()))
         .manage(Arc::new(crate::update::Updates::default()))
+        .manage(Arc::new(crate::missing_files_request::Requests::default()))
         .manage(crate::test_port::TestPort::default())
         .setup(|app| {
             // The system webview runs the whole interface, and on macOS its
@@ -508,6 +526,9 @@ pub fn run() {
         // the process stayed alive showing nothing but Preferences (0.5.1 on
         // Windows, where the main window's close box is the way out).
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                window.app_handle().state::<Arc<crate::missing_files_request::Requests>>().window_closed(window.label());
+            }
             if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 for label in [crate::preferences::WINDOW, crate::sync_window::WINDOW, crate::log_window::WINDOW] {
                     if let Some(extra) = window.app_handle().get_webview_window(label) {
@@ -535,12 +556,15 @@ pub fn run() {
             browse_settings::rekordbox_browse_settings,
             startup::startup_milestone,
             startup::show_window,
+            missing_files::open_missing_files,
+            missing_files::missing_files_ready,
             screen_cache::remember_screen_assets,
             file_drop::dropped_file_paths,
             file_drag::drag_tracks,
             menu::set_history_menu,
             menu::set_menu_labels,
             menu::set_menu_enabled,
+            menu::set_menu_targets,
             commands::library_summary,
             commands::disable_read_only,
             new_library::library_problem,
@@ -581,6 +605,7 @@ pub fn run() {
             commands::deck_play,
             commands::deck_set_loop,
             commands::deck_move_loop,
+            commands::deck_set_active_loop,
             commands::deck_loop_active,
             commands::deck_clear_loop,
             commands::deck_play_after,
@@ -626,6 +651,7 @@ pub fn run() {
             commands::preview_stop,
             commands::preview_state,
             commands::track_cues,
+            device_library::device_track_cues,
             // The GRID panel: every one rewrites the track's analysis files
             // and is refused while rekordbox runs, like the edits above.
             grid::grid_state,
@@ -633,6 +659,7 @@ pub fn run() {
             grid::grid_undo,
             grid::grid_redo,
             grid::grid_lock,
+            grid::any_analysis_locked,
             commands::track_phrases,
             commands::track_vocals,
             relocate::missing_tracks,
@@ -702,6 +729,7 @@ pub fn run() {
             commands::open_url,
             commands::reset_play_count,
             commands::record_play,
+            commands::loaded_rows,
             commands::played_tracks,
             commands::reset_played_tracks,
             commands::remove_from_history,
@@ -721,6 +749,7 @@ pub fn run() {
             cues::convert_memory_cues_to_hot,
             commands::filter_values,
             device_settings::device_settings,
+            jog_image::jog_image,
             device_settings::write_device_defaults,
             device_settings::save_device_settings,
             device_settings::ensure_device_library,
@@ -748,6 +777,7 @@ pub fn run() {
             details::create_my_tag,
             details::rename_my_tag,
             details::delete_my_tag,
+            details::color_names,
             details::write_my_tag_comments,
             details::clear_artwork,
             // AppleScript's way into the window: it says it is listening,

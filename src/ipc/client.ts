@@ -8,7 +8,7 @@ import { detectPlatform } from "@/lib/shortcuts";
 import { confirmHandler } from "./confirmHost";
 import type {
   AnalysisStageDescriptor, AnalysisResult, AudioDevices, Backend, Backup, BackupProgress, BackupSizes, ConfirmReplace, Cue, SyncEstimate, DeckEvent, Device, DeviceLibrary,
-  DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState,
+  JogImageState, DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState,
   Diagnostics, Duplicates, LogPage, GridState, Limiter, PreferencesRequest, SmartRule, SyncDeviceReport, SyncProgress, UpdateCheck,
   UpdateProgress, UpdateReady, XmlImportReport,
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
@@ -118,7 +118,9 @@ export function subscribeNativeFileDrops(listener: (drop: NativeFileDrop) => voi
     import("@tauri-apps/api/webview"),
     import("@tauri-apps/api/window"),
   ]).then(async ([{ getCurrentWebview }, { getCurrentWindow }]) => {
-    const scale = await getCurrentWindow().scaleFactor();
+    // GTK passes widget-local logical coordinates through pinned Wry unchanged,
+    // despite Tauri's PhysicalPosition label. Scaling them again misses the row.
+    const scale = detectPlatform().linux ? 1 : await getCurrentWindow().scaleFactor();
     const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
       listener({
@@ -215,18 +217,21 @@ async function realBackend(): Promise<Backend> {
     analysisStages: () => invoke<AnalysisStageDescriptor[]>("analysis_stages"),
     analyseTrack: (trackId, mode = "rbxport", settings, keyTag, drawing, keyDisplay) =>
       invoke<AnalysisResult>("analyse_track", { trackId, mode, settings, keyTag: keyTag ?? null, drawing: drawing ?? false, keyDisplay: keyDisplay ?? null }),
-    trackBeats: async (trackId) => {
+    trackBeats: async (trackId, deviceSource) => {
       // Raw bytes rather than a JSON array of objects: a long mix has tens of
       // thousands of beats, and `{"timeMs":123,"downbeat":true}` each is an
       // order of magnitude more to send and to parse.
       const bytes = await invoke<ArrayBuffer | number[] | Uint8Array>("track_beats", {
-        track: trackId,
+        track: trackId, deviceSource: deviceSource ?? null,
       });
       if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
       return bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
     },
-    gridState: (trackId) => invoke<GridState>("grid_state", { track: trackId }),
-    trackCues: (trackId) => invoke<Cue[]>("track_cues", { track: trackId }),
+    anyAnalysisLocked: (ids) => invoke<boolean>("any_analysis_locked", { tracks: [...ids] }),
+    gridState: (trackId, deviceSource) => invoke<GridState>("grid_state", { track: trackId, deviceSource: deviceSource ?? null }),
+    trackCues: (trackId, device) => device
+      ? invoke<Cue[]>("device_track_cues", { track: trackId, path: device.path, format: device.format, deviceTrackId: device.trackId })
+      : invoke<Cue[]>("track_cues", { track: trackId }),
     trackPhrases: (trackId) => invoke<Phrase[]>("track_phrases", { track: trackId }),
     editPhrase: (trackId, beat, action) => invoke<boolean>("edit_phrase", { trackId, beat, action }),
     trackVocals: async (trackId) => {
@@ -340,16 +345,17 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<number>("export_xml", { path: picked });
     },
-    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat) =>
+    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support) =>
       invoke<ExportReport>("export_playlist", {
         playlist: playlistId,
         destination,
         defaults: defaults ?? null,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
+        xdjR1Support: xdjR1Support ?? false,
       }),
-    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat) =>
-      invoke<ExportReport>("export_tracks_to_device", { tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null }),
+    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat, xdjR1Support) =>
+      invoke<ExportReport>("export_tracks_to_device", { tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null, xdjR1Support: xdjR1Support ?? false }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),
@@ -395,6 +401,7 @@ async function realBackend(): Promise<Backend> {
     deckSetLoop: (deck, inMs, outMs) => invoke<void>("deck_set_loop", { deck, inMs, outMs }),
     deckMoveLoop: (deck, inMs, outMs, headByMs, gridTimesMs, beats) =>
       invoke<void>("deck_move_loop", { deck, inMs, outMs, headByMs, gridTimesMs, beats }),
+    deckSetActiveLoop: (deck, inMs, outMs) => invoke<void>("deck_set_active_loop", { deck, inMs, outMs }),
     deckLoopActive: (deck, on) => invoke<void>("deck_loop_active", { deck, on }),
     deckClearLoop: (deck) => invoke<void>("deck_clear_loop", { deck }),
     deckScrubBegin: (deck) => invoke<void>("deck_scrub_begin", { deck }),
@@ -471,7 +478,8 @@ async function realBackend(): Promise<Backend> {
     onAnalysisProgress: (listener) => subscribe<string>("analysis:progress", listener),
     reloadLibrary: () => invoke<number>("reload_library"),
     onMenu: (listener) => subscribe<string>("menu", listener),
-    setMenuLabels: (labels) => invoke<void>("set_menu_labels", { labels }),
+    setMenuLabels: (labels, performance1) => invoke<void>("set_menu_labels", { labels, performance1 }),
+    setMenuTargets: (targets) => invoke<void>("set_menu_targets", { targets }),
     setMenuEnabled: (items) => invoke<void>("set_menu_enabled", { items }),
     serveScripts: (handle) => {
       // Ready only once the listener is in: a request sent before then would
@@ -512,6 +520,7 @@ async function realBackend(): Promise<Backend> {
     nudgeLinkMaster: (deltaBpm) => invoke<LinkStatus>("link_nudge_master", { deltaBpm }),
     takeLinkMasterTempo: () => invoke<LinkStatus>("link_take_master_tempo"),
     onLinkStatus: (listener) => subscribe<LinkStatus>("link:status", listener),
+    loadedRows: (rows, tracks) => invoke<string[]>("loaded_rows", { rows, tracks }),
     playedTracks: () => invoke<string[]>("played_tracks"),
     resetPlayedTracks: () => invoke<void>("reset_played_tracks"),
     onPlayedChanged: (listener) => subscribe("played:changed", () => listener()),
@@ -582,7 +591,10 @@ async function realBackend(): Promise<Backend> {
       await invoke<void>("open_sync_window");
       return true;
     },
-    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll) =>
+    openMissingFiles: async () => { await invoke<void>("open_missing_files"); return true; },
+    onMissingFilesRequested: (listener) => subscribe<string>("missing-files:open", listener),
+    missingFilesReady: (id, opened) => invoke<boolean>("missing_files_ready", { id, opened }),
+    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support) =>
       invoke<SyncDeviceReport[]>("sync_devices", {
         playlists,
         destinations,
@@ -591,14 +603,16 @@ async function realBackend(): Promise<Backend> {
         ejectAfterSync: ejectAfterSync ?? false,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
+        xdjR1Support: xdjR1Support ?? false,
         verifyAll: verifyAll ?? false,
       }),
-    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat) =>
+    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat, xdjR1Support) =>
       invoke<SyncEstimate[]>("estimate_sync", {
         playlists,
         destinations,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
+        xdjR1Support: xdjR1Support ?? false,
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
     importUsb: (path, cues, history, settings, ratings) => invoke("import_usb", { path, cues, history, settings, ratings }),
@@ -608,6 +622,7 @@ async function realBackend(): Promise<Backend> {
     smartRule: (playlist) => invoke<SmartRule>("smart_rule", { playlist }),
     onSyncProgress: (listener) => subscribe<SyncProgress>("sync:progress", listener),
     deviceSettings: (path) => invoke<DeviceSettings>("device_settings", { path }),
+    jogImage: (path, volumeId, action, source) => invoke<JogImageState>("jog_image", { path, volumeId, action, source: source ?? null }),
     writeDeviceDefaults: (path, defaults) => invoke<DeviceSettings>("write_device_defaults", { path, defaults }),
     saveDeviceSettings: (path, settings) =>
       invoke<DeviceSettings>("save_device_settings", { path, settings }),
@@ -620,8 +635,8 @@ async function realBackend(): Promise<Backend> {
       invoke<(string | null)[]>("device_playlist_collection_tracks", { path, format, tracks }),
     devicePlaylistEdit: (path, format, edit) =>
       invoke<DevicePlaylistEditResult>("device_playlist_edit", { path, format, edit }),
-    devicePlaylistAddFiles: (path, format, playlist, tracks) =>
-      invoke<DevicePlaylistEditResult>("device_playlist_add_files", { path, format, playlist, tracks }),
+    devicePlaylistAddFiles: (path, format, playlist, tracks, xdjR1Support) =>
+      invoke<DevicePlaylistEditResult>("device_playlist_add_files", { path, format, playlist, tracks, xdjR1Support: xdjR1Support ?? false }),
     devicePlaylistDuplicates: (path, format, playlist, tracks) =>
       invoke<string[]>("device_playlist_duplicates", { path, format, playlist, tracks }),
     devicePlaylistImport: (path, format, id, missing, destination) =>
@@ -688,8 +703,8 @@ async function realBackend(): Promise<Backend> {
         invoke<GridState>("grid_edit", {
           track, edit, fromMs: options?.fromMs ?? null, deck: options?.deck ?? null, options,
         }),
-      gridUndo: (track, deck) => invoke<GridState>("grid_undo", { track, deck: deck ?? null }),
-      gridRedo: (track, deck) => invoke<GridState>("grid_redo", { track, deck: deck ?? null }),
+      gridUndo: (track, deck, deviceSource) => invoke<GridState>("grid_undo", { track, deck: deck ?? null, deviceSource: deviceSource ?? null }),
+      gridRedo: (track, deck, deviceSource) => invoke<GridState>("grid_redo", { track, deck: deck ?? null, deviceSource: deviceSource ?? null }),
       gridLock: (track, on) => invoke<GridState>("grid_lock", { track, on }),
       convertMemoryCuesToHot: (track) => invoke<number>("convert_memory_cues_to_hot", { track }),
       setTrackField: (tracks, field, value, options) =>
@@ -706,6 +721,7 @@ async function realBackend(): Promise<Backend> {
       clearArtwork: (tracks) => invoke<EditHistoryState>("clear_artwork", { tracks }),
     },
     filterValues: (spec) => invoke<FilterValues>("filter_values", { spec }),
+    colorNames: (source) => invoke<string[]>("color_names", { path: source?.path ?? null, format: source?.format ?? null }),
     trackDetails: (trackId) => invoke<TrackDetails>("track_details", { track: trackId }),
     trackPlaylists: (trackId) => invoke<RelatedPlaylist[]>("track_playlists", { track: trackId }),
     selectionDetails: (trackIds) => invoke<SelectionDetails>("selection_details", { tracks: trackIds }),

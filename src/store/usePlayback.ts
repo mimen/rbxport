@@ -11,16 +11,19 @@
  * between is that anchor plus the time since it arrived. Sixty ticks a second
  * would be IPC churn and the interface would still have to interpolate.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { confirmedLoads } from "./useLoadedTracks";
 import { getBackend } from "@/ipc/client";
-import type { AppErrorDto, Backend, DeckId, Tick } from "@/ipc/types";
+import type { LoadedTrack, AppErrorDto, Backend, DeckId, Tick } from "@/ipc/types";
 import { canPlay } from "@/ipc/audio";
 import { extrapolate, follow, NO_ANCHOR, pinned, SNAP_SECONDS, type Anchor } from "@/lib/clock";
 
 export interface Playback {
   /** True while audio is actually running. */
   playing: boolean;
+  /** Confirmed audio owner, independent of transport state. */
+  loadedTrack: LoadedTrack | null;
   /** Requested transport state, including Play preserved while a track opens. */
   wantsPlaying: () => boolean;
   /**
@@ -166,6 +169,7 @@ const FALLBACK = "This track could not be played.";
 interface HeldLoad {
   trackId: string;
   loadId: number;
+  intent: number;
 }
 
 const held = new Map<DeckId, HeldLoad | null>();
@@ -194,8 +198,13 @@ export function reasonFrom(error: unknown): string {
   return FALLBACK;
 }
 
-export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK, renderPosition = true): Playback {
+export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK, renderPosition = true, loadIntent = 0): Playback {
   const [playing, setPlaying] = useState(false);
+  const [loadedTrack, setLoadedTrack] = useState<LoadedTrack | null>(confirmedLoads.get(DECK) ?? null);
+  const publishOwner = useCallback((owner: LoadedTrack | null) => {
+    confirmedLoads.set(DECK, owner);
+    setLoadedTrack(previous => previous?.[0] === owner?.[0] && previous?.[1] === owner?.[1] ? previous : owner);
+  }, [DECK]);
   const [tempo, setTempoState] = useState(1);
   const [masterTempo, setMasterTempoState] = useState(false);
   const [keyShift, setKeyShiftState] = useState(0);
@@ -218,8 +227,14 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   /** The generation the playhead last snapped to. */
   const shownGeneration = useRef(0);
   /** The selected load, and the one whose audio is actually ready. */
-  const selectedTrack = useRef(trackId);
-  selectedTrack.current = trackId;
+  const selectedLoad = useRef<{ trackId: string | null; intent: number; deck: DeckId } | null>(null);
+  // Engine rebuilds follow the committed selection. A concurrent render may
+  // suspend or be abandoned without changing the track the user still sees.
+  useLayoutEffect(() => {
+    const selected = { trackId, intent: loadIntent, deck: DECK };
+    selectedLoad.current = selected;
+    return () => { if (selectedLoad.current === selected) selectedLoad.current = null; };
+  }, [trackId, loadIntent, DECK]);
   const targetLoad = useRef<HeldLoad | null>(held.get(DECK) ?? null);
   const readyLoad = useRef(0);
   const loadPending = useRef(false);
@@ -229,9 +244,14 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const desiredDelay = useRef<number | null>(null);
   /** A queued start must wait for frames from the deck, not the load event. */
   const awaitingLoadedStart = useRef<number | null>(null);
+  /** The fresh load and first authoritative generation of an ordinary ready start. */
+  const readyStart = useRef<{ loadId: number; generation: number | null; waiting: boolean } | null>(null);
   const transportVersion = useRef(0);
   const deferredSeek = useRef<number | null>(null);
-  const desiredTempo = useRef(1);
+  const engineTempo = useRef(1);
+  // Ticks still describe the audio clock while a new tempo is in flight.
+  // Keep the requested tempo for the display and the next load until it lands.
+  const tempoIntent = useRef<{ value: number; sent: boolean } | null>(null);
   const desiredMasterTempo = useRef(false);
   const desiredKeyShift = useRef(0);
   const desiredLoop = useRef<DeckLoop | null>(null);
@@ -266,6 +286,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const completeLoad = useCallback((request: HeldLoad) => {
     if (!currentLoad(request) || !loadPending.current || readyLoad.current === request.loadId) return;
     readyLoad.current = request.loadId;
+    publishOwner([request.trackId, request.loadId]);
     loadPending.current = false;
     applyingLoad.current = request.loadId;
     setError(null);
@@ -273,8 +294,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       try {
         const backend = await getBackend();
         if (!currentLoad(request)) return;
+        const intent = tempoIntent.current;
         await Promise.all([
-          backend.deckTempo(DECK, desiredTempo.current),
+          backend.deckTempo(DECK, intent?.value ?? engineTempo.current).then(() => {
+            if (intent) intent.sent = true;
+          }),
           backend.deckMasterTempo(DECK, desiredMasterTempo.current),
           backend.deckKeyShift(DECK, desiredKeyShift.current),
         ]);
@@ -311,17 +335,22 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         if (applyingLoad.current === request.loadId) applyingLoad.current = 0;
       }
     })();
-  }, [currentLoad, DECK]);
+  }, [currentLoad, DECK, publishOwner]);
 
   /** Starts a uniquely identified load; stale completions cannot satisfy it. */
   const beginLoad = useCallback((nextTrack: string, restore: boolean) => {
-    const request = { trackId: nextTrack, loadId: allocateLoadId() };
+    const selected = selectedLoad.current;
+    if (selected === null || selected.deck !== DECK || selected.trackId !== nextTrack) return;
+    const previousOwner = confirmedLoads.get(DECK) ?? null;
+    const request = { trackId: nextTrack, loadId: allocateLoadId(), intent: selected.intent };
+    publishOwner(null);
     targetLoad.current = request;
     held.set(DECK, request);
     readyLoad.current = 0;
     loadPending.current = true;
     applyingLoad.current = 0;
     awaitingLoadedStart.current = null;
+    readyStart.current = { loadId: request.loadId, generation: null, waiting: false };
     scrubbing.current = false;
     landing.current = null;
     pending.current = null;
@@ -345,17 +374,19 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         const backend = await getBackend();
         if (currentLoad(request)) await backend.deckLoad(DECK, nextTrack, request.loadId);
       } catch (failure) {
-        if (currentLoad(request)) {
+        if (currentLoad(request) && held.get(DECK)?.loadId === request.loadId) {
           held.set(DECK, null);
+          publishOwner(confirmedLoads.has(DECK) ? previousOwner : null);
           targetLoad.current = null;
           loadPending.current = false;
+          readyStart.current = null;
           desiredPlaying.current = false;
           setPlaying(false);
           setError(reasonFrom(failure));
         }
       }
     })();
-  }, [currentLoad, DECK, emit, setPosition]);
+  }, [currentLoad, DECK, emit, setPosition, publishOwner]);
 
   /** Takes a tick as the truth about where the deck is. */
   const anchorOn = useCallback(
@@ -380,22 +411,33 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       if (target !== null && loadPending.current) completeLoad(target);
       if (target !== null && applyingLoad.current === target.loadId) return;
       if (target !== null) readyLoad.current = target.loadId;
+      if (!deck.loaded || (target === null && deck.loadId !== undefined && confirmedLoads.get(DECK)?.[1] !== deck.loadId)) publishOwner(null);
+      else if (target !== null) publishOwner([target.trackId, target.loadId]);
       const now = performance.now();
       // A load completion can precede the first audible output buffer. An
       // older stopped or zero-frame tick cannot override queued Play intent.
-      const start = awaitingLoadedStart.current;
+      const first = readyStart.current;
+      if (first !== null) {
+        if (!deck.loaded || first.loadId !== target?.loadId) readyStart.current = null;
+        else if (first.generation === null) first.generation = deck.generation;
+        else if (first.generation !== deck.generation) readyStart.current = null;
+      }
+      const start = awaitingLoadedStart.current ?? (readyStart.current?.waiting ? 0 : null);
       if (start !== null && (!deck.playing || rate <= 0 || deck.frames <= start * rate)) {
         anchor.current = pinned({ ...anchor.current, sampleRate: rate }, positionRef.current, now);
         return;
       }
       awaitingLoadedStart.current = null;
+      if (deck.frames !== 0 || deck.playing) readyStart.current = null;
       setPlaying(deck.playing);
       desiredPlaying.current = deck.playing;
       setDuration(rate > 0 ? deck.totalFrames / rate : 0);
-      // The engine's word for both, so a deck loaded by something else still
-      // shows what it is doing.
-      setTempoState(deck.tempo > 0 ? deck.tempo : 1);
-      desiredTempo.current = deck.tempo > 0 ? deck.tempo : 1;
+      // Follow the engine's display once it reflects this request. The
+      // deck's tempo is f32, so compare the requested value at that precision.
+      engineTempo.current = deck.tempo > 0 ? deck.tempo : 1;
+      const intent = tempoIntent.current;
+      if (intent?.sent && Math.fround(intent.value) === Math.fround(engineTempo.current)) tempoIntent.current = null;
+      setTempoState(tempoIntent.current?.value ?? engineTempo.current);
       setMasterTempoState(deck.masterTempo);
       desiredMasterTempo.current = deck.masterTempo;
       setKeyShiftState(deck.keyShift);
@@ -468,7 +510,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         emit(at);
       }
     },
-    [completeLoad, emit, DECK, setPosition],
+    [completeLoad, emit, DECK, setPosition, publishOwner],
   );
 
   // The deck reports itself loaded, or says why it could not be.
@@ -489,9 +531,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
           // A deck that could not open the file holds nothing, so the next
           // mount asks again rather than trusting a load that never landed.
           held.set(DECK, null);
+          publishOwner(null);
           targetLoad.current = null;
           loadPending.current = false;
           applyingLoad.current = 0;
+          readyStart.current = null;
           desiredPlaying.current = false;
           setPlaying(false);
           setError(event.message.trim() === "" ? FALLBACK : event.message);
@@ -503,8 +547,10 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       });
       const unlistenReset = backend.onDeckReset?.(() => {
         if (!live) return;
-        const current = selectedTrack.current;
-        if (current !== null) beginLoad(current, true);
+        const selected = selectedLoad.current;
+        if (selected === null || selected.deck !== DECK) return;
+        publishOwner(null);
+        if (selected.trackId !== null) beginLoad(selected.trackId, true);
       }) ?? (() => undefined);
       if (!live) {
         unlistenTick();
@@ -518,7 +564,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         unlistenReset();
       };
       // What the deck holds right now, so a reload does not start at zero.
+      const requested = targetLoad.current;
+      const ready = readyLoad.current;
       const state = await backend.deckState();
+      // A newer request or completion outranks this initial snapshot.
+      if (!live || targetLoad.current !== requested || readyLoad.current !== ready) return;
       const deck = DECK === "b" ? state.b : state.a;
       const target = targetLoad.current;
       if (target !== null && deck.loadId !== undefined && deck.loadId !== target.loadId && !loadPending.current) {
@@ -531,17 +581,18 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       live = false;
       stop?.();
     };
-  }, [anchorOn, beginLoad, completeLoad, DECK]);
+  }, [anchorOn, beginLoad, completeLoad, DECK, publishOwner]);
 
   // Point the deck at the selected track. Loading does not start playback:
   // choosing a track in the browser should not make noise.
   useEffect(() => {
     if (!canPlay) return;
     // The deck already holds this track: the view was put away and brought
-    // back around it, and the engine never stopped. Asking again would. Where
+    // back around it, and the engine never stopped. A new explicit load intent
+    // still reloads the same file. Asking again on remount would stop it. Where
     // it has got to arrives with `deckState` above, and with the next tick.
     const current = held.get(DECK);
-    if ((current?.trackId ?? null) === trackId) return;
+    if ((current?.trackId ?? null) === trackId && (trackId === null || current?.intent === loadIntent)) return;
     if (trackId !== null) {
       // PLAY/PAUSE belongs to the deck, not to the file. Loading another
       // track while PLAY is engaged starts that track as soon as it is ready;
@@ -551,12 +602,14 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       return;
     }
     held.set(DECK, null);
+    publishOwner(null);
     targetLoad.current = null;
     readyLoad.current = 0;
     loadPending.current = false;
     applyingLoad.current = 0;
     desiredPlaying.current = false;
     awaitingLoadedStart.current = null;
+    readyStart.current = null;
     desiredDelay.current = null;
     deferredSeek.current = null;
     desiredLoop.current = null;
@@ -570,7 +623,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     setError(null);
     emit(0);
     void getBackend().then((backend) => backend.deckUnload(DECK)).catch((failure) => setError(reasonFrom(failure)));
-  }, [trackId, beginLoad, emit, DECK, setPosition]);
+  }, [trackId, loadIntent, beginLoad, emit, DECK, setPosition, publishOwner]);
 
   // One frame loop for the whole player, running only while audio is, so an
   // idle window schedules nothing.
@@ -611,9 +664,13 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     // may already be queued. A second press cancels that intent.
     const wanted = isReady() ? !playing : !desiredPlaying.current;
     desiredPlaying.current = wanted;
-    if (!wanted) awaitingLoadedStart.current = null;
+    if (!wanted) {
+      awaitingLoadedStart.current = null;
+      readyStart.current = null;
+    }
     desiredDelay.current = null;
     const version = ++transportVersion.current;
+    const request = targetLoad.current;
     // The button follows at once rather than on the next tick, which is up to
     // a tenth of a second away.
     if (!isReady()) {
@@ -624,15 +681,24 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       return;
     }
     setPlaying(wanted);
-    anchor.current = { ...anchor.current, playing: wanted, at: performance.now() };
+    if (wanted && readyStart.current !== null && positionRef.current === 0 &&
+        anchor.current.frames === 0 && !desiredLoop.current?.active) {
+      readyStart.current.waiting = true;
+    }
+    // Preserve the interpolated head when toggling between native ticks. A
+    // new timestamp around the old frame counter would rewind it on resume.
+    // An ordinary transport press cancels any previously scheduled start.
+    anchor.current = { ...pinned(anchor.current, positionRef.current, performance.now()), playing: wanted && !readyStart.current?.waiting, startsAt: undefined };
     void (async () => {
       try {
         const backend = await getBackend();
-        if (version !== transportVersion.current || !isReady()) return;
+        if (version !== transportVersion.current || request !== targetLoad.current || !isReady()) return;
         if (wanted) await backend.deckPlay(DECK);
         else await backend.deckPause(DECK);
       } catch (failure) {
+        if (version !== transportVersion.current || request !== targetLoad.current) return;
         desiredPlaying.current = false;
+        readyStart.current = null;
         setPlaying(false);
         setError(reasonFrom(failure));
       }
@@ -642,10 +708,12 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const playAfter = useCallback(
     (delayMs: number) => {
       if (idle || playing) return;
+      readyStart.current = null;
       const wait = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 0;
       desiredPlaying.current = true;
       desiredDelay.current = wait;
       const version = ++transportVersion.current;
+      const request = targetLoad.current;
       if (!isReady()) {
         setPlaying(true);
         anchor.current = pinned(anchor.current, positionRef.current, performance.now());
@@ -653,13 +721,15 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       }
       setPlaying(true);
       // Anchored in the future: `extrapolate` holds the head still until then.
-      anchor.current = { ...anchor.current, playing: true, at: performance.now() + wait };
+      const startsAt = performance.now() + wait;
+      anchor.current = { ...anchor.current, playing: true, at: startsAt, startsAt };
       void (async () => {
         try {
           const backend = await getBackend();
-          if (version !== transportVersion.current || !isReady()) return;
+          if (version !== transportVersion.current || request !== targetLoad.current || !isReady()) return;
           await backend.deckPlayAfter(DECK, wait);
         } catch (failure) {
+          if (version !== transportVersion.current || request !== targetLoad.current) return;
           desiredPlaying.current = false;
           setPlaying(false);
           setError(reasonFrom(failure));
@@ -672,6 +742,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const seek = useCallback(
     (seconds: number) => {
       if (idle || !Number.isFinite(seconds)) return;
+      readyStart.current = null;
       const at = Math.max(-5, seconds);
       // Locally first: the head must move under the pointer, not a tick later.
       anchor.current = {
@@ -703,6 +774,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const moveBy = useCallback(
     (seconds: number) => {
       if (idle || !Number.isFinite(seconds) || !isLoaded()) return;
+      readyStart.current = null;
       anchor.current = {
         ...anchor.current,
         frames: anchor.current.frames + seconds * anchor.current.sampleRate,
@@ -719,6 +791,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   );
   const moveByGridBeats = useCallback((gridTimesMs: number[], beats: number) => {
     if (idle || !isLoaded() || gridTimesMs.length < 2 || !Number.isFinite(beats)) return;
+    readyStart.current = null;
     void (async () => {
       try {
         await (await getBackend()).deckMoveGrid(DECK, gridTimesMs, beats);
@@ -739,6 +812,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
    */
   const scrubBegin = useCallback(() => {
     if (idle || scrubbing.current || !isReady()) return;
+    readyStart.current = null;
     scrubbing.current = true;
     landing.current = null;
     // The head stops running the moment it is grabbed. A playing deck keeps
@@ -818,21 +892,28 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     (next: number) => {
       if (idle || !Number.isFinite(next)) return;
       const safe = Math.min(Math.max(next, 0.5), 2);
-      desiredTempo.current = safe;
+      const intent = { value: safe, sent: false };
+      tempoIntent.current = intent;
       // Shown at once rather than on the next tick: a fader that answers a
       // tenth of a second later is a fader people press twice.
       setTempoState(safe);
-      if (!isLoaded()) return;
+      const request = targetLoad.current;
+      if (request === null || !isLoaded()) return;
       void (async () => {
         try {
           const backend = await getBackend();
+          if (tempoIntent.current !== intent || !currentLoad(request)) return;
           await backend.deckTempo(DECK, safe);
+          intent.sent = true;
         } catch (failure) {
+          if (tempoIntent.current !== intent || !currentLoad(request)) return;
+          tempoIntent.current = null;
+          setTempoState(engineTempo.current);
           setError(reasonFrom(failure));
         }
       })();
     },
-    [idle, isLoaded, DECK],
+    [idle, isLoaded, currentLoad, DECK],
   );
 
   const nudgeTempo = useCallback(
@@ -956,6 +1037,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   const setLoop = useCallback(
     (inSeconds: number, outSeconds: number) => {
       if (!Number.isFinite(inSeconds) || !Number.isFinite(outSeconds) || outSeconds <= inSeconds) return;
+      readyStart.current = null;
       const next = { inSeconds: Math.max(0, inSeconds), outSeconds, active: true };
       desiredLoop.current = next;
       pendingLoop.current = next;
@@ -991,6 +1073,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     });
   }, [idle, isLoaded, positionNow, emit, loopCall, DECK, setPosition, anchorOn]);
   const setLoopActive = useCallback((on: boolean) => {
+    readyStart.current = null;
     if (desiredLoop.current !== null) {
       desiredLoop.current = { ...desiredLoop.current, active: on };
       pendingLoop.current = desiredLoop.current;
@@ -1006,11 +1089,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   }, [loopCall, DECK]);
 
   return useMemo(() => ({
-    playing, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
+    playing, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
     scrubBegin, scrubTo, scrubEnd, isScrubbing, positionRef, positionNow, subscribe,
     tempo, masterTempo, keyShift, shiftsKey, setKeyShift, setTempo, nudgeTempo, setMasterTempo,
     loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop,
-  }), [playing, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
+  }), [playing, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
     scrubBegin, scrubTo, scrubEnd, isScrubbing, positionNow, subscribe, tempo, masterTempo, keyShift, shiftsKey,
     setKeyShift, setTempo, nudgeTempo, setMasterTempo, loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop]);
 }

@@ -90,7 +90,9 @@ Preferences › Advanced › Database ends with **Database management**,
 "Select a drive", listing the default drive when it holds a library and
 every connected drive holding `PIONEER/Master/master.db` or
 `.PIONEER/Master/master.db`, by volume label (`C:LABEL` on Windows). It is
-greyed out with one entry, and while rekordbox runs. Choosing a drive asks
+greyed out when no different library can be selected, and while rekordbox
+runs. If no library is open, a sole discovered library remains selectable; the
+chooser shows “Select a drive” until that library is explicitly chosen. Choosing a drive asks
 rekordbox's "Are you sure you want to switch Master Database?" with OK and
 Cancel. OK opens the chosen `master.db` read-only to check its key and
 schema, sets `masterDbDirectory` to its folder, and starts rbxport again on
@@ -129,3 +131,22 @@ and on Linux the mounted disks plus the folders in `/media`, `/media/$USER`,
 `/run/media/$USER` and `/mnt`. Both folder names are checked on every
 filesystem, so a drive moved between machines is still found. Discovery only
 checks that the files exist; nothing is opened until a drive is chosen.
+
+## Track paths across operating systems
+
+An external library can retain Windows paths such as `E:/Music/Tracks/a.flac`
+when selected on Linux. For a non-default library on a separate filesystem,
+rbxport uses that filesystem's current mount as the read-side replacement for
+its stored `BaseDBDrive`. If that drive is mounted at `/media/dj/Music`, the
+example resolves to `/media/dj/Music/Music/Tracks/a.flac`. Paths on other drives
+are left alone. Selecting the library through a symlink resolves the physical
+mount first.
+
+This resolution does not update `FolderPath`, `BaseDBDrive`, or
+`CurrentDBDrive`, so opening the library on Linux does not relocate its tracks
+in the database. The existing stored value stands for the default library,
+for a folder on the root filesystem, or when the mount cannot be determined.
+Mount detection uses filesystem device boundaries; bind mounts that share
+their parent's device are not identified as separate drives. This is a Linux
+reader behavior; it does not claim a Rekordbox Linux implementation or a
+physical exFAT-drive validation.

@@ -321,8 +321,20 @@ shared cache is pruned.
   `export_progress()`. Repeated events of the same stage and unit within
   100 ms are dropped; a new stage, unit, or terminal state is sent at once.
   `canCancel` is computed from the stage.
+- While it writes, it holds `rbl_devices::awake::KeepAwake`: an IOKit
+  `PreventUserIdleDisplaySleep` assertion on macOS (the one rekordbox holds
+  while it is in front) and system and display power requests on Windows,
+  so a long sync never runs into idle sleep, as in rekordbox. Sleep the user
+  asks for is not blocked; Linux asks nothing. `[ASSUME]` Idle sleep may be
+  one way a stick gets cut off under in-flight writes; that is not
+  established for #661.
 - On success it updates the job with `upToDate`, counters, and
   `warningsCount`.
+- `sync_error` words a failed write the stick itself reported (EIO on macOS
+  and Linux, a CRC, I/O device or hardware error on Windows, or the
+  export's `DeviceGone`) as "An error occurred while exporting: the USB
+  drive could not read or write its data…", telling the user to check the
+  drive before syncing to it again. The OS error stays as the detail.
 - Errors pass through `disconnected_during_export`. If the export failed and
   the mount path is no longer a directory, the error becomes "The USB was
   disconnected during the sync. Plug it back in and sync again; the sync
@@ -408,7 +420,7 @@ stick's manifest records (when the manifest's `db_id` matches).
 `for_stick_inspected(.., recover_device: false)` does the same without
 recovery, for the preview.
 
-### `write_export_with_phase`
+### `write_export`
 
 1. Refuses if the destination is not a directory (`NotFound`).
 2. Refuses if `rbl_db::is_rekordbox_app_running()` (`ReadOnly`). See the
@@ -427,8 +439,10 @@ recovery, for the preview.
    EXPORT_CACHE, expected_volume, verify_all }`. `ExportError::Cancelled`
    maps to `ErrorKind::Cancelled`. Every other export error maps to
    `Internal`, with the error text as the message.
-6. A report that is not `verified` is an error. Otherwise it emits
-   `finalizing` and returns the `ExportReportDto`.
+6. A report that is not `verified` is an error. Otherwise it returns the
+   `ExportReportDto`. After committing the retained publication, the export
+   library emits `finalizing` before it verifies the saved databases, seals
+   the receipt, and retires the journal.
 
 So the Tauri layer **does** create `DEVSETTING.DAT` on a stick that has none
 when stick defaults are passed. The `rbl-export` crate itself never creates
@@ -657,7 +671,9 @@ In loop order:
    naming the path, nothing is copied, and verification does not count that
    file as missing (#317). rekordbox's export only visits the tracks it is
    given, so it leaves such a row as well. `ENXIO`, `ENODEV`, or `EIO`
-   becomes `DeviceGone`.
+   becomes `DeviceGone`; on Windows, where those numbers mean access
+   denied, invalid handle and write protected, only `ERROR_NOT_READY`,
+   `ERROR_DEV_NOT_EXIST` and `ERROR_DEVICE_NOT_CONNECTED` do.
 4. **Conversion.** `compatibility` is set and the cache's probe says the
    file needs it. The file is renamed `{stem}-rbx-cdj-{export_id}.{ext}`.
    Preserved device tracks are never converted. Conversion profiles are
@@ -709,7 +725,14 @@ In loop order:
    or the audio was converted (source VBR offsets must not point into a
    different encoding), the export phrase mask and device preview encoding
    are applied, and the DAT and EXT cue lists are replaced with the library
-   cues (`rbl_anlz::cues::sections`). See
+   cues (`rbl_anlz::cues::sections`). A FLAC's EXT gains the `PVB2` seek
+   index rekordbox writes when it has none (`flac_seek`: 400 frame entries
+   built from structurally parsed frames with CRC checks), and a converted track's EXT drops it.
+   Existing indexes are preserved. Files with unknown total sample counts,
+   incomplete frames, or malformed coding do not receive a generated index.
+   The FLAC parser follows [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html)
+   for frame headers, subframes, residuals and CRCs. This validates
+   format structure, not physical CDJ playback compatibility. See
    [Analysis export transformation](usb-export-db.md#analysis-export-transformation)
    and [Source cue export](usb-export-db.md#source-cue-export).
 9. **Changed audio without new analysis.** If the audio content changed but
@@ -835,7 +858,7 @@ No code path branches on FAT32 versus exFAT. What the code does:
   `rekordboxAgent`. Writes to the library itself wait for both, because the
   agent syncs the library.
 - `is_rekordbox_app_running()` checks for the app only. USB writes
-  (`reserve_export`, `write_export_with_phase`, and stick playlist edits in
+  (`reserve_export`, `write_export`, and stick playlist edits in
   `device_library.rs`) use this check. Its comment records that rekordbox
   rewrote a stick's databases within a minute of seeing the stick, while the
   agent changed no file on a stick [OBS 2026-10-09, rekordbox 7.2.14,

@@ -342,12 +342,12 @@ test("the player's ≡ opens rekordbox's own menu, and its choices are the View 
     "Active Loop Playback", "Click on the waveform for PLAY and CUE",
   ]);
   // Export Track lists the mock's sticks; Export Loop As WAV waits for a
-  // loop; Active Loop Playback is greyed for good (its column's "on" value
-  // has never been seen).
+  // loop; Active Loop Playback controls the saved Kind-4 memory loop.
   await expect(menu.getByRole("menuitem", { name: "Export Track" })).toBeEnabled();
-  for (const greyed of ["Export Loop As WAV", "Active Loop Playback"]) {
+  for (const greyed of ["Export Loop As WAV"]) {
     await expect(menu.getByRole("menuitem", { name: greyed })).toBeDisabled();
   }
+  await expect(menu.getByRole("menuitem", { name: "Active Loop Playback" })).toBeEnabled();
   // Analysis writes to the library, which the mock holds read-only here.
   await expect(menu.getByRole("menuitem", { name: "Analyze Track" })).toBeDisabled();
 
@@ -532,4 +532,41 @@ test("Browse › FontSize and Line Space apply to the playlist tree", async ({ p
   const base = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--f-size-ui-base")) || 0);
   expect(height).toBe(33);
   if (base) expect(size).toBeCloseTo(base * 1.3, 1);
+});
+
+test("Browse › Sidebar Icon Size resizes the rail immediately and persists", async ({ page }) => {
+  await open(page);
+  const rail = page.getByRole("tablist", { name: "Library sources" });
+  const playlists = rail.getByRole("tab", { name: "Playlists" });
+  const icon = playlists.locator("svg");
+  const label = playlists.getByText("Playlists", { exact: true });
+  await expect(icon).toHaveCSS("width", "16px");
+  await expect(label).toBeVisible();
+  const railWidth = () => rail.evaluate((el) => el.getBoundingClientRect().width);
+  const defaultWidth = await railWidth();
+
+  const dialog = await prefs(page);
+  const size = dialog.getByRole("region", { name: "Browse", exact: true })
+    .getByRole("slider", { name: "Sidebar Icon Size" });
+  await size.press("Home");
+  await expect(icon).toHaveCSS("width", "12px");
+  await expect(label).toBeHidden();
+  await expect.poll(railWidth).toBeLessThan(defaultWidth);
+  const compactWidth = await railWidth();
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "16px");
+  await expect(label).toBeVisible();
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "20px");
+  await size.press("ArrowRight");
+  await expect(icon).toHaveCSS("width", "24px");
+  await size.press("End");
+  await expect(icon).toHaveCSS("width", "32px");
+  await expect.poll(railWidth).toBeGreaterThan(defaultWidth);
+
+  await size.press("Home");
+  await page.reload();
+  await expect(icon).toHaveCSS("width", "12px");
+  await expect(label).toBeHidden();
+  await expect.poll(railWidth).toBe(compactWidth);
 });

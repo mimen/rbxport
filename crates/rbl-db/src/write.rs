@@ -87,6 +87,8 @@
 //! unexplained, and a wrong one in a 38,681-track collection is not
 //! recoverable by undo. See [`Unsupported`].
 
+pub mod auto_gain;
+
 use std::path::{Path, PathBuf};
 
 use rbl_core::ids::{Rng, MAX_CONTENT_ID, MAX_CUE_ID, MAX_PLAYLIST_ID};
@@ -98,6 +100,7 @@ use crate::{is_rekordbox_running, DbError, Library, OpenMode, Result};
 
 /// Tables whose `rb_local_usn` participates in the shared counter.
 const USN_TABLES: &[&str] = &[
+    "djmdMixerParam",
     "djmdContent",
     "djmdPlaylist",
     "djmdSongPlaylist",
@@ -203,10 +206,12 @@ fn my_tag_names_under(conn: &Connection, category: &str) -> Result<Vec<String>> 
 /// so the set of legal names is spelled out rather than trusted.
 const WRITABLE_COLUMNS: &[&str] = &[
     "Name", "Rating", "Commnt", "ColorID", "FolderPath", "FileNameL", "SmartList",
+    // Codec refinement from Reload Tag is replayed by the same checked history.
+    "FileType",
     // The tempo, which a grid edit changes with the `.DAT`'s grid.
     "BPM",
     // The information panel's Info tab.
-    "Title", "Lyricist", "ReleaseYear", "TrackNo", "DiscNo", "DJPlayCount", "KeyID", "BPM", "ImagePath",
+    "Title", "Subtitle", "ISRC", "Lyricist", "ReleaseYear", "ReleaseDate", "TrackNo", "DiscNo", "DJPlayCount", "KeyID", "ImagePath",
     "ArtistID", "OrgArtistID", "ComposerID", "RemixerID", "AlbumID", "GenreID", "LabelID",
 ];
 
@@ -911,6 +916,32 @@ impl CueRow {
             Some(Value::Integer(kind)) => Some(*kind),
             _ => None,
         }
+    }
+
+    /// A live hot cue's canonical Kind, using the same numeric decoding as
+    /// the index. Deleted rows and memory/unsupported kinds hold no pad.
+    pub fn hot_kind(&self) -> Option<u8> {
+        if !matches!(self.column("rb_local_deleted"), Some(Value::Integer(0))) {
+            return None;
+        }
+        let kind = u8::try_from(crate::details::number_value(
+            self.column("Kind").unwrap_or(&Value::Null),
+        )).unwrap_or(0);
+        HOT_CUE_SLOTS.contains(&i64::from(kind)).then_some(kind)
+    }
+
+    /// A live memory row's ID and canonical millisecond points. Negative,
+    /// NULL and unrepresentable points read as zero, as the cue display does;
+    /// the snapshot's stored values are never changed by this interpretation.
+    pub fn memory_entry(&self) -> Option<(&str, u32, u32)> {
+        let number = |name| crate::details::number_value(self.column(name).unwrap_or(&Value::Null));
+        let kind = u8::try_from(number("Kind")).unwrap_or(0);
+        if !matches!(self.column("rb_local_deleted"), Some(Value::Integer(0)))
+            || !matches!(kind, 0 | 4) {
+            return None;
+        }
+        let point = |name| u32::try_from(number(name).max(0)).unwrap_or(0);
+        Some((&self.id, point("InMsec"), point("OutMsec")))
     }
 
     /// The same row, soft-deleted: what an added cue was before it was added.
@@ -1864,11 +1895,10 @@ impl Writer {
         clash: FolderClash<'_>,
         at: Option<usize>,
     ) -> Result<FolderPlaylist> {
-        let mut outcome = FolderPlaylist::default();
         if files.is_empty() {
-            outcome.at = at;
-            return Ok(outcome);
+            return Ok(FolderPlaylist { at, ..FolderPlaylist::default() });
         }
+        let mut outcome = FolderPlaylist::default();
         let existing = self.child_named(parent, name)?;
         let replacing = match (&existing, clash) {
             // No clash, or a copy that leaves the clash where it is.
@@ -1886,14 +1916,13 @@ impl Writer {
 
         let paths: Vec<PathBuf> = files.iter().map(|p| normalized(p)).collect();
         let tags = read_tags_parallel(&paths);
+        let stored_paths = import_paths(&self.library, &paths);
         self.prepare()?;
         let id = self.unused_id("djmdPlaylist")?;
         let uuid = self.rng.uuid4();
         let stamp = time::now();
-        let mut rows: Vec<(String, String)> = Vec::with_capacity(paths.len());
-        for _ in &paths {
-            rows.push((self.rng.uuid4(), self.rng.uuid4()));
-        }
+        let rows: Vec<(String, String)> = paths.iter()
+            .map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1937,7 +1966,7 @@ impl Writer {
 
         // `insert_files` counts its own USNs up from one `next_usn` read; the
         // playlist rows below start past them.
-        let (imported, _) = insert_files(&tx, &mut self.rng, &paths, tags, &stamp)?;
+        let (imported, _) = insert_files(&tx, &mut self.rng, &paths, &stored_paths, tags, &stamp)?;
         let mut members = Vec::with_capacity(paths.len());
         for (file, imported) in paths.iter().zip(imported) {
             match imported {
@@ -2027,6 +2056,7 @@ impl Writer {
         }
         set_counter(&tx, usn)?;
         tx.commit()?;
+        self.import_covers(outcome.imported.iter().map(|(content, _)| content.as_str()));
         outcome.playlist = Some(id);
         Ok(outcome)
     }
@@ -2380,6 +2410,7 @@ impl Writer {
             })
             .collect();
         let tags = read_tags_parallel(&files);
+        let stored_paths = import_paths(&self.library, &files);
         self.prepare()?;
         let id = self.unused_id("djmdPlaylist")?;
         let uuid = self.rng.uuid4();
@@ -2391,7 +2422,7 @@ impl Writer {
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (outcomes, _) = insert_files(&tx, &mut self.rng, &files, tags, &stamp)?;
+        let (outcomes, _) = insert_files(&tx, &mut self.rng, &files, &stored_paths, tags, &stamp)?;
         let mut added: Vec<(String, PathBuf)> = Vec::new();
         let mut made = outcomes.into_iter().zip(&files);
         let mut contents: Vec<String> = Vec::with_capacity(entries.len());
@@ -2458,6 +2489,7 @@ impl Writer {
         }
         set_counter(&tx, usn)?;
         tx.commit()?;
+        self.import_covers(added.iter().map(|(content, _)| content.as_str()));
         Ok(ImportedPlaylist { id, name, tracks: contents.len(), added })
     }
 
@@ -2937,19 +2969,13 @@ impl Writer {
     /// the library (a drop onto a playlist) use the existing row rather than
     /// treat the file as unimportable. The path is cleaned the same way
     /// [`Self::import_file`] cleans it, so the two agree on what "already
-    /// there" means.
+    /// there" means. Portable stored paths and the exact previous native
+    /// spelling are checked without rewriting existing rows. Different IDs
+    /// occupying those aliases refuse the lookup rather than choose a track.
     pub fn track_id_at(&self, path: &Path) -> Result<Option<String>> {
         let path = normalized(path);
-        let folder = path.to_string_lossy().into_owned();
-        let id = self
-            .library
-            .connection()
-            .query_row(
-                "SELECT ID FROM djmdContent WHERE FolderPath = ?1 AND rb_local_deleted = 0 ORDER BY ID LIMIT 1",
-                params![folder],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
+        let stored = ImportPath::new(&path, self.library.drive_mapping().as_ref())?;
+        let id = stored.existing_id(self.library.connection())?;
         Ok(id)
     }
 
@@ -2978,7 +3004,8 @@ impl Writer {
         let uuid = self.rng.uuid4();
         let stamp = time::now();
         let today = stamp.get(..10).unwrap_or_default().to_owned();
-        let folder = path.to_string_lossy().into_owned();
+        let stored = ImportPath::new(path, self.library.drive_mapping().as_ref())?;
+        let folder = &stored.folder;
         // The library's own device: `djmdProperty` names it, and every one of
         // the 645 rows rekordbox 7 imported on this machine carries the pair.
         let (master_db, device): (Option<String>, Option<String>) = self
@@ -2996,12 +3023,7 @@ impl Writer {
 
         // Already in the library: importing again would give one file two
         // rows, and every playlist pointing at the wrong one.
-        let existing: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM djmdContent WHERE FolderPath = ?1 AND rb_local_deleted = 0",
-            params![folder],
-            |r| r.get(0),
-        )?;
-        if existing > 0 {
+        if stored.existing_id(&tx)?.is_some() {
             return Err(DbError::WriteRefused(format!(
                 "{} is already in the library",
                 path.display()
@@ -3009,22 +3031,24 @@ impl Writer {
         }
 
         let artist = intern(&tx, "djmdArtist", "Name", &tags.artist, &mut self.rng, &stamp)?;
-        let album = intern(&tx, "djmdAlbum", "Name", &tags.album, &mut self.rng, &stamp)?;
+        let album = tagged_album(&tx, &tags.album, &tags.album_artist, &mut self.rng, &stamp)?;
         let genre = intern(&tx, "djmdGenre", "Name", &tags.genre, &mut self.rng, &stamp)?;
         let label = intern(&tx, "djmdLabel", "Name", &tags.label, &mut self.rng, &stamp)?;
         let key = tag_key_id(&tx, &tags.key, &mut self.rng, &stamp)?;
 
+        let credits = tagged_credits(&tx, &tags, &mut self.rng, &stamp)?;
         let usn = next_usn(&tx)?;
         insert_content(
             &tx,
             &NewContent {
-                id: &id, uuid: &uuid, folder: &folder, file_name: &file_name, path, tags: &tags,
-                artist: &artist, album: &album, genre: &genre, label: &label, key: &key,
+                id: &id, uuid: &uuid, folder, file_name: &file_name, path, tags: &tags,
+                artist: &artist, album: &album, genre: &genre, label: &label, key: &key, credits: &credits,
                 today: &today, stamp: &stamp, master_db: &master_db, device: &device, usn,
             },
         )?;
         set_counter(&tx, usn)?;
         tx.commit()?;
+        self.import_covers(std::iter::once(id.as_str()));
         Ok(id)
     }
 
@@ -3042,17 +3066,31 @@ impl Writer {
     pub fn import_files(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
         let paths: Vec<PathBuf> = paths.iter().map(|p| normalized(p)).collect();
         let tags = read_tags_parallel(&paths);
+        let stored_paths = import_paths(&self.library, &paths);
         self.prepare()?;
         let stamp = time::now();
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (outcomes, last_usn) = insert_files(&tx, &mut self.rng, &paths, tags, &stamp)?;
+        let (outcomes, last_usn) = insert_files(&tx, &mut self.rng, &paths, &stored_paths, tags, &stamp)?;
         if let Some(usn) = last_usn {
             set_counter(&tx, usn)?;
         }
         tx.commit()?;
+        self.import_covers(outcomes.iter().filter_map(|outcome| match outcome {
+            ImportOutcome::Added(id) => Some(id.as_str()),
+            _ => None,
+        }));
         Ok(outcomes)
+    }
+
+    fn import_covers<'a>(&mut self, contents: impl Iterator<Item = &'a str>) {
+        for content in contents {
+            // A damaged cover must not make an otherwise usable file fail import.
+            if let Err(error) = self.import_artwork(content) {
+                tracing::warn!(content, %error, "could not import embedded artwork");
+            }
+        }
     }
 
     // -------------------------------------------------------------- analysis
@@ -3739,6 +3777,21 @@ impl Writer {
         self.touch_content(content, "BPM", &Value::Integer(i64::from(bpm_x100)))
     }
 
+    /// Update only the BPM column, including the Info editor's zero marker.
+    /// This deliberately leaves analysis bytes and `AnalysisUpdated` unchanged;
+    /// a caller retiming a grid must use `save_grid_revision` instead.
+    pub fn set_bpm_metadata(&mut self, content: &str, expected_bpm: u32, expected_analysis: &str, bpm_x100: u32) -> Result<Changed> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let usn = next_usn(&tx)?;
+        let rows = tx.execute("UPDATE djmdContent SET BPM=?2, rb_local_usn=?3, updated_at=?4 WHERE ID=?1 AND rb_local_deleted=0 AND COALESCE(BPM,0)=?5 AND COALESCE(AnalysisDataPath,'')=?6",
+            params![content, bpm_x100, usn, time::now(), expected_bpm, expected_analysis])?;
+        if rows != 1 { return Err(DbError::WriteRefused("The track's BPM or analysis changed. Reload it before editing.".into())); }
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(Changed { rows, usn })
+    }
+
     /// Sets a track's comment.
     pub fn set_comment(&mut self, content: &str, comment: &str) -> Result<Changed> {
         self.touch_content(content, "Commnt", &Value::Text(comment.to_owned()))
@@ -3970,6 +4023,9 @@ impl Writer {
     pub fn check_track_edit(&self, edit: &TrackEdit, undo: bool) -> Result<()> {
         if !WRITABLE_COLUMNS.contains(&edit.column) {
             return Err(DbError::WriteRefused(format!("{} is not writable", edit.column)));
+        }
+        if edit.column == "BPM" && !can_reload_tempo(self.library.connection(), &edit.content)? {
+            return Err(DbError::Conflict("the track now has analysis".to_owned()));
         }
         let expected = if undo { &edit.after } else { &edit.before };
         let same: Option<bool> = self.library.connection().query_row(
@@ -4648,9 +4704,21 @@ impl Writer {
 
     /// Persist an edited grid's tempo and invalidate cached analysis consumers.
     pub fn save_grid_revision(&mut self, content: &str, bpm: u32) -> Result<()> {
+        self.save_grid_revision_inner(content, bpm, None)
+    }
+
+    /// Publish a grid revision only while its planned row still matches.
+    pub fn save_grid_revision_if_current(&mut self, content: &str, bpm: u32, expected_bpm: u32, expected_analysis: &str) -> Result<()> {
+        self.save_grid_revision_inner(content, bpm, Some((expected_bpm, expected_analysis)))
+    }
+
+    fn save_grid_revision_inner(&mut self, content: &str, bpm: u32, expected: Option<(u32, &str)>) -> Result<()> {
         self.prepare()?;
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<String> = tx.query_row("SELECT AnalysisUpdated FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| r.get(0))?;
+        let (previous, before_bpm, before_analysis): (Option<String>, u32, String) = tx.query_row("SELECT AnalysisUpdated, COALESCE(BPM,0), COALESCE(AnalysisDataPath,'') FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if expected.is_some_and(|(bpm, path)| bpm != before_bpm || path != before_analysis) {
+            return Err(DbError::WriteRefused("The track's BPM or analysis changed. Reload it before editing.".into()));
+        }
         // modifyAnalysisUpdated increments the first UTF-16 code unit, not
         // a parsed decimal integer. Preserve that reference wire behavior.
         let unit = previous.as_deref().unwrap_or("").encode_utf16().next().unwrap_or(0).wrapping_add(1);
@@ -4973,35 +5041,35 @@ impl Writer {
     /// Read the current database row so a stale index cannot replace custom art.
     pub fn import_artwork(&mut self, content: &str) -> Result<bool> {
         self.prepare()?;
-        let (path, image): (String, Option<String>) = self.library.connection().query_row(
+        let (stored_path, image): (String, Option<String>) = self.library.connection().query_row(
             "SELECT FolderPath, ImagePath FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
             [content], |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if image.is_some_and(|p| !p.is_empty()) {
             return Ok(false);
         }
-        let path = self.real_path(&path);
-        let Some(bytes) = crate::import::read_artwork(Path::new(&path))
-            .map_err(|e| DbError::WriteRefused(e.to_string()))? else {
+        let path = self.real_path(&stored_path);
+        let Some(relative) = save_embedded_cover(
+            Path::new(&path), &self.library.location().share_root, &mut self.rng,
+        )? else {
             return Ok(false);
         };
-        let format = image::guess_format(&bytes)
-            .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
-        let extension = match format {
-            image::ImageFormat::Jpeg => "jpg",
-            image::ImageFormat::Png => "png",
-            _ => return Ok(false),
-        };
-        // Validate before publishing an ImagePath that rekordbox cannot draw.
-        image::load_from_memory(&bytes)
-            .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
-        let uuid = self.rng.uuid4();
-        let bucket = uuid.get(..3).unwrap_or("000");
-        let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative);
-        write_artwork_sizes(&target, &bytes)?;
-        self.touch_content(content, "ImagePath", &Value::Text(relative))?;
-        Ok(true)
+        // Only publish the cover if the source and destination still match
+        // the row we read before decoding and writing the image.
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let usn = next_usn(&tx)?;
+        let changed = tx.execute(
+            "UPDATE djmdContent SET ImagePath = ?1, rb_local_usn = ?2, updated_at = ?3
+               WHERE ID = ?4 AND FolderPath = ?5 AND COALESCE(ImagePath, '') = '' AND rb_local_deleted = 0",
+            params![relative, usn, stamp, content, stored_path],
+        )?;
+        if changed > 0 {
+            set_counter(&tx, usn)?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// Gives a playlist artwork, or takes it away with `None`. The image
@@ -5058,24 +5126,71 @@ impl Writer {
         let path = self.library.track_paths().resolve(&stored);
         let tags = crate::import::read_tags(Path::new(&path))
             .map_err(|e| DbError::WriteRefused(e.to_string()))?;
+        let share_root = self.library.location().share_root.clone();
         let stamp = time::now();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut fields = Vec::new();
-        for (column, value) in [("Title", &tags.title), ("Commnt", &tags.comment)] {
+        if let Some(kind) = tags.mp4_file_type { fields.push(("FileType", Value::Integer(kind))); }
+        for (column, value) in [
+            ("Title", &tags.title), ("Commnt", &tags.comment), ("Subtitle", &tags.subtitle),
+            ("Lyricist", &tags.lyricist), ("ISRC", &tags.isrc),
+        ] {
             if !value.is_empty() { fields.push((column, Value::Text(value.clone()))); }
         }
-        for (column, table, value) in [("ArtistID", "djmdArtist", &tags.artist), ("AlbumID", "djmdAlbum", &tags.album),
-            ("GenreID", "djmdGenre", &tags.genre), ("LabelID", "djmdLabel", &tags.label)] {
+        for (column, table, value) in [
+            ("ArtistID", "djmdArtist", &tags.artist), ("GenreID", "djmdGenre", &tags.genre),
+            ("LabelID", "djmdLabel", &tags.label), ("OrgArtistID", "djmdArtist", &tags.original_artist),
+            ("ComposerID", "djmdArtist", &tags.composer), ("RemixerID", "djmdArtist", &tags.remixer),
+        ] {
             if !value.is_empty() {
                 let id = intern(&tx, table, "Name", value.trim(), &mut self.rng, &stamp)?;
                 fields.push((column, id.map_or(Value::Null, Value::Text)));
+            }
+        }
+        if !tags.album.is_empty() || !tags.album_artist.is_empty() {
+            let current: Option<(String, String)> = tx.query_row(
+                "SELECT COALESCE(a.Name, ''), COALESCE(ar.Name, '')
+                   FROM djmdContent c JOIN djmdAlbum a ON a.ID = c.AlbumID AND a.rb_local_deleted = 0
+                   LEFT JOIN djmdArtist ar ON ar.ID = a.AlbumArtistID AND ar.rb_local_deleted = 0
+                  WHERE c.ID = ?1 AND c.rb_local_deleted = 0",
+                [content], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            let mut album_name = tags.album.trim();
+            let mut album_artist = tags.album_artist.trim();
+            if let Some((current_name, current_artist)) = &current {
+                if album_name.is_empty() { album_name = current_name; }
+                if album_artist.is_empty() && album_name == current_name { album_artist = current_artist; }
+            }
+            if !album_name.is_empty() && !current.as_ref().is_some_and(|(name, artist)| {
+                album_name == name && album_artist == artist
+            }) {
+                let album = tagged_album(&tx, album_name, album_artist, &mut self.rng, &stamp)?;
+                fields.push(("AlbumID", album.map_or(Value::Null, Value::Text)));
             }
         }
         if let Some(key) = tag_key_id(&tx, &tags.key, &mut self.rng, &stamp)? {
             fields.push(("KeyID", Value::Text(key)));
         }
         if tags.year != 0 { fields.push(("ReleaseYear", Value::Integer(i64::from(tags.year)))); }
+        if let Some(date) = tags.release_date { fields.push(("ReleaseDate", Value::Text(date))); }
         if tags.track_no != 0 { fields.push(("TrackNo", Value::Integer(i64::from(tags.track_no)))); }
+        if tags.disc_no != 0 { fields.push(("DiscNo", Value::Integer(i64::from(tags.disc_no)))); }
+        if let Some(bpm) = tags.bpm_x100 {
+            if can_reload_tempo(&tx, content)? {
+                fields.push(("BPM", Value::Integer(i64::from(bpm))));
+            }
+        }
+        let needs_cover = tx.query_row(
+            "SELECT COALESCE(ImagePath, '') = '' FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+            [content], |r| r.get::<_, bool>(0),
+        ).optional()?.unwrap_or(false);
+        if needs_cover {
+            match save_embedded_cover(Path::new(&path), &share_root, &mut self.rng) {
+                Ok(Some(relative)) => fields.push(("ImagePath", Value::Text(relative))),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(content, %error, "could not reload embedded artwork"),
+            }
+        }
         let mut changed = 0;
         let mut edits = Vec::new();
         for (column, value) in fields {
@@ -5240,6 +5355,8 @@ impl Writer {
     /// chosen file has another basename. Rekordbox's `modifyContentFilePath`
     /// does not write that column (7.2.19 arm64, #454). Auto Relocate keeps
     /// its existing writer path while its UI remains hidden under #415.
+    /// Ordinary local paths use the library's base-drive namespace, as import
+    /// does; cloud and base-prefix-exempt rows retain their existing policy.
     pub fn relocate_manual_with_undo(&mut self, moves: &[(String, PathBuf)]) -> Result<(Changed, TrackRelocation)> {
         self.relocate_with_name_policy(moves, true)
     }
@@ -5264,6 +5381,7 @@ impl Writer {
                 )));
             }
         }
+        let mapping = preserve_name.then(|| self.library.drive_mapping()).flatten();
         self.prepare()?;
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let usn = next_usn(&tx)?;
@@ -5284,8 +5402,17 @@ impl Writer {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default())
             };
+            let ordinary = preserve_name && tx.query_row(
+                "SELECT (COALESCE(ContentLink, 0) & ?2) = 0 AND COALESCE(ServiceID, 0) = 0 FROM djmdContent WHERE ID = ?1",
+                params![content, SPECIAL_PATH_LINKS], |row| row.get::<_, bool>(0),
+            )?;
+            let folder = if ordinary {
+                stored_file_path(path, mapping.as_ref())?
+            } else {
+                path.to_string_lossy().into_owned()
+            };
             let after = [
-                Value::Text(path.to_string_lossy().into_owned()),
+                Value::Text(folder),
                 name,
                 Value::Text(crate::file_id::column(path)),
             ];
@@ -5761,6 +5888,134 @@ fn registry_counter(conn: &Connection) -> Result<i64> {
     )?)
 }
 
+// The cloud resolver and stock base-prefix exemption have distinct ownership.
+// Other ContentLink bits do not change the ordinary local path contract.
+const SPECIAL_PATH_LINKS: i64 = crate::track_path::CLOUD_SHARED | 0x80;
+
+struct ImportPath {
+    raw: String,
+    folder: String,
+    aliases: Vec<String>,
+}
+
+impl ImportPath {
+    fn existing_id(&self, conn: &Connection) -> Result<Option<String>> {
+        let mut found = None;
+        for alias in &self.aliases {
+            let id = conn.query_row(
+                "SELECT ID FROM djmdContent WHERE FolderPath = ?1 AND rb_local_deleted = 0
+                 AND (?2 OR ((COALESCE(ContentLink, 0) & ?3) = 0 AND COALESCE(ServiceID, 0) = 0))
+                 ORDER BY ID LIMIT 1",
+                params![alias, alias == &self.raw, SPECIAL_PATH_LINKS], |row| row.get::<_, String>(0),
+            ).optional()?;
+            merge_import_id(&mut found, id.as_ref())?;
+        }
+        Ok(found)
+    }
+
+    fn new(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<Self> {
+        Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))
+    }
+
+    fn from_native(raw: &str, mapping: Option<&crate::DriveMapping>, windows: bool) -> Result<Self> {
+        // Ordinary Windows drive paths use unified spelling in the database.
+        // A Unix filename may contain a literal backslash; the physical PathBuf
+        // used for tags and rb_file_id is never changed.
+        let unified = import_path_spelling(raw, windows);
+        let folder = stored_folder(raw, &unified, mapping)?;
+        let mut aliases = vec![folder.clone()];
+        for alias in [raw, &unified] {
+            // A preserved old-base spelling must not acquire the other
+            // volume's canonical alias just because separators were unified.
+            if alias == unified.as_str() && folder == raw && mapping.is_some_and(|m| m.apply(alias) != alias) {
+                continue;
+            }
+            if !aliases.iter().any(|held| held == alias) {
+                aliases.push(alias.to_owned());
+            }
+        }
+        if windows && has_drive_root(&unified) {
+            let native = unified.replace('/', "\\");
+            for spelling in [&unified, &native] {
+                for uppercase in [true, false] {
+                    let mut alias = spelling.clone();
+                    if uppercase { alias[..1].make_ascii_uppercase(); } else { alias[..1].make_ascii_lowercase(); }
+                    // Drive-letter case is equivalent on Windows; the tail
+                    // is exact. Never reintroduce an unsafe base-drive alias.
+                    if folder == raw && mapping.is_some_and(|m| m.apply(&alias) != alias) {
+                        continue;
+                    }
+                    if !aliases.contains(&alias) {
+                        aliases.push(alias);
+                    }
+                }
+            }
+        }
+        Ok(Self { raw: raw.to_owned(), folder, aliases })
+    }
+}
+
+fn has_drive_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn import_path_spelling(raw: &str, windows: bool) -> String {
+    if windows && has_drive_root(raw) {
+        raw.replace('\\', "/")
+    } else {
+        // UNC, device/verbatim prefixes and relative paths keep their native
+        // spelling: ordinary drive-letter portability proves nothing for them.
+        raw.to_owned()
+    }
+}
+
+fn stored_folder(raw: &str, unified: &str, mapping: Option<&crate::DriveMapping>) -> Result<String> {
+    let folder = if let Some(mapping) = mapping {
+        match mapping.store(unified) {
+            std::borrow::Cow::Owned(stored) => stored,
+            std::borrow::Cow::Borrowed(_) => {
+                if mapping.apply(unified) == unified {
+                    unified.to_owned()
+                } else {
+                    // An off-volume path already in the base namespace must
+                    // not become a different current-volume file. Keep a
+                    // legacy spelling the reader leaves untouched, or refuse.
+                    if mapping.apply(raw) != raw {
+                        return Err(DbError::WriteRefused("file path conflicts with the library's base drive mapping".to_owned()));
+                    }
+                    raw.to_owned()
+                }
+            }
+        }
+    } else {
+        unified.to_owned()
+    };
+    Ok(folder)
+}
+
+fn stored_file_path(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<String> {
+    let raw = path.to_string_lossy();
+    let unified = import_path_spelling(&raw, cfg!(windows));
+    stored_folder(&raw, &unified, mapping)
+}
+
+fn import_paths(library: &Library, paths: &[PathBuf]) -> Vec<Result<ImportPath>> {
+    let mapping = library.drive_mapping();
+    paths.iter().map(|path| ImportPath::new(path, mapping.as_ref())).collect()
+}
+
+fn merge_import_id(found: &mut Option<String>, next: Option<&String>) -> Result<()> {
+    if let Some(next) = next {
+        if found.as_ref().is_some_and(|id| id != next) {
+            return Err(DbError::Conflict("different tracks occupy the file's stored and current paths".to_owned()));
+        }
+        *found = Some(next.clone());
+    }
+    Ok(())
+}
+
 /// The rows [`Writer::import_files`] makes, inside a transaction the caller
 /// owns: one outcome per path, in order, and the last USN used, if any, for
 /// the caller to set the counter to before it commits.
@@ -5768,6 +6023,7 @@ fn insert_files(
     tx: &Connection,
     rng: &mut Rng,
     paths: &[PathBuf],
+    stored_paths: &[Result<ImportPath>],
     tags: Vec<std::result::Result<crate::import::TrackTags, crate::import::ImportError>>,
     stamp: &str,
 ) -> Result<(Vec<ImportOutcome>, Option<i64>)> {
@@ -5785,17 +6041,23 @@ fn insert_files(
     // `track_id_at` answers it. One pass over the table, kept for the
     // paths of this batch only.
     let wanted: std::collections::HashSet<String> =
-        paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    let mut held: HashMap<String, String> = HashMap::new();
+        stored_paths.iter().filter_map(|p| p.as_ref().ok()).flat_map(|p| p.aliases.iter().cloned()).collect();
+    let mut held: HashMap<String, (String, Option<String>)> = HashMap::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT FolderPath, ID FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
+            "SELECT FolderPath, ID, (COALESCE(ContentLink, 0) & ?1) = 0 AND COALESCE(ServiceID, 0) = 0
+             FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([SPECIAL_PATH_LINKS])?;
         while let Some(row) = rows.next()? {
             let folder: Option<String> = row.get(0)?;
             if let Some(folder) = folder.filter(|f| wanted.contains(f)) {
-                held.entry(folder).or_insert(row.get::<_, String>(1)?);
+                let id: String = row.get(1)?;
+                let ordinary: bool = row.get(2)?;
+                let entry = held.entry(folder).or_insert_with(|| (id.clone(), None));
+                if ordinary && entry.1.is_none() {
+                    entry.1 = Some(id);
+                }
             }
         }
     }
@@ -5805,10 +6067,28 @@ fn insert_files(
     let mut last_usn: Option<i64> = None;
     let mut outcomes = Vec::with_capacity(paths.len());
 
-    for (path, tags) in paths.iter().zip(tags) {
-        let folder = path.to_string_lossy().into_owned();
-        if let Some(id) = held.get(&folder) {
-            outcomes.push(ImportOutcome::Existing(id.clone()));
+    for ((path, stored), tags) in paths.iter().zip(stored_paths).zip(tags) {
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                outcomes.push(ImportOutcome::Refused(error.to_string()));
+                continue;
+            }
+        };
+        let folder = &stored.folder;
+        let mut existing = None;
+        let identity = stored.aliases.iter().try_for_each(|alias| {
+            let next = held.get(alias).and_then(|(any, ordinary)| {
+                if alias == &stored.raw { Some(any) } else { ordinary.as_ref() }
+            });
+            merge_import_id(&mut existing, next)
+        });
+        if let Err(error) = identity {
+            outcomes.push(ImportOutcome::Refused(error.to_string()));
+            continue;
+        }
+        if let Some(id) = existing {
+            outcomes.push(ImportOutcome::Existing(id));
             continue;
         }
         let tags = match tags {
@@ -5832,11 +6112,16 @@ fn insert_files(
             Ok(id)
         };
         let artist = name_id("djmdArtist", "Name", &tags.artist, rng)?;
-        let album = name_id("djmdAlbum", "Name", &tags.album, rng)?;
+        let album = if tags.album_artist.is_empty() {
+            name_id("djmdAlbum", "Name", &tags.album, rng)?
+        } else {
+            tagged_album(tx, &tags.album, &tags.album_artist, rng, stamp)?
+        };
         let genre = name_id("djmdGenre", "Name", &tags.genre, rng)?;
         let label = name_id("djmdLabel", "Name", &tags.label, rng)?;
         let key = name_id("djmdKey", "ScaleName", &tags.key, rng)?;
 
+        let credits = tagged_credits(tx, &tags, rng, stamp)?;
         let id = unused_id_in(tx, rng, "djmdContent", MAX_CONTENT_ID)?;
         let uuid = rng.uuid4();
         // Making a lookup row above moves the registry's counter, so the
@@ -5850,8 +6135,8 @@ fn insert_files(
         insert_content(
             tx,
             &NewContent {
-                id: &id, uuid: &uuid, folder: &folder, file_name: &file_name, path, tags: &tags,
-                artist: &artist, album: &album, genre: &genre, label: &label, key: &key,
+                id: &id, uuid: &uuid, folder, file_name: &file_name, path, tags: &tags,
+                artist: &artist, album: &album, genre: &genre, label: &label, key: &key, credits: &credits,
                 today: &today, stamp, master_db: &master_db, device: &device, usn,
             },
         )?;
@@ -5859,7 +6144,7 @@ fn insert_files(
             DbError::WriteRefused("local update counter overflow".into())
         })?);
         last_usn = Some(usn);
-        held.insert(folder, id.clone());
+        held.insert(folder.clone(), (id.clone(), Some(id.clone())));
         outcomes.push(ImportOutcome::Added(id));
     }
     Ok((outcomes, last_usn))
@@ -5889,6 +6174,7 @@ struct NewContent<'a> {
     genre: &'a Option<String>,
     label: &'a Option<String>,
     key: &'a Option<String>,
+    credits: &'a TaggedCredits,
     today: &'a str,
     stamp: &'a str,
     master_db: &'a Option<String>,
@@ -5900,10 +6186,10 @@ struct NewContent<'a> {
 /// ([`Writer::import_file`]) or in a batch ([`Writer::import_files`]).
 fn insert_content(conn: &Connection, row: &NewContent<'_>) -> Result<()> {
     let NewContent {
-        id, uuid, folder, file_name, path, tags, artist, album, genre, label, key,
+        id, uuid, folder, file_name, path, tags, artist, album, genre, label, key, credits,
         today, stamp, master_db, device, usn,
     } = row;
-// Every column rekordbox 7 fills on a file it imports itself, as on
+// Base columns rekordbox 7 fills on a file it imports itself, as on
 // the 645 rows it made on this machine [OBS] — the empty strings are
 // empty strings there, not NULLs. `rb_file_id` is the file system's number
 // for the file, as rekordbox writes it ([`crate::file_id`]). Left unset
@@ -5919,15 +6205,16 @@ fn insert_content(conn: &Connection, row: &NewContent<'_>) -> Result<()> {
                  OrgFolderPath, ModifiedByRBM, DeliveryControl, DeliveryComment, Lyricist, Reserved1, ExtInfo,
                  SamplerTrackInfo, SamplerPlayOffset, SamplerGain, VideoAssociate, LyricStatus, ServiceID,
                  rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced,
-                 usn, rb_local_usn, created_at, updated_at, rb_file_id)
-             VALUES (?1, ?2, ?3, '', ?4, '', ?5, ?6, ?7, ?8, ?24,
-                     ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0,
+                 usn, rb_local_usn, created_at, updated_at, rb_file_id, ReleaseDate,
+                 OrgArtistID, ComposerID, RemixerID, ISRC, BPM)
+             VALUES (?1, ?2, ?3, '', ?4, ?27, ?5, ?6, ?7, ?8, ?24,
+                     ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?28,
                      ?17, 0, 0, 0, NULL, ?18,
                      ?19, ?19, ?20, ?1, ?21, 'on',
-                     '', '', '', '', '', '', 'null',
+                     '', '', '', '', ?29, '', 'null',
                      0, 0, 0, 0, 0, 0,
                      0, 0, 0, 0,
-                     NULL, ?22, ?23, ?23, ?25)",
+                     NULL, ?22, ?23, ?23, ?25, ?26, ?30, ?31, ?32, ?33, ?34)",
         params![
             id,
             folder,
@@ -5942,7 +6229,7 @@ fn insert_content(conn: &Connection, row: &NewContent<'_>) -> Result<()> {
             i64::from(tags.bit_depth),
             i64::from(tags.sample_rate),
             i64::try_from(tags.file_size).unwrap_or(0),
-            crate::import::file_type(path),
+            tags.mp4_file_type.or_else(|| crate::import::file_type(path)),
             i64::from(tags.year),
             i64::from(tags.track_no),
             tags.comment,
@@ -5953,7 +6240,16 @@ fn insert_content(conn: &Connection, row: &NewContent<'_>) -> Result<()> {
             usn,
             stamp,
             key,
-            crate::file_id::column(path)
+            crate::file_id::column(path),
+            tags.release_date,
+            tags.subtitle,
+            i64::from(tags.disc_no),
+            tags.lyricist,
+            credits.original_artist,
+            credits.composer,
+            credits.remixer,
+            (!tags.isrc.is_empty()).then_some(tags.isrc.as_str()),
+            tags.bpm_x100.map(i64::from),
         ],
     )?;
     Ok(())
@@ -6010,6 +6306,78 @@ fn parse_number(value: &str, max: i64) -> Result<i64> {
         return Err(DbError::WriteRefused(format!("{n} is outside 0 to {max}")));
     }
     Ok(n)
+}
+
+struct TaggedCredits {
+    original_artist: Option<String>,
+    composer: Option<String>,
+    remixer: Option<String>,
+}
+
+fn save_embedded_cover(path: &Path, share_root: &Path, rng: &mut Rng) -> Result<Option<String>> {
+    let Some(bytes) = crate::import::read_artwork(path)
+        .map_err(|e| DbError::WriteRefused(e.to_string()))? else {
+        return Ok(None);
+    };
+    let format = image::guess_format(&bytes)
+        .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
+    let extension = match format {
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Png => "png",
+        _ => return Ok(None),
+    };
+    // Validate before publishing an ImagePath that rekordbox cannot draw.
+    image::load_from_memory(&bytes)
+        .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
+    let uuid = rng.uuid4();
+    let bucket = uuid.get(..3).unwrap_or("000");
+    let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
+    let target = rbl_anlz::resolve(share_root, &relative);
+    write_artwork_sizes(&target, &bytes)?;
+    Ok(Some(relative))
+}
+
+fn can_reload_tempo(conn: &Connection, content: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(Analysed, 0) = 0 AND COALESCE(AnalysisDataPath, '') = ''
+           FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+        [content], |r| r.get::<_, bool>(0),
+    ).optional()?.unwrap_or(false))
+}
+
+fn tagged_credits(conn: &Connection, tags: &crate::import::TrackTags, rng: &mut Rng, stamp: &str) -> Result<TaggedCredits> {
+    Ok(TaggedCredits {
+        original_artist: intern(conn, "djmdArtist", "Name", &tags.original_artist, rng, stamp)?,
+        composer: intern(conn, "djmdArtist", "Name", &tags.composer, rng, stamp)?,
+        remixer: intern(conn, "djmdArtist", "Name", &tags.remixer, rng, stamp)?,
+    })
+}
+
+/// Match tagged album artists without rewriting an album shared by other tracks.
+fn tagged_album(conn: &Connection, name: &str, album_artist: &str, rng: &mut Rng, stamp: &str) -> Result<Option<String>> {
+    if name.is_empty() || album_artist.is_empty() {
+        return intern(conn, "djmdAlbum", "Name", name, rng, stamp);
+    }
+    let found = conn.query_row(
+        "SELECT a.ID FROM djmdAlbum a JOIN djmdArtist ar ON ar.ID = a.AlbumArtistID
+          WHERE a.Name = ?1 AND ar.Name = ?2 AND a.rb_local_deleted = 0 AND ar.rb_local_deleted = 0
+          ORDER BY a.ID LIMIT 1",
+        params![name, album_artist], |r| r.get::<_, String>(0),
+    ).optional()?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    let artist = intern(conn, "djmdArtist", "Name", album_artist, rng, stamp)?;
+    let id = rng.numeric_id(MAX_PLAYLIST_ID);
+    let usn = next_usn(conn)?;
+    conn.execute(
+        "INSERT INTO djmdAlbum (ID, Name, AlbumArtistID, UUID, rb_data_status, rb_local_data_status,
+             rb_local_deleted, rb_local_synced, usn, rb_local_usn, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, NULL, ?5, ?6, ?6)",
+        params![id, name, artist, rng.uuid4(), usn, stamp],
+    )?;
+    set_counter(conn, usn)?;
+    Ok(Some(id))
 }
 
 fn intern(
@@ -6974,5 +7342,34 @@ fn prune_backups(dir: &Path, keep: usize) {
             drop(std::fs::remove_file(with_suffix(&path, suffix)));
         }
         drop(std::fs::remove_file(path));
+    }
+}
+
+#[cfg(test)]
+mod import_path_tests {
+    use super::ImportPath;
+    use crate::DriveMapping;
+
+    #[test]
+    fn native_import_path_spelling_and_inverse_mapping() -> Result<(), Box<dyn std::error::Error>> {
+        let mapping = DriveMapping::new("/Volumes/Shared/", "E:/").ok_or("mapping")?;
+        let stored = ImportPath::from_native(r"e:\Music\Mixed Case.wav", Some(&mapping), true)?;
+        assert_eq!(stored.folder, "/Volumes/Shared/Music/Mixed Case.wav");
+        assert!(stored.aliases.contains(&r"e:\Music\Mixed Case.wav".to_owned()));
+        assert!(stored.aliases.contains(&r"E:\Music\Mixed Case.wav".to_owned()));
+        assert_eq!(ImportPath::from_native(r"C:\Other\file.wav", Some(&mapping), true)?.folder, "C:/Other/file.wav");
+        assert_eq!(ImportPath::from_native(r"/tmp/a\b.wav", None, false)?.folder, r"/tmp/a\b.wav");
+        assert_eq!(ImportPath::from_native(r"C:\Default.wav", None, true)?.folder, "C:/Default.wav");
+        for special in [r"\\?\C:\Long\file.wav", r"\\server\share\file.wav", r"relative\file.wav", r"C:relative\file.wav"] {
+            assert_eq!(ImportPath::from_native(special, None, true)?.folder, special);
+        }
+        let reverse = DriveMapping::new("X:/", "Y:/").ok_or("mapping")?;
+        assert_eq!(ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?.folder, r"X:\off-volume.wav");
+        assert!(ImportPath::from_native("X:/off-volume.wav", Some(&reverse), true).is_err());
+        assert_eq!(ImportPath::from_native("Y:/Music.wav", Some(&reverse), true)?.folder, "X:/Music.wav");
+        assert_eq!(ImportPath::from_native("YY:/Music.wav", Some(&reverse), true)?.folder, "YY:/Music.wav");
+        let off_volume = ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?;
+        assert_eq!(off_volume.aliases, vec![r"X:\off-volume.wav", r"x:\off-volume.wav"]);
+        Ok(())
     }
 }

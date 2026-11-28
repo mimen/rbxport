@@ -10,7 +10,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use rbl_index::folder::FolderView;
 use rbl_index::{
-    BpmFilter, Library, RelatedCriterion, SortColumn, TrackFilter, TrackSource, View, ViewSpec, COLOR_NAMES,
+    BpmFilter, Library, RelatedCriterion, SortColumn, TrackFilter, TrackSource, View, ViewSpec,
 };
 
 use crate::dto::{cue_colour_css, RowCueDto, RowDto, TrackFilterDto, TrackSourceDto, ViewSpecDto};
@@ -28,6 +28,10 @@ pub struct AppState {
     /// tests run without one.
     history_changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub(crate) analysis_write: parking_lot::Mutex<()>,
+    /// How many times an edit has opened the library for writing. Each open
+    /// derives the key again (about 60 ms), so a loop that edits per track
+    /// is measured by this, not by the clock (#794).
+    writer_opens: std::sync::atomic::AtomicU64,
     pub(crate) backup_progress: parking_lot::Mutex<crate::backups::BackupProgress>,
     pub(crate) backup_sizes: parking_lot::Mutex<crate::backup_sizes::SizeCache>,
     inner: RwLock<Inner>,
@@ -299,6 +303,7 @@ impl AppState {
             edit_history: parking_lot::Mutex::new(EditHistory::default()),
             history_changed: std::sync::OnceLock::new(),
             analysis_write: parking_lot::Mutex::new(()),
+            writer_opens: std::sync::atomic::AtomicU64::new(0),
             backup_progress: parking_lot::Mutex::new(crate::backups::BackupProgress::default()),
             backup_sizes: parking_lot::Mutex::new(crate::backup_sizes::SizeCache::default()),
             inner: RwLock::new(Inner { next_view_id: 1, generation: 1, ..Inner::default() }),
@@ -467,6 +472,12 @@ impl AppState {
         let _ = self.history_changed.set(Box::new(listener));
     }
 
+    /// How many times an edit has opened the library for writing.
+    #[cfg(test)]
+    pub(crate) fn writer_opens(&self) -> u64 {
+        self.writer_opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn write_inner<T, U>(
         &self,
         owns_history: bool,
@@ -490,6 +501,7 @@ impl AppState {
         }
         let gate_ms = started.elapsed().as_millis();
         let mut writer = rbl_db::write::Writer::open(location.clone(), self.backup_dir.clone())?;
+        self.writer_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         writer.disable_automatic_backups();
         let open_ms = started.elapsed().as_millis();
         let result = edit(&mut writer);
@@ -562,12 +574,16 @@ impl AppState {
         // and opening reads `inner`, so taking them the other way round here
         // would be a deadlock waiting for a reload during a point read.
         *self.reader.lock() = None;
-        // What the new index holds now needs no overlay. An analysis that
-        // landed after this read began is not in it, so its entry stays.
-        self.fresh_analysis.lock().retain(|track, _| {
-            library.row_of(track).is_some_and(|row| library.analysis_path.get(row as usize).is_empty())
-        });
+        // Keep the overlay and its owner change atomic. Snapshot-bound
+        // readers take these locks in the same order, without file IO.
+        let mut fresh = self.fresh_analysis.lock();
         let mut inner = self.inner.write();
+        let same_master = inner.location.as_ref().is_some_and(|old| old.master_db == location.master_db);
+        // A same-master analysis that landed after this index read stays;
+        // another master can reuse the ID but never its pending association.
+        fresh.retain(|track, _| same_master
+            && library.row_of(track).is_some_and(|row| library.analysis_path.get(row as usize).is_empty()));
+        drop(fresh);
         // Another library's ids name other tracks: its rows start unmarked,
         // as rekordbox's do when it opens another master database.
         if inner.location.as_ref().is_some_and(|old| old.master_db != location.master_db) {
@@ -600,6 +616,25 @@ impl AppState {
         self.registered_analysis(track).unwrap_or_default()
     }
 
+    /// Bind a LINK request's owner, association and root before releasing
+    /// state locks. A retired snapshot must not read another library's files.
+    pub(crate) fn analysis_file_for_snapshot(&self, library: &Arc<Library>, row: usize) -> Option<std::path::PathBuf> {
+        let (relative, share) = {
+            let fresh = self.fresh_analysis.lock();
+            let inner = self.inner.read();
+            if !inner.library.as_ref().is_some_and(|current| Arc::ptr_eq(current, library)) {
+                return None;
+            }
+            let indexed = library.analysis_path.get(row);
+            let relative = if indexed.is_empty() {
+                library.ids.get(row).and_then(|id| fresh.get(&id.to_string()))?.clone()
+            } else { indexed.to_owned() };
+            (relative, inner.location.as_ref()?.share_root.clone())
+        };
+        // Pure path resolution; the caller reads it without either lock.
+        (!relative.is_empty()).then(|| rbl_anlz::resolve(&share, &relative))
+    }
+
     /// A track's analysis `.DAT` when it was registered after the index was
     /// read, which the index does not show yet.
     pub(crate) fn registered_analysis(&self, track: &str) -> Option<String> {
@@ -607,8 +642,14 @@ impl AppState {
     }
 
     /// Notes that `track`'s row now names the analysis at `relative`.
-    pub(crate) fn note_analysis(&self, track: &str, relative: &str) {
+    pub(crate) fn note_analysis(&self, track: &str, relative: &str, file: &std::path::Path) {
         self.fresh_analysis.lock().insert(track.to_owned(), relative.to_owned());
+        // Release the overlay lock before taking inner and the cache lock,
+        // matching reload invalidation and keeping all file IO outside them.
+        if let Some(session) = self.inner.read().link.as_ref() {
+            if let Ok(id) = track.parse::<u64>() { session.analysis_changed_for(id, file); }
+            else { session.analysis_changed(); }
+        }
     }
 
     /// The waveform an analysis is drawing for `track`, while it is.
@@ -989,7 +1030,8 @@ pub fn spec_from_wire(library: &Library, dto: &ViewSpecDto) -> ViewSpec {
 ///
 /// A key name the library does not hold resolves to no id, so a ticked key
 /// column with only unknown names matches nothing — which is what the list
-/// would show for it. A colour name outside the eight is dropped the same way.
+/// would show for it. Colours travel as ids, so a renamed colour stays
+/// picked; one outside the eight is dropped the same way.
 /// A My Tag column's names resolve within its category to the ids tracks carry.
 pub fn filter_from_wire(library: &Library, dto: &TrackFilterDto) -> TrackFilter {
     TrackFilter {
@@ -1000,17 +1042,10 @@ pub fn filter_from_wire(library: &Library, dto: &TrackFilterDto) -> TrackFilter 
         }),
         keys: dto.keys.as_ref().map(|names| library.key_ids_named(names)),
         ratings: dto.ratings.clone(),
-        colors: dto.colors.as_ref().map(|names| {
-            names
-                .iter()
-                .filter_map(|name| {
-                    COLOR_NAMES
-                        .iter()
-                        .position(|&c| c == name)
-                        .and_then(|at| u8::try_from(at + 1).ok())
-                })
-                .collect()
-        }),
+        colors: dto
+            .colors
+            .as_ref()
+            .map(|ids| ids.iter().copied().filter(|id| (1..=8).contains(id)).collect()),
         tags: dto
             .tags
             .iter()
@@ -1086,6 +1121,7 @@ pub fn rows_to_dto(library: &Library, rows: &[rbl_index::Row], first_position: u
                 analysed: library.analysed.get(index).copied().unwrap_or(0),
                 date_added: library.date_added.get(index).to_owned(),
                 release_date: library.release_date.get(index).to_owned(),
+                date_labels: std::collections::BTreeMap::new(),
                 hot_cues: hot_cues_in_slot_order(library, row),
                 memory_cues: library.cues_of(row).iter().filter(|cue| cue.is_memory()).map(|cue| cue.position_ms).collect(),
                 memory_cue_colours: memory_cue_colours(library, row),
@@ -1098,6 +1134,7 @@ pub fn rows_to_dto(library: &Library, rows: &[rbl_index::Row], first_position: u
                 file_name: library.file_name.get(index).to_owned(),
                 missing: crate::relocate::is_missing(library.folder_path.get(index)),
                 extra: None,
+                device_source: None,
             }
         })
         .collect()
@@ -1332,5 +1369,51 @@ mod played_tests {
         assert_eq!(state.played_tracks(), ["1"]);
         state.set_library(load(&two), true, None, 0, two);
         assert_eq!(state.played_tracks(), [] as [String; 0]);
+    }
+}
+
+#[cfg(test)]
+mod analysis_owner_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_fresh_analysis_note_survives_same_master_reload_but_not_a_reused_id_in_another_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = rbl_db::fixture::build(&dir.path().join("first"), rbl_db::fixture::Shape::default()).unwrap();
+        let second = rbl_db::fixture::build(&dir.path().join("second"), rbl_db::fixture::Shape::default()).unwrap();
+        let read = |location: &rbl_db::LibraryLocation| {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            rbl_index::load(&db).unwrap().0
+        };
+        let state = AppState::with_backups(dir.path().join("backups"));
+        let track = rbl_db::fixture::track_id(0);
+        state.set_library(read(&first), false, None, 0, first.clone());
+        state.note_analysis(&track, "/first/ANLZ0000.DAT", &rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT"));
+        let expected_first = rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT");
+        let previous = state.library().unwrap();
+        let row = previous.row_of(&track).unwrap() as usize;
+        let captured = state.analysis_file_for_snapshot(&previous, row).unwrap();
+        assert_eq!(captured, expected_first);
+        state.set_library(read(&first), false, None, 0, first);
+        assert_eq!(state.registered_analysis(&track).as_deref(), Some("/first/ANLZ0000.DAT"));
+        let current = state.library().unwrap();
+        assert_eq!(state.analysis_file_for_snapshot(&previous, row), None, "old snapshots cannot borrow the current overlay");
+        assert_eq!(state.analysis_file_for_snapshot(&current, row), Some(expected_first.clone()));
+        state.set_library(read(&second), false, None, 0, second.clone());
+        assert_eq!(state.registered_analysis(&track), None, "the other master owns the reused content ID");
+        state.note_analysis(&track, "/second/ANLZ0000.DAT", &rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT"));
+        assert_eq!(state.analysis_file_for_snapshot(&current, row), None);
+        assert_eq!(captured, expected_first, "a captured path retains its original root after a switch");
+        assert_eq!(state.analysis_file_for_snapshot(&state.library().unwrap(), row),
+            Some(rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT")));
+        rbl_db::fixture::set_analysis_path(&second, 0, "/indexed.DAT").unwrap();
+        state.set_library(read(&second), false, None, 0, second.clone());
+        let indexed = state.library().unwrap();
+        let indexed_file = state.analysis_file_for_snapshot(&indexed, row);
+        assert_eq!(indexed_file, Some(rbl_anlz::resolve(&second.share_root, "/indexed.DAT")));
+        assert_eq!(state.registered_analysis(&track), None, "the new index supersedes its overlay");
+        state.set_library(read(&second), false, None, 0, second);
+        assert_eq!(state.analysis_file_for_snapshot(&indexed, row), None, "indexed paths also require the current owner");
     }
 }

@@ -24,6 +24,9 @@ pub struct RowDto {
     pub analysed: u8,
     pub date_added: String,
     pub release_date: String,
+    /// Native OS short-date labels for requested columns; raw dates stay intact.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub date_labels: std::collections::BTreeMap<String, String>,
     /// The track's hot cues, for the badges on the row's preview waveform.
     ///
     /// A tuple per cue rather than an object: `["A",46,"#3CEB50",false]` is
@@ -51,6 +54,17 @@ pub struct RowDto {
     pub missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Present only for rows from a selected Devices database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_source: Option<DeviceTrackSourceDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTrackSourceDto {
+    pub path: String,
+    pub format: String,
+    pub track_id: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,6 +427,8 @@ pub struct DeviceDto {
     pub volume_id: String,
     /// What is already on it, absent when it holds no export.
     pub export: Option<DeviceExportDto>,
+    /// An export is writing to it, so what it holds could not be read.
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -508,7 +524,16 @@ pub struct SyncDeviceReportDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingExportFileDto {
+    pub id: String,
     pub title: String,
+    pub path: String,
+    pub playlists: Vec<MissingExportPlaylistDto>,
+}
+
+/// A containing playlist in this export selection, with its folder breadcrumb.
+#[derive(Debug, Clone, Serialize)]
+pub struct MissingExportPlaylistDto {
+    pub id: String,
     pub path: String,
 }
 
@@ -648,8 +673,9 @@ pub struct BpmFilterDto {
 
 /// One entry per column of the track filter bar; `None` is an unticked column.
 ///
-/// Keys and colours travel as names — what the bar shows — and are resolved
-/// to ids against the library on the way in.
+/// Keys travel as names — what the bar shows — and are resolved to ids
+/// against the library on the way in. Colours travel as `ColorID`s, 1 to 8,
+/// since the library can rename them.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackFilterDto {
@@ -660,7 +686,7 @@ pub struct TrackFilterDto {
     #[serde(default)]
     pub ratings: Option<Vec<u8>>,
     #[serde(default)]
-    pub colors: Option<Vec<String>>,
+    pub colors: Option<Vec<u8>>,
     /// One entry per ticked My Tag column with tags picked.
     #[serde(default)]
     pub tags: Vec<TagPickDto>,

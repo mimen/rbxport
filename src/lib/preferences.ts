@@ -10,6 +10,7 @@
  * the same way: a hand-edited value, a value from a build that spelt a choice
  * differently, or nothing at all must each come back as a working set.
  */
+import { legacyAnalysisOrder } from "./analysisChoice";
 import { ANALYSIS_SLOTS, SLOTS } from "./queue";
 import { KEY_PRESETS, type KeyPreset } from "./keyPresets";
 import type { KeyChord } from "./shortcuts";
@@ -69,6 +70,8 @@ export function quantizeFraction(value: QuantizeBeat): number {
 export const BROWSE_SCALE_STEPS = 5;
 export const BROWSE_SCALES: readonly number[] = [0.8, 0.9, 1, 1.15, 1.3];
 export const BROWSE_SCALE_DEFAULT = 2;
+export const BROWSE_ICON_SIZES = [12, 16, 20, 24, 32] as const;
+const LEGACY_BROWSE_ICON_SIZES = [12, 12, 16, 24, 32] as const;
 
 export function browseScale(step: number): number {
   return BROWSE_SCALES[step] ?? 1;
@@ -114,6 +117,8 @@ export interface ViewPreferences {
   browseBold: boolean;
   /** Browse › Line Space, as a slider stop 0 to 4. */
   browseLineSpace: number;
+  /** Browse › Sidebar Icon Size, in CSS pixels. */
+  browseIconSize: (typeof BROWSE_ICON_SIZES)[number];
   /** Key display format: `Ebm` or `2A`. */
   keyDisplay: KeyDisplay;
   /** How the browser's Key column is ordered. */
@@ -151,9 +156,10 @@ export interface ViewPreferences {
   beatCount: BeatCount;
   /**
    * Display Type › Click on the waveform for PLAY and CUE. On, a click on
-   * the enlarged waveform moves the playhead there, sets the cue there when
-   * the deck is stopped, and plays; the window's switch is "Disable", so
-   * this is stored the way round the deck reads it.
+   * the enlarged waveform plays a stopped deck, and pauses a playing one
+   * and takes the playhead as its cue point; the head does not move for a
+   * click. The window's switch is "Disable", so this is stored the way
+   * round the deck reads it.
    */
   waveformClick: boolean;
 }
@@ -214,6 +220,8 @@ export interface AnalysisPreferences {
    * the Analysis Setting window's KEY box. On by default.
    */
   detectKey: boolean;
+  /** Preferred order across built-in and registered analysis stages. */
+  stageOrder?: string[];
 }
 
 /**
@@ -343,7 +351,7 @@ export interface Preferences {
   advanced: AdvancedPreferences;
   keyboard: KeyboardPreferences;
   usbExport: {
-    deleteUnlistedMusic: boolean; maximumCompatibility: boolean; conversionFormat: "wav" | "aiff" | "mp3";
+    xdjR1Support: boolean; deleteUnlistedMusic: boolean; maximumCompatibility: boolean; conversionFormat: "wav" | "aiff" | "mp3";
     /** After SYNC, compare every file on the stick with its source, not only what the sync changed. */
     verifyAllFiles: boolean;
     /**
@@ -373,6 +381,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     browseFontSize: BROWSE_SCALE_DEFAULT,
     browseBold: false,
     browseLineSpace: BROWSE_SCALE_DEFAULT,
+    browseIconSize: 16,
     keyDisplay: "classic",
     keySort: "alphabetical",
     overviewWaveform: "half",
@@ -407,6 +416,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     bpmRange: "70-180",
     writeKeyTag: false,
     detectKey: true,
+    stageOrder: [],
   },
   djSystem: {
     waveformColor: "3band",
@@ -421,7 +431,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     autoJoinLink: false,
     linkKeySort: "musical",
   },
-  usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
+  usbExport: { xdjR1Support: false, deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
     relocateFolders: [],
     relocateMusic: true,
@@ -544,7 +554,7 @@ export function sanitisePreferences(value: unknown): Preferences {
   const d = DEFAULT_PREFERENCES;
   return {
     rekordbox: { syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true) },
-    usbExport: { deleteUnlistedMusic: bool(usb.deleteUnlistedMusic, false), maximumCompatibility: bool(usb.maximumCompatibility, false), conversionFormat: oneOf(usb.conversionFormat, ["wav", "aiff", "mp3"] as const, "wav"), verifyAllFiles: bool(usb.verifyAllFiles, false), importButtonCues: bool(usb.importButtonCues, true), importButtonHistory: bool(usb.importButtonHistory, true), importButtonSettings: bool(usb.importButtonSettings, false), importButtonRatings: bool(usb.importButtonRatings, true) },
+    usbExport: { xdjR1Support: bool(usb.xdjR1Support, false), deleteUnlistedMusic: bool(usb.deleteUnlistedMusic, false), maximumCompatibility: bool(usb.maximumCompatibility, false), conversionFormat: oneOf(usb.conversionFormat, ["wav", "aiff", "mp3"] as const, "wav"), verifyAllFiles: bool(usb.verifyAllFiles, false), importButtonCues: bool(usb.importButtonCues, true), importButtonHistory: bool(usb.importButtonHistory, true), importButtonSettings: bool(usb.importButtonSettings, false), importButtonRatings: bool(usb.importButtonRatings, true) },
     view: {
       locale: oneOf(view.locale, LOCALES, d.view.locale),
       showBpmChanges: bool(view.showBpmChanges, d.view.showBpmChanges),
@@ -554,6 +564,9 @@ export function sanitisePreferences(value: unknown): Preferences {
       browseFontSize: step(view.browseFontSize, d.view.browseFontSize),
       browseBold: bool(view.browseBold, d.view.browseBold),
       browseLineSpace: step(view.browseLineSpace, d.view.browseLineSpace),
+      browseIconSize: BROWSE_ICON_SIZES.find((size) => size === view.browseIconSize)
+        ?? LEGACY_BROWSE_ICON_SIZES[step(view.browseIconSize, -1)]
+        ?? d.view.browseIconSize,
       keyDisplay: oneOf(view.keyDisplay, KEY_DISPLAYS, d.view.keyDisplay),
       keySort: oneOf(
         view.keySort,
@@ -590,6 +603,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       bpmRange: oneOf(analysis.bpmRange, BPM_RANGES, d.analysis.bpmRange),
       writeKeyTag: bool(analysis.writeKeyTag, d.analysis.writeKeyTag),
       detectKey: bool(analysis.detectKey, d.analysis.detectKey),
+      stageOrder: [...new Set(strings(analysis.stageOrder))],
     },
     djSystem: {
       waveformColor: oneOf(dj.waveformColor, WAVEFORM_COLORS, d.djSystem.waveformColor),
@@ -648,7 +662,10 @@ const KEY = PREFERENCES_KEY;
 
 /** Reads the stored preferences, falling back to the defaults on anything odd. */
 export function loadPreferences(): Preferences {
-  return storedPreferences() ?? DEFAULT_PREFERENCES;
+  const stored = storedPreferences();
+  if (stored) return stored;
+  const stageOrder = legacyAnalysisOrder();
+  return stageOrder.length ? { ...DEFAULT_PREFERENCES, analysis: { ...DEFAULT_PREFERENCES.analysis, stageOrder } } : DEFAULT_PREFERENCES;
 }
 
 /**
@@ -662,7 +679,13 @@ export function loadPreferences(): Preferences {
 export function storedPreferences(): Preferences | null {
   try {
     const raw = localStorage.getItem(KEY);
-    return raw === null ? null : sanitisePreferences(JSON.parse(raw));
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
+    const preferences = sanitisePreferences(parsed);
+    if (!Array.isArray(part<AnalysisPreferences>(part<Preferences>(parsed).analysis).stageOrder)) {
+      preferences.analysis.stageOrder = legacyAnalysisOrder();
+    }
+    return preferences;
   } catch {
     // A private window, cleared storage, or a browser that refuses it: the
     // caller's own set is a working window, so there is nothing to report.

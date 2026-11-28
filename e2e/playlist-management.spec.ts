@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expectPlaylistCaption } from "./helpers";
 
 /**
  * Managing playlists from the interface: made from the tree's menu, filled
@@ -123,7 +124,7 @@ test("a track dropped on a new playlist is in it, and its menu takes it out agai
   await expect(page.getByRole("contentinfo")).toContainText("Already in New playlist.");
 
   await made.click();
-  await expect(page.getByTestId("browser-title")).toHaveText("New playlist (1 Tracks)");
+  await expectPlaylistCaption(page, "New playlist (1 Tracks)");
   const only = rows(page).first();
   await expect(only.locator('[data-col="title"]')).toHaveText(title);
   // Numbered by its place in the playlist, not the collection.
@@ -176,7 +177,7 @@ test("a repeated input ID reports the one membership actually added", async ({ p
     .repeatedPlaylistDragInjected?.())).toBe(true);
   await expect(page.getByRole("contentinfo")).toContainText("Added 1 track to New playlist.");
   await made.click();
-  await expect(page.getByTestId("browser-title")).toHaveText("New playlist (1 Tracks)");
+  await expectPlaylistCaption(page, "New playlist (1 Tracks)");
   await expect(rows(page)).toHaveCount(1);
   await expect(rows(page).first().locator('[data-col="title"]')).toHaveText(title);
 });
@@ -225,7 +226,7 @@ test("dragging a selection drops every row in it, not just the one under the han
   await expect(page.getByRole("contentinfo")).not.toContainText("Selected:");
 
   await made.click();
-  await expect(page.getByTestId("browser-title")).toHaveText("New playlist (3 Tracks)");
+  await expectPlaylistCaption(page, "New playlist (3 Tracks)");
 });
 
 test("removing from an existing playlist shortens it by exactly the selection", async ({ page }) => {
@@ -723,6 +724,17 @@ test("the order cannot be dragged where the rows are not the playlist's own", as
   expect(await titles(page)).toEqual(before);
 });
 
+test("an intelligent playlist's rows have no order of their own to drag", async ({ page }) => {
+  await open(page);
+  await item(page, "Fresh 128s").click();
+  await expect(page.getByTestId("browser-title")).toContainText("Fresh 128s");
+  await expect(rows(page).first()).toBeVisible();
+  const before = await titles(page);
+  await dragRow(page, 0, 3);
+  await expect(page.getByRole("contentinfo")).not.toContainText("Playlist reordered.");
+  expect(await titles(page)).toEqual(before);
+});
+
 test("the collection has no order of its own to drag", async ({ page }) => {
   await open(page);
   await page.getByRole("treeitem", { name: /All Tracks/ }).click();
@@ -761,6 +773,44 @@ test("a playlist dragged down the tree takes the place it was dropped at", async
     .toBe(before.indexOf(target));
   // Nothing was lost: the same nodes, in a different order.
   expect([...(await treeNames(page))].sort()).toEqual([...before].sort());
+});
+
+test("an intelligent playlist can be dropped between playlists, not only at the end", async ({ page }) => {
+  await open(page);
+  const before = await treeNames(page);
+  const from = before.indexOf("Fresh 128s");
+  expect(from).toBeGreaterThan(0);
+  // Three siblings above it; the top edge of the first one is the place.
+  const target = before[from - 3]!;
+
+  const dst = item(page, target);
+  await item(page, "Fresh 128s").dragTo(dst, { targetPosition: { x: 40, y: 2 } });
+
+  await expect(page.getByRole("contentinfo")).toContainText("Moved Fresh 128s.");
+  await expect
+    .poll(async () => (await treeNames(page)).indexOf("Fresh 128s"))
+    .toBe(from - 3);
+
+  // And a playlist can be dropped below an intelligent one.
+  const after = await treeNames(page);
+  const smartAt = after.indexOf("Fresh 128s");
+  const last = after[smartAt + 3]!;
+  const smart = item(page, "Fresh 128s");
+  const box = await smart.boundingBox();
+  if (!box) throw new Error("the intelligent playlist is not on screen");
+  const source = (await item(page, last).boundingBox())!;
+  await page.mouse.move(source.x + 40, source.y + source.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(source.x + 48, source.y + source.height / 2);
+  // WebKit needs a second move at the destination to deliver dragover.
+  const dropPoint = { x: box.x + 40, y: box.y + box.height * 0.75 };
+  await page.mouse.move(dropPoint.x, dropPoint.y, { steps: 5 });
+  await page.mouse.move(dropPoint.x, dropPoint.y);
+  await expect(smart).toHaveAttribute("data-move", "below");
+  await page.mouse.up();
+  await expect
+    .poll(async () => (await treeNames(page)).indexOf(last))
+    .toBe(smartAt + 1);
 });
 
 test("a playlist dropped into a folder goes inside it", async ({ page }) => {

@@ -25,6 +25,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [Backups](user/backups.md): backup contents, storage, and restoration.
 - [Waveform scrubbing](user/waveform-scrubbing.md): drag behavior and its audio filter.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.
+- [Linux](user/linux.md): starting a library from scratch without rekordbox, importing, and exporting to a USB stick.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.
 - [FAQ](user/faq.md): what RBXport is for, and why DJ controllers are not registered or mapped.
 
@@ -40,9 +41,13 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [LINK behavior and hardware coverage](reference/link-testing.md): device dialects, behavior catalog, and physical checks.
 - [Analysis crate](../crates/rbl-analysis/README.md): algorithm reading path and evaluation tools.
 - [Waveform calibration](reference/waveform-analysis.md): measured overview behavior and its limits.
+- [Waveform hover destinations](reference/waveform-hover.md): independent seek feedback and unchanged detail-waveform gestures.
 - [Playback crate](../crates/rbl-deck/README.md): thread model, code map, and test workflow.
 - [Playback test fixtures](../crates/rbl-deck/tests/fixtures/README.md): generated audio and regeneration.
 - [Licensing](../LICENSING.md): bundled library terms.
+
+- [Device grid edits](reference/device-grid-edits.md): loaded-row identity,
+  USB publication guards, fixture coverage and remaining evidence limits.
 
 ## Internal material
 

@@ -62,11 +62,16 @@ jobs:
           "OPENSSL_SRC_PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
 
-      - name: Keep the Windows target directory short
+      - name: Give this job a short Windows target directory
+        id: target
         if: inputs.check_rust
         shell: pwsh
         run: |
-          "CARGO_TARGET_DIR=C:/rbl-target" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          # A fresh target avoids reusing another checkout's workspace binaries.
+          # This is shorter than C:/rbl-target, keeping OpenSSL below MAX_PATH.
+          $jobTarget = "C:/rb-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+          New-Item -ItemType Directory -Path $jobTarget -ErrorAction Stop | Out-Null
+          "CARGO_TARGET_DIR=$jobTarget" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
       - uses: dtolnay/rust-toolchain@stable
         if: inputs.check_rust
@@ -77,6 +82,50 @@ jobs:
         if: inputs.check_rust
         run: cargo check --workspace --all-targets
 
+      # Host path separators leak only when the export runs on Windows.
+      # Inspect both USB databases and analysis, using disposable files only.
+      - name: Portable export collision paths
+        if: inputs.check_rust
+        shell: pwsh
+        env:
+          RB_LITE_TEST: "1"
+        run: cargo test -p rbl-export --test safety collisions_and_unicode_names_keep_distinct_audio
+
+      - name: Windows reserved device names
+        if: inputs.check_rust
+        shell: pwsh
+        env:
+          RB_LITE_TEST: "1"
+        run: |
+          cargo test -p rbl-export --lib truncation_cannot_create_a_reserved_device_basename
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p rbl-export --test export truncated_reserved_components_export_with_safe_paths_and_stable_receipts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p rbl-export --lib console_device_names_are_escaped_without_matching_nearby_names
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p rbl-export --test export console_device_metadata_exports_with_safe_collision_paths_and_repeat
+
+      - name: Migrate historical Windows export paths
+        if: inputs.check_rust
+        shell: pwsh
+        env:
+          RB_LITE_TEST: "1"
+        run: cargo test -p rbl-export --test windows_path_migration
+
+      - name: Device discovery during publication
+        if: inputs.check_rust
+        shell: pwsh
+        env:
+          RB_LITE_TEST: "1"
+        run: cargo test -p rbl-devices --test inspect a_stick_being_written_is_reported_busy_without_waiting_for_the_export
+
+      - name: Device grid publication fixtures
+        if: inputs.check_rust
+        shell: pwsh
+        env:
+          RB_LITE_TEST: "1"
+        run: cargo test -p rbl-export --test device_grid_edits
+
       - name: Check silent updater task script
         if: inputs.check_rust
         shell: pwsh
@@ -86,7 +135,7 @@ jobs:
 
       # Backups write, flush and rename files, which Windows treats differently
       # from Unix (handle access rights, open-file locking). Run them natively.
-      - name: Backup tests
+      - name: Native backup, file-drop and system-date tests
         if: inputs.check_rust
         shell: pwsh
         env:
@@ -115,8 +164,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Embedding test manifest failed: $LASTEXITCODE" }
           Push-Location src-tauri
           try {
-            & $testExe[0].executable backup
-            if ($LASTEXITCODE -ne 0) { throw "Backup tests failed: $LASTEXITCODE" }
+            foreach ($filter in @('backup', 'file_drop', 'system_dates', 'commands::tests::database_')) {
+              & $testExe[0].executable $filter
+              if ($LASTEXITCODE -ne 0) { throw "$filter tests failed: $LASTEXITCODE" }
+            }
           } finally { Pop-Location }
 
       - uses: pnpm/action-setup@v4
@@ -134,3 +185,12 @@ jobs:
       - name: Check Windows desktop file paths
         if: inputs.check_file_drop
         run: pnpm exec vitest run src/ipc/file-drop.test.ts
+
+      - name: Remove this job's Windows target directory
+        if: always() && steps.target.outcome == 'success'
+        shell: pwsh
+        run: |
+          if ($env:CARGO_TARGET_DIR -notmatch '^C:/rb-[0-9a-f]{6}$') {
+            throw "Refusing to remove a target outside this job's short directory."
+          }
+          Remove-Item -LiteralPath $env:CARGO_TARGET_DIR -Recurse -Force -ErrorAction Stop

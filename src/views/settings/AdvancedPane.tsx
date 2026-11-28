@@ -290,7 +290,7 @@ export function AdvancedPane({ tab, summary }: {
  * library is. The list is the default drive when it holds a library, then
  * every connected drive holding `PIONEER/Master/master.db` (or
  * `.PIONEER/Master` on HFS), named by volume label (`C:BOOTCAMP` on
- * Windows), and it is greyed out while there is only one; choosing one asks
+ * Windows), and it is greyed out with only the current library; choosing one asks
  * "Are you sure you want to switch Master Database?" and switches
  * (`DetailDatabaseManagement::setup`, `comboBoxChanged`, `selectDrive`)
  * [OBS rekordbox 7.2.11, static analysis; Windows layout observed on
@@ -305,16 +305,32 @@ function DatabaseManagementSection({ readOnly }: { readOnly: boolean }) {
   const [switching, setSwitching] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
 
+  const scan = useRef(0);
   useEffect(() => {
     let live = true;
-    void getBackend()
-      .then((backend) => backend.databaseDrives())
-      .then((found) => { if (live) setDrives(found); })
-      .catch(() => { if (live) setDrives([]); });
-    return () => { live = false; };
+    let stop: (() => void) | undefined;
+    void getBackend().then((backend) => {
+      if (!live) return;
+      const refresh = () => {
+        if (!live) return;
+        const request = ++scan.current;
+        void backend.databaseDrives()
+          .then((found) => { if (live && request === scan.current) setDrives(found); })
+          .catch(() => { if (live && request === scan.current) setDrives([]); });
+      };
+      const stopDevices = backend.onDevicesChanged(refresh);
+      // Library discovery can see network mounts that the device watcher skips.
+      window.addEventListener("focus", refresh);
+      stop = () => {
+        window.removeEventListener("focus", refresh);
+        stopDevices();
+      };
+      refresh();
+    }).catch(() => {});
+    return () => { live = false; stop?.(); };
   }, []);
 
-  const current = drives.find((drive) => drive.current)?.masterDb ?? drives[0]?.masterDb ?? "";
+  const current = drives.find((drive) => drive.current)?.masterDb ?? "";
   const choose = async (masterDb: string) => {
     if (masterDb === current) return;
     const backend = await getBackend();
@@ -327,6 +343,8 @@ function DatabaseManagementSection({ readOnly }: { readOnly: boolean }) {
     setFailed(null);
     try {
       await backend.switchLibrary(masterDb);
+      // A scan begun before the switch must not restore its old current flag.
+      scan.current++;
       setDrives((all) => all.map((drive) => ({ ...drive, current: drive.masterDb === masterDb })));
     } catch {
       // rekordbox says only this; the reason is in the log.
@@ -343,9 +361,9 @@ function DatabaseManagementSection({ readOnly }: { readOnly: boolean }) {
         label="Select a drive"
         nested
         value={current}
-        choices={drives.map((drive) => ({ value: drive.masterDb, label: drive.name }))}
+        choices={[...(!current ? [{ value: "", label: t("Select a drive") }] : []), ...drives.map((drive) => ({ value: drive.masterDb, label: drive.name }))]}
         preserveChoiceLabels
-        disabled={readOnly || switching || drives.length < 2}
+        disabled={readOnly || switching || drives.every((drive) => drive.current)}
         onChange={(masterDb) => { void choose(masterDb); }}
       />
       {failed ? <Note failed>{failed}</Note> : null}

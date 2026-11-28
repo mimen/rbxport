@@ -28,6 +28,26 @@ type Labels = HashMap<String, String>;
 /// Menu item ids and whether each is live.
 type Enabled = HashMap<String, bool>;
 
+#[derive(Clone, serde::Deserialize)]
+pub struct MenuTarget {
+    id: String,
+    name: String,
+}
+type Targets = HashMap<String, Vec<MenuTarget>>;
+const DYNAMIC_MENUS: [&str; 3] = ["add-to-playlist", "export-track", "export-playlist"];
+
+fn saved_targets() -> &'static RwLock<Targets> {
+    static TARGETS: OnceLock<RwLock<Targets>> = OnceLock::new();
+    TARGETS.get_or_init(|| RwLock::new(Targets::new()))
+}
+
+fn target_rows(id: &str) -> Vec<MenuTarget> {
+    saved_targets().read().ok().and_then(|targets| targets.get(id).cloned()).unwrap_or_default()
+}
+
+fn target_id(menu: &str, target: &str) -> String { format!("{menu}:{target}") }
+
+
 fn saved_labels() -> &'static RwLock<Labels> {
     static LABELS: OnceLock<RwLock<Labels>> = OnceLock::new();
     LABELS.get_or_init(|| RwLock::new(Labels::new()))
@@ -39,6 +59,18 @@ fn label(labels: &Labels, key: &str) -> String {
         .get(key)
         .filter(|text| !text.is_empty())
         .map_or_else(|| key.to_owned(), Clone::clone)
+}
+
+/// Keep action suffixes structured so a rebuilt menu can localize Undo/Redo.
+fn saved_history() -> &'static RwLock<[Option<String>; 2]> {
+    static HISTORY: OnceLock<RwLock<[Option<String>; 2]>> = OnceLock::new();
+    HISTORY.get_or_init(|| RwLock::new([None, None]))
+}
+
+fn history_label(labels: &Labels, key: &str, index: usize) -> String {
+    let title = label(labels, key);
+    saved_history().read().ok().and_then(|history| history[index].clone())
+        .map_or_else(|| title.clone(), |action| format!("{title} {action}"))
 }
 
 fn current_label(key: &str) -> String {
@@ -65,6 +97,9 @@ pub fn set_history_menu<R: Runtime>(
     undo: Option<String>,
     redo: Option<String>,
 ) -> Result<(), String> {
+    if let Ok(mut history) = saved_history().write() {
+        *history = [undo.clone(), redo.clone()];
+    }
     let Some(menu) = app.menu() else {
         return Ok(());
     };
@@ -120,15 +155,35 @@ pub fn about_metadata_for_platform<R: Runtime>(
 }
 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    build_with_labels(app, &Labels::new())
+    build_with_labels(app, &Labels::new(), false)
 }
 
-fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::Result<Menu<R>> {
+/// Menu clicks remain available while Performance 1 owns these five keys.
+const DECK_MENU_KEYS: [(&str, &str); 5] = [
+    ("import", "CmdOrCtrl+O"),
+    ("layout-one", "CmdOrCtrl+7"),
+    ("layout-two", "CmdOrCtrl+8"),
+    ("layout-simple", "CmdOrCtrl+9"),
+    ("layout-browser", "CmdOrCtrl+0"),
+];
+
+fn deck_menu_accelerator(id: &str, performance1: bool) -> Option<&'static str> {
+    if performance1 { return None; }
+    DECK_MENU_KEYS.iter().find_map(|&(item, key)| (item == id).then_some(key))
+}
+
+fn deck_menu_item(builder: MenuItemBuilder, id: &str, performance1: bool) -> MenuItemBuilder {
+    match deck_menu_accelerator(id, performance1) {
+        Some(key) => builder.accelerator(key),
+        None => builder,
+    }
+}
+
+fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels, performance1: bool) -> tauri::Result<Menu<R>> {
     let settings = MenuItemBuilder::with_id("settings", label(labels, "Settings…"))
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
-    let import = MenuItemBuilder::with_id("import", label(labels, "Import"))
-        .accelerator("CmdOrCtrl+O")
+    let import = deck_menu_item(MenuItemBuilder::with_id("import", label(labels, "Import")), "import", performance1)
         .build(app)?;
     // The folder counterpart of Import: one dialog picks a folder and every
     // audio file under it, recursively, is added. ⇧⌘O sits beside ⌘O.
@@ -238,23 +293,19 @@ fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::
         .separator()
         // The layout switch, on the keys rekordbox's Export preset gives it.
         .item(
-            &MenuItemBuilder::with_id("layout-one", label(labels, "1 Player"))
-                .accelerator("CmdOrCtrl+7")
+            &deck_menu_item(MenuItemBuilder::with_id("layout-one", label(labels, "1 Player")), "layout-one", performance1)
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("layout-two", label(labels, "2 Players"))
-                .accelerator("CmdOrCtrl+8")
+            &deck_menu_item(MenuItemBuilder::with_id("layout-two", label(labels, "2 Players")), "layout-two", performance1)
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("layout-simple", label(labels, "Simple Player"))
-                .accelerator("CmdOrCtrl+9")
+            &deck_menu_item(MenuItemBuilder::with_id("layout-simple", label(labels, "Simple Player")), "layout-simple", performance1)
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("layout-browser", label(labels, "Full Browser"))
-                .accelerator("CmdOrCtrl+0")
+            &deck_menu_item(MenuItemBuilder::with_id("layout-browser", label(labels, "Full Browser")), "layout-browser", performance1)
                 .build(app)?,
         )
         .build()?;
@@ -266,12 +317,12 @@ fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::
     // items stay predefined so macOS forwards them to the webview's fields.
     let edit = SubmenuBuilder::with_id(app, "edit", label(labels, "Edit"))
         .item(
-            &MenuItemBuilder::with_id("undo", label(labels, "Undo"))
+            &MenuItemBuilder::with_id("undo", history_label(labels, "Undo", 0))
                 .accelerator("CmdOrCtrl+Z")
                 .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("redo", label(labels, "Redo"))
+            &MenuItemBuilder::with_id("redo", history_label(labels, "Redo", 1))
                 .accelerator("CmdOrCtrl+Shift+Z")
                 .build(app)?,
         )
@@ -307,6 +358,8 @@ enum Row {
     /// An item: its id, which is also what the click sends, and its label key.
     Item(&'static str, &'static str),
     Separator,
+    /// Destinations supplied by the focused list/tree.
+    Dynamic(&'static str, &'static str),
     /// A submenu: its id, its label key and its rows.
     Sub(&'static str, &'static str, &'static [Row]),
 }
@@ -314,8 +367,7 @@ enum Row {
 /// rekordbox's Track menu, in its order and with its separators, holding
 /// only what rbxport has [OBS static: `MainComponent::getMenuForIndex`
 /// @0x100964638, rekordbox 7.2.19 macOS; OBS: the Windows menu bar, issue
-/// #513]. Left out: Add To Playlist and Export Track (lists of playlists and
-/// sticks, not yet here), Cloud Library Sync and Show in Spotify.
+/// #513]. Cloud Library Sync and Show in Spotify remain excluded.
 ///
 /// The items carry no key: rekordbox's Export key map binds none of them
 /// (`Analyze Track`'s shift + command + A is the browser's own key, kept
@@ -334,7 +386,11 @@ const TRACK_MENU: &[Row] = &[
         ],
     ),
     Row::Separator,
+    Row::Dynamic("add-to-playlist", "Add To Playlist"),
+    Row::Separator,
     Row::Item("reload-tag", "Reload Tag"),
+    Row::Separator,
+    Row::Dynamic("export-track", "Export Track"),
     Row::Separator,
     Row::Item("remove-from-collection", "Remove from Collection"),
     Row::Separator,
@@ -346,9 +402,12 @@ const TRACK_MENU: &[Row] = &[
 /// rekordbox's Playlist menu, in its order, holding only what rbxport has
 /// [OBS static: `getMenuForIndex` @0x100966490-@0x100966988, rekordbox
 /// 7.2.19 macOS; OBS: the Windows menu bar, issue #513]. Left out: Batch
-/// Auto Upload setting, Import Playlist, Copy to Playlists category, Playlist
+/// Auto Upload setting, Copy to Playlists category, Playlist
 /// display setting and the sharing items.
 const PLAYLIST_MENU: &[Row] = &[
+    Row::Dynamic("export-playlist", "Export Playlist"),
+    Row::Item("import-playlist", "Import Playlist"),
+    Row::Separator,
     Row::Item("create-playlist", "Create New Playlist"),
     Row::Item(
         "create-intelligent-playlist",
@@ -405,6 +464,13 @@ fn add_rows<'a, R: Runtime>(
                     .enabled(is_enabled(id))
                     .build(app)?,
             ),
+            Row::Dynamic(id, key) => {
+                let mut sub = SubmenuBuilder::with_id(app, id, label(labels, key)).enabled(is_enabled(id));
+                for target in target_rows(id) {
+                    sub = sub.item(&MenuItemBuilder::with_id(target_id(id, &target.id), target.name).build(app)?);
+                }
+                menu.item(&sub.build()?)
+            }
             Row::Sub(id, key, items) => {
                 let sub =
                     SubmenuBuilder::with_id(app, id, label(labels, key)).enabled(is_enabled(id));
@@ -485,14 +551,49 @@ fn apply_enabled<R: Runtime>(kinds: Vec<MenuItemKind<R>>, items: &Enabled) -> Re
     Ok(())
 }
 
+/// Replace destination rows without rebuilding Edit/Undo or platform menu state.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri extractors are owned")]
+pub fn set_menu_targets<R: Runtime>(app: AppHandle<R>, targets: Targets) -> Result<(), String> {
+    if targets.keys().any(|id| !DYNAMIC_MENUS.contains(&id.as_str())) {
+        return Err("Unknown destination menu".to_owned());
+    }
+    if let Ok(mut saved) = saved_targets().write() { *saved = targets; }
+    if let Some(menu) = app.menu() {
+        apply_targets(&app, menu.items().map_err(|e| e.to_string())?)?;
+    }
+    Ok(())
+}
+
+fn apply_targets<R: Runtime>(app: &AppHandle<R>, items: Vec<MenuItemKind<R>>) -> Result<(), String> {
+    for item in items {
+        let MenuItemKind::Submenu(sub) = item else { continue };
+        let id = sub.id().0.as_str();
+        if DYNAMIC_MENUS.contains(&id) {
+            for old in sub.items().map_err(|e| e.to_string())? { sub.remove(&old).map_err(|e| e.to_string())?; }
+            for target in target_rows(id) {
+                let item = MenuItemBuilder::with_id(target_id(id, &target.id), target.name).build(app).map_err(|e| e.to_string())?;
+                sub.append(&item).map_err(|e| e.to_string())?;
+            }
+        } else {
+            apply_targets(app, sub.items().map_err(|e| e.to_string())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rebuilds the native menu from the same translated labels as the web UI.
 #[tauri::command]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "Tauri's AppHandle extractor is injected by value"
 )]
-pub fn set_menu_labels<R: Runtime>(app: AppHandle<R>, labels: Labels) -> Result<(), String> {
-    let menu = build_with_labels(&app, &labels).map_err(|error| error.to_string())?;
+pub fn set_menu_labels<R: Runtime>(app: AppHandle<R>, labels: Labels, performance1: bool) -> Result<(), String> {
+    // muda 0.19.3 leaves the native macOS key equivalent installed when
+    // set_accelerator(None) is called. Construct fresh items on every update.
+    let menu = build_with_labels(&app, &labels, performance1).map_err(|error| error.to_string())?;
+    let enabled = saved_enabled().read().map(|saved| saved.clone()).unwrap_or_default();
+    apply_enabled(menu.items().map_err(|error| error.to_string())?, &enabled)?;
     app.set_menu(menu).map_err(|error| error.to_string())?;
     if let Ok(mut saved) = saved_labels().write() {
         *saved = labels;
@@ -519,10 +620,24 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 mod tests {
     use super::{Row, PLAYLIST_MENU, TRACK_MENU};
 
+    #[test]
+    fn performance_menu_keys_preserve_items_and_restore_both_platform_modifiers() {
+        for (id, key) in [
+            ("import", "CmdOrCtrl+O"), ("layout-one", "CmdOrCtrl+7"),
+            ("layout-two", "CmdOrCtrl+8"), ("layout-simple", "CmdOrCtrl+9"),
+            ("layout-browser", "CmdOrCtrl+0"),
+        ] {
+            assert_eq!(super::deck_menu_accelerator(id, true), None);
+            assert_eq!(super::deck_menu_accelerator(id, false), Some(key));
+        }
+        assert_eq!(super::DECK_MENU_KEYS.len(), 5);
+        assert!(!super::DECK_MENU_KEYS.iter().any(|&(id, _)| ["settings", "info", "sub", "undo", "redo", "import-folder"].contains(&id)));
+    }
+
     fn ids(rows: &[Row]) -> Vec<&'static str> {
         rows.iter()
             .flat_map(|row| match *row {
-                Row::Item(id, _) => vec![id],
+                Row::Item(id, _) | Row::Dynamic(id, _) => vec![id],
                 Row::Separator => vec!["-"],
                 Row::Sub(id, _, items) => {
                     let mut all = vec![id];
@@ -546,7 +661,11 @@ mod tests {
                 "analysis-lock-on",
                 "analysis-lock-off",
                 "-",
+                "add-to-playlist",
+                "-",
                 "reload-tag",
+                "-",
+                "export-track",
                 "-",
                 "remove-from-collection",
                 "-",
@@ -562,6 +681,9 @@ mod tests {
         assert_eq!(
             ids(PLAYLIST_MENU),
             [
+                "export-playlist",
+                "import-playlist",
+                "-",
                 "create-playlist",
                 "create-intelligent-playlist",
                 "create-folder",

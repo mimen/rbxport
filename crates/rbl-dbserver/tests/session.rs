@@ -135,6 +135,10 @@ impl Catalog for Small {
                 id: TRACK,
                 position: 0x55,
             }],
+            Query::Tracks {
+                scope: TrackScope::Track(id),
+                ..
+            } if *id != TRACK => vec![],
             Query::Tracks { .. } => vec![Row::Track {
                 id: TRACK,
                 position: 0,
@@ -286,6 +290,53 @@ fn numbers(kind: u16, tx: u32, args: &[u32]) -> Message {
         kind,
         args.iter().map(|&n| Argument::Number(n)).collect(),
     )
+}
+
+#[test]
+fn large_library_and_playlist_menus_keep_counts_and_page_ids_past_65535() {
+    struct Large(u32);
+    impl Catalog for Large {
+        fn list(&self, query: &Query) -> Vec<Row> {
+            match query {
+                Query::Tracks { .. } => (1..=self.0).map(|id| Row::Track { id, position: id }).collect(),
+                _ => Vec::new(),
+            }
+        }
+        fn track_row(&self, id: u32, _: Option<TrackColumn>) -> Option<TrackRow> {
+            (1..=self.0).contains(&id).then(|| {
+                let mut row = the_track();
+                row.id = id;
+                row.title = format!("Boundary track {id}");
+                row
+            })
+        }
+        fn track(&self, _: u32) -> Option<TrackDetails> { None }
+        fn artwork(&self, _: u32, _: ArtworkSize) -> Option<Vec<u8>> { None }
+        fn analysis(&self, _: u32, _: &Analysis) -> Option<Vec<u8>> { None }
+    }
+    for count in [65_535, 65_536, 171_717] {
+        let mut session = CatalogHandler::new(Arc::new(Large(count))).open();
+        session.handle(&setup_request(1));
+        for (kind, args) in [
+            (kind::TRACK_MENU, vec![CTX, 0]),
+            (kind::PLAYLIST_MENU, vec![CTX, 0, 1, 0]),
+        ] {
+            let header = session.handle(&numbers(kind, 2, &args));
+            assert_eq!(header.len(), 1);
+            assert_eq!(header[0].kind, kind::MENU_HEADER);
+            assert_eq!(header[0].arguments[1], Argument::Number(count));
+            assert!(header[0].encode().ends_with(&count.to_be_bytes()));
+            for offset in [65_534.min(count - 2), count - 2] {
+                let page = session.handle(&numbers(kind::RENDER, 3, &[CTX, offset, 2, 0, count, 0xc, 1, 0]));
+                assert_eq!(page.len(), 4, "header, two rows and footer");
+                assert_eq!(page[0].kind, kind::RENDER_HEADER);
+                assert_eq!(page[0].arguments[1], Argument::Number(offset));
+                assert_eq!(page[1].arguments[1], Argument::Number(offset + 1));
+                assert_eq!(page[2].arguments[1], Argument::Number(offset + 2));
+                assert_eq!(page[3].kind, kind::MENU_FOOTER);
+            }
+        }
+    }
 }
 
 /// Asks for a menu and renders all of it; returns the items.
@@ -1788,6 +1839,57 @@ fn rx3_content_tracks_is_the_sorted_all_tracks_alias() {
     assert_eq!(content, regular);
 }
 
+/// XDJ-RX3 1.20 loading a search result: `1300` search, then `1200`
+/// `[context, 0, id]` and a one-row render at offset 0, whose row it loads.
+#[test]
+fn rx3_content_tracks_with_an_id_lists_just_that_track() {
+    let mut s = session();
+    let search = Message::new(
+        2,
+        kind::SEARCH,
+        vec![
+            Argument::Number(CTX),
+            Argument::Number(0),
+            Argument::Number(8),
+            Argument::String("AT YOUR".into()),
+            Argument::Number(0),
+        ],
+    );
+    assert_eq!(s.handle(&search)[0].arguments[1], Argument::Number(1));
+    let (count, items) = browse(&mut s, kind::CONTENT_TRACKS, &[CTX, 0, TRACK]);
+    assert_eq!(count, 1);
+    assert_eq!(items[0].arguments[1], Argument::Number(TRACK));
+    // [ASSUME] An id the library lacks lists nothing rather than falling
+    // back to every track, so the player never loads a track not picked.
+    assert_eq!(
+        browse(&mut s, kind::CONTENT_TRACKS, &[CTX, 0, TRACK + 1]).0,
+        0
+    );
+}
+
+#[test]
+fn rx3_content_track_by_id_is_not_dropped_by_the_track_filter() {
+    let mut s = session();
+    // A BPM range excluding the fixture, then filtering on.
+    let mut bytes = vec![1, 6, 2, 0];
+    bytes.extend_from_slice(&12000_u32.to_le_bytes());
+    bytes.extend_from_slice(&13000_u32.to_le_bytes());
+    s.handle(&Message::new(
+        2,
+        0x3207,
+        vec![
+            Argument::Number(CTX),
+            Argument::Number(6),
+            Argument::Number(0),
+            Argument::Number(12),
+            Argument::Blob(bytes),
+        ],
+    ));
+    s.handle(&numbers(0x3007, 3, &[CTX, 1]));
+    assert_eq!(browse(&mut s, kind::CONTENT_TRACKS, &[CTX, 0]).0, 0);
+    assert_eq!(browse(&mut s, kind::CONTENT_TRACKS, &[CTX, 0, TRACK]).0, 1);
+}
+
 #[test]
 fn grid_offset_writes_do_not_claim_success_without_persistence() {
     let mut s = session();
@@ -2315,4 +2417,35 @@ fn direct_database_socket_closes_unready_and_uses_negotiated_setup_identity() {
         }
     }
     bound.shutdown();
+}
+
+#[test]
+fn track_info_renders_the_catalog_file_type_in_the_existing_reply_envelope() {
+    struct FileTypeCatalog(u32);
+    impl Catalog for FileTypeCatalog {
+        fn list(&self, _: &Query) -> Vec<Row> { Vec::new() }
+        fn artwork(&self, _: u32, _: ArtworkSize) -> Option<Vec<u8>> { None }
+        fn analysis(&self, _: u32, _: &Analysis) -> Option<Vec<u8>> { None }
+        fn track_row(&self, id: u32, column: Option<TrackColumn>) -> Option<TrackRow> {
+            Small(false).track_row(id, column)
+        }
+        fn track(&self, id: u32) -> Option<TrackDetails> {
+            Small(false).track(id).map(|mut track| { track.file_type = self.0; track })
+        }
+    }
+    for (file_type, expected_type) in [(0, 1), (1, 1), (4, 4), (5, 5), (11, 11), (12, 12)] {
+        let mut session = CatalogHandler::new(Arc::new(FileTypeCatalog(file_type))).open();
+        session.handle(&setup_request(1));
+        let (count, rows) = browse(&mut session, kind::TRACK_INFO, &[0x0108_0301, TRACK]);
+        assert_eq!(count, 7);
+        let expected = Message::new(0x101, kind::MENU_ITEM, vec![
+            Argument::Number(1), Argument::Number(expected_type), Argument::Number(2), Argument::String(String::new()),
+            Argument::Number(2), Argument::String(String::new()), Argument::Number(0x2304), Argument::Number(0),
+            Argument::Number(0), Argument::Number(0), Argument::Number(0x100), Argument::Number(0x14),
+            Argument::Number(0x1814_5d65), Argument::Number(4), Argument::String("D".into()), Argument::Number(0x1e80),
+        ]);
+        assert_eq!(rows[0].encode(), expected.encode(), "file type {file_type}");
+        let (missing, rows) = browse(&mut session, kind::TRACK_INFO, &[0x0108_0301, TRACK + 1]);
+        assert_eq!((missing, rows.len()), (0, 0));
+    }
 }

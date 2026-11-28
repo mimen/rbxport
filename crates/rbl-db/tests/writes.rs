@@ -26,6 +26,11 @@ fn fixture_with(shape: Shape) -> Fixture {
     Fixture { _dir: dir, writer }
 }
 
+fn local_import_folder(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) { raw.replace('\\', "/") } else { raw.into_owned() }
+}
+
 fn fixture() -> Fixture {
     fixture_with(Shape::default())
 }
@@ -1243,7 +1248,7 @@ fn a_track_can_be_pointed_at_a_moved_file() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(folder, moved.to_string_lossy());
+    assert_eq!(folder, local_import_folder(&moved));
     assert_eq!(name, "track000.mp3", "manual Relocate leaves rekordbox's stored filename intact");
 }
 
@@ -1370,7 +1375,8 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
                 let before = link(&f, &track_id(0));
                 let (_, edit) = f.writer.relocate_manual_with_undo(&[(track_id(0), chosen.clone())]).unwrap();
                 let after = link(&f, &track_id(0));
-                assert_eq!(after.0.as_deref(), Some(chosen.to_string_lossy().as_ref()));
+                let expected = if mapped_drive { chosen.to_string_lossy().into_owned() } else { local_import_folder(&chosen) };
+                assert_eq!(after.0.as_deref(), Some(expected.as_str()));
                 assert_eq!(after.1, before.1, "same={same_name}, usn={source_usn}, mapped={mapped_drive}");
                 assert_eq!(after.2.as_deref(), Some(rbl_db::file_id::column(&chosen).as_str()));
                 let state: (i64, i64, i64) = f.conn().query_row(
@@ -1933,7 +1939,7 @@ fn an_import_carries_what_rekordbox_needs_to_open_the_file() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
         )
         .unwrap();
-    assert_eq!(folder, path.to_string_lossy());
+    assert_eq!(folder, local_import_folder(&path));
     assert_eq!((file_type, depth), (11, 16), "a 16-bit wav");
     assert_eq!(stock.len(), 10, "{stock}");
     assert_eq!(stock, created);
@@ -1986,7 +1992,7 @@ fn an_import_records_where_the_file_is_and_how_long_it_runs() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(folder, path.to_string_lossy());
+    assert_eq!(folder, local_import_folder(&path));
     assert_eq!(name, "Track.wav");
     assert_eq!(length, 3);
 }
@@ -2460,12 +2466,12 @@ fn a_rekordbox_xml_document_is_imported_with_its_playlists_and_cues() {
 
     let (rating, comment): (i64, String) = f
         .conn()
-        .query_row("SELECT Rating, Commnt FROM djmdContent WHERE FolderPath = ?1", [one.to_string_lossy()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT Rating, Commnt FROM djmdContent WHERE FolderPath = ?1", [local_import_folder(&one)], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     assert_eq!((rating, comment.as_str()), (3, "hi"));
     let kinds: Vec<(i64, i64, i64)> = {
         let mut stmt = f.conn().prepare("SELECT Kind, InMsec, OutMsec FROM djmdCue WHERE ContentID = (SELECT ID FROM djmdContent WHERE FolderPath = ?1) AND rb_local_deleted = 0 ORDER BY InMsec").unwrap();
-        stmt.query_map([one.to_string_lossy()], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(-1)))).unwrap().map(|r| r.unwrap()).collect()
+        stmt.query_map([local_import_folder(&one)], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.unwrap_or(-1)))).unwrap().map(|r| r.unwrap()).collect()
     };
     assert_eq!(kinds, vec![(1, 250, -1), (3, 500, 1000), (0, 1500, -1)]);
     let folder: String = f.one("SELECT ID FROM djmdPlaylist WHERE Name = 'Sets' AND Attribute = 1", &[]);
@@ -2564,8 +2570,8 @@ fn importing_the_same_rekordbox_xml_twice_doubles_nothing() {
             .unwrap();
         stmt.query_map([playlist], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
-    assert_eq!(members(&f, &same[0]), vec![one.to_string_lossy().into_owned()]);
-    assert_eq!(members(&f, &same[1]), vec![two.to_string_lossy().into_owned()]);
+    assert_eq!(members(&f, &same[0]), vec![local_import_folder(&one)]);
+    assert_eq!(members(&f, &same[1]), vec![local_import_folder(&two)]);
 
     // A newer export of the same collection with a track added to a playlist
     // replaces that playlist with the document's three tracks, and nothing
@@ -2577,9 +2583,9 @@ fn importing_the_same_rekordbox_xml_twice_doubles_nothing() {
     assert_eq!(
         members(&f, &warm_up),
         vec![
-            one.to_string_lossy().into_owned(),
-            two.to_string_lossy().into_owned(),
-            three.to_string_lossy().into_owned()
+            local_import_folder(&one),
+            local_import_folder(&two),
+            local_import_folder(&three)
         ],
     );
     assert_eq!(f.track_numbers(&warm_up), vec![1, 2, 3]);
@@ -2655,7 +2661,7 @@ fn reimporting_an_xml_replaces_the_same_named_playlist_with_the_documents() {
     let current: String = f.one("SELECT ID FROM djmdPlaylist WHERE rb_local_deleted = 0 AND Name = 'Warm up'", &[]);
     assert_eq!(current, warm_up, "the playlist is replaced where it stands, not doubled");
     let titles = members(&f, &warm_up);
-    let title_of = |p: &std::path::Path| f.one::<String>("SELECT Title FROM djmdContent WHERE FolderPath = ?1 AND rb_local_deleted = 0", &[&p.to_string_lossy().into_owned()]);
+    let title_of = |p: &std::path::Path| f.one::<String>("SELECT Title FROM djmdContent WHERE FolderPath = ?1 AND rb_local_deleted = 0", &[&local_import_folder(p)]);
     assert_eq!(titles, vec![title_of(&paths[2]), title_of(&paths[0])]);
     assert_eq!(f.track_numbers(&warm_up), vec![1, 2]);
     assert_eq!(members(&f, &own).len(), 1, "a list the document does not name is left alone");
@@ -3774,6 +3780,44 @@ fn key_of(f: &Fixture, id: &str) -> Option<String> {
 }
 
 #[test]
+fn mp3_release_date_is_saved_on_import_and_reload() {
+    use lofty::config::WriteOptions;
+    use lofty::id3::v2::Id3v2Tag;
+    use lofty::prelude::{ItemKey, TagExt};
+
+    let audio = tempfile::tempdir().unwrap();
+    let path = audio.path().join("release-date.mp3");
+    tagged_mp3(&path, &[
+        (ItemKey::ReleaseDate, "2024-03-15T09:30:00"),
+        (ItemKey::RecordingDate, "2023-02-01"),
+    ]);
+    let mut f = fixture();
+    let id = f.writer.import_file(&path).unwrap();
+    let date = |f: &Fixture| f.one::<String>("SELECT ReleaseDate FROM djmdContent WHERE ID = ?1", &[&id]);
+    assert_eq!(date(&f), "2024-03-15");
+    assert_eq!(f.one::<i64>("SELECT ReleaseYear FROM djmdContent WHERE ID = ?1", &[&id]), 2023);
+
+    let mut tag = Id3v2Tag::default();
+    tag.insert_user_text("RELEASEDATE".to_owned(), "2025-06-01".to_owned());
+    tag.save_to_path(&path, WriteOptions::default()).unwrap();
+    let (_, edits) = f.writer.reload_tags_with_undo(&id).unwrap();
+    assert_eq!(date(&f), "2025-06-01");
+    assert_eq!(f.one::<i64>("SELECT ReleaseYear FROM djmdContent WHERE ID = ?1", &[&id]), 2025);
+    for edit in edits.iter().rev() {
+        f.writer.undo_track_edit(edit).unwrap();
+    }
+    assert_eq!(date(&f), "2024-03-15");
+    for edit in &edits {
+        f.writer.redo_track_edit(edit).unwrap();
+    }
+    assert_eq!(date(&f), "2025-06-01");
+
+    tagged_mp3(&path, &[(ItemKey::ReleaseDate, "2025")]);
+    f.writer.reload_tags_with_undo(&id).unwrap();
+    assert_eq!(date(&f), "2025-06-01");
+}
+
+#[test]
 fn an_imported_files_key_tag_points_the_track_at_a_key_row() {
     use lofty::prelude::ItemKey;
 
@@ -3871,6 +3915,71 @@ fn reload_tag_records_each_column_it_changed_with_its_exact_ids() {
 }
 
 #[test]
+fn batch_import_and_reload_save_extended_mp3_tags() {
+    use lofty::prelude::ItemKey;
+    use rbl_db::write::ImportOutcome;
+
+    let audio = tempfile::tempdir().unwrap();
+    let first = audio.path().join("first.mp3");
+    let second = audio.path().join("second.mp3");
+    let tags = [
+        (ItemKey::AlbumTitle, "Shared Title"),
+        (ItemKey::AlbumArtist, "First Album Artist"),
+        (ItemKey::Composer, "Composer"),
+        (ItemKey::Remixer, "Remixer"),
+        (ItemKey::OriginalArtist, "Original Artist"),
+        (ItemKey::Lyricist, "Lyricist"),
+        (ItemKey::TrackSubtitle, "Extended Mix"),
+        (ItemKey::Isrc, "USAAA2600001"),
+        (ItemKey::DiscNumber, "2/3"),
+        (ItemKey::ReleaseDate, "2026-07-18"),
+    ];
+    tagged_mp3(&first, &tags);
+    tagged_mp3(&second, &tags);
+    let mut f = fixture();
+    let outcomes = f.writer.import_files(&[first.clone(), second]).unwrap();
+    let [ImportOutcome::Added(first_id), ImportOutcome::Added(second_id)] = outcomes.as_slice() else {
+        panic!("expected two imports: {outcomes:?}");
+    };
+    let details = |f: &Fixture, id: &str| f.writer.library().track_details(id).unwrap().unwrap();
+    let before = details(&f, first_id);
+    assert_eq!(before.album_artist, "First Album Artist");
+    assert_eq!(before.album_id, details(&f, second_id).album_id);
+    assert_eq!(before.composer, "Composer");
+    assert_eq!(before.remixer, "Remixer");
+    assert_eq!(before.original_artist, "Original Artist");
+    assert_eq!(before.lyricist, "Lyricist");
+    assert_eq!(before.mix_name, "Extended Mix");
+    assert_eq!(before.disc_number, 2);
+    assert_eq!(before.year, 2026);
+    assert_eq!(before.release_date, "2026-07-18");
+    let isrc = |f: &Fixture| f.one::<String>("SELECT ISRC FROM djmdContent WHERE ID = ?1", &[first_id]);
+    assert_eq!(isrc(&f), "USAAA2600001");
+
+    tagged_mp3(&first, &[
+        (ItemKey::AlbumArtist, "Second Album Artist"),
+        (ItemKey::Composer, "New Composer"),
+        (ItemKey::DiscNumber, "3"),
+        (ItemKey::Isrc, "USAAA2600002"),
+    ]);
+    let (_, edits) = f.writer.reload_tags_with_undo(first_id).unwrap();
+    let after = details(&f, first_id);
+    assert_eq!(after.album, "Shared Title");
+    assert_eq!(after.album_artist, "Second Album Artist");
+    assert_eq!(after.composer, "New Composer");
+    assert_eq!(after.disc_number, 3);
+    assert_eq!(after.mix_name, before.mix_name);
+    assert_eq!(after.release_date, before.release_date);
+    assert_eq!(isrc(&f), "USAAA2600002");
+    assert_eq!(details(&f, second_id).album_artist, "First Album Artist");
+    for edit in edits.iter().rev() {
+        f.writer.undo_track_edit(edit).unwrap();
+    }
+    assert_eq!(details(&f, first_id), before);
+    assert_eq!(isrc(&f), "USAAA2600001");
+}
+
+#[test]
 fn a_wavs_id3_chunk_gives_an_imported_track_no_key() {
     use lofty::config::WriteOptions;
     use lofty::prelude::{ItemKey, TagExt};
@@ -3889,20 +3998,31 @@ fn a_wavs_id3_chunk_gives_an_imported_track_no_key() {
 }
 
 #[test]
-fn a_bpm_tag_is_not_read_on_import_or_reload() {
+fn mp3_tempo_is_imported_and_reload_preserves_analysed_tempo() {
     use lofty::prelude::ItemKey;
 
-    // rekordbox's convertTagData never reads the tag's BPM: it comes from
-    // analysis, so an unanalysed import has none.
     let audio = tempfile::tempdir().unwrap();
     let path = audio.path().join("bpm.mp3");
-    tagged_mp3(&path, &[(ItemKey::TrackTitle, "Tempo"), (ItemKey::Bpm, "128")]);
+    tagged_mp3(&path, &[(ItemKey::IntegerBpm, "128")]);
     let mut f = fixture();
     let id = f.writer.import_file(&path).unwrap();
-    let bpm = |f: &Fixture| f.one::<Option<i64>>("SELECT BPM FROM djmdContent WHERE ID = ?1", &[&id]).unwrap_or(0);
-    assert_eq!(bpm(&f), 0);
+    let bpm = |f: &Fixture| f.one::<i64>("SELECT BPM FROM djmdContent WHERE ID = ?1", &[&id]);
+    assert_eq!(bpm(&f), 12800);
+
+    tagged_mp3(&path, &[(ItemKey::IntegerBpm, "130")]);
+    let (_, edits) = f.writer.reload_tags_with_undo(&id).unwrap();
+    assert_eq!(bpm(&f), 13000);
+    let [tempo_edit] = edits.as_slice() else { panic!("expected one tempo edit: {edits:?}"); };
+    f.writer.undo_track_edit(tempo_edit).unwrap();
+    assert_eq!(bpm(&f), 12800);
+    f.writer.redo_track_edit(tempo_edit).unwrap();
+    assert_eq!(bpm(&f), 13000);
+
+    f.conn().execute("UPDATE djmdContent SET AnalysisDataPath = 'grid.DAT' WHERE ID = ?1", [&id]).unwrap();
+    tagged_mp3(&path, &[(ItemKey::IntegerBpm, "135")]);
     f.writer.reload_tags(&id).unwrap();
-    assert_eq!(bpm(&f), 0);
+    assert_eq!(bpm(&f), 13000);
+    assert!(f.writer.undo_track_edit(tempo_edit).is_err());
 }
 
 #[test]
@@ -3933,15 +4053,13 @@ fn embedded_cover_is_registered_with_thumbnails_and_never_replaces_custom_art() 
     let mut f = fixture();
     let path = f._dir.path().join("cover.wav");
     write_wav(&path, 1);
-    let id = f.writer.import_file(&path).unwrap();
-    assert!(!f.writer.import_artwork(&id).unwrap(), "untagged audio has no cover");
     let png = f._dir.path().join("front.png");
     image::RgbImage::from_pixel(12, 8, image::Rgb([10, 100, 200])).save(&png).unwrap();
     let bytes = std::fs::read(&png).unwrap();
     let mut tag = Tag::new(TagType::Id3v2);
     tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Png), None, bytes.clone()));
     tag.save_to_path(&path, WriteOptions::default()).unwrap();
-    assert!(f.writer.import_artwork(&id).unwrap());
+    let id = f.writer.import_file(&path).unwrap();
     let relative: String = f.one("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&id]);
     let filed = rbl_anlz::resolve(&f.writer.library().location().share_root, &relative);
     assert_eq!(std::fs::read(&filed).unwrap(), bytes);
@@ -3953,7 +4071,19 @@ fn embedded_cover_is_registered_with_thumbnails_and_never_replaces_custom_art() 
     f.writer.set_artwork(&id, Some(&png)).unwrap();
     let custom: String = f.one("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&id]);
     assert!(!f.writer.import_artwork(&id).unwrap());
+    f.writer.reload_tags(&id).unwrap();
     assert_eq!(f.one::<String>("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&id]), custom);
+
+    let existing = f._dir.path().join("existing.wav");
+    write_wav(&existing, 1);
+    let existing_id = f.writer.import_file(&existing).unwrap();
+    tag.save_to_path(&existing, WriteOptions::default()).unwrap();
+    let (_, edits) = f.writer.reload_tags_with_undo(&existing_id).unwrap();
+    let [cover_edit] = edits.as_slice() else { panic!("expected one artwork edit: {edits:?}"); };
+    f.writer.undo_track_edit(cover_edit).unwrap();
+    assert!(f.one::<Option<String>>("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&existing_id]).is_none());
+    f.writer.redo_track_edit(cover_edit).unwrap();
+    assert!(f.one::<Option<String>>("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&existing_id]).is_some());
 }
 
 #[test]
@@ -5090,7 +5220,7 @@ fn files_named_with_accents_import_and_keep_their_exact_path() {
             .unwrap();
         let path = file.to_str().unwrap();
         let file_name = file.file_name().unwrap().to_str().unwrap();
-        assert_eq!(folder, path.as_bytes(), "FolderPath of {path}");
+        assert_eq!(folder, local_import_folder(file).as_bytes(), "FolderPath of {path}");
         assert_eq!(name, file_name.as_bytes(), "FileNameL of {path}");
         // An untagged file is titled after its name, accents and all.
         assert_eq!(title, file.file_stem().unwrap().to_str().unwrap());
@@ -5647,4 +5777,185 @@ fn redo_of_an_add_refuses_a_playlist_renumbered_since() {
     let now = members_of(&f, &list);
     assert!(matches!(f.writer.redo_track_addition(&addition), Err(DbError::Conflict(_))));
     assert_eq!(members_of(&f, &list), now, "nothing written");
+}
+
+/// Issue #800: a batch with unreadable AIFFs imports the readable file and
+/// refuses each broken one under its own name and reason, so the page can
+/// list every skipped file rather than losing all but the first.
+#[test]
+fn unreadable_aiffs_are_each_refused_with_their_own_reason_and_the_rest_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("Good.wav");
+    write_wav(&good, 2);
+    // "FORM"/"AIFF" container holding a "SSND" chunk but no "COMM" chunk.
+    let no_comm = dir.path().join("No COMM.aiff");
+    let mut body = b"AIFF".to_vec();
+    body.extend_from_slice(b"SSND");
+    body.extend_from_slice(&8_u32.to_be_bytes());
+    body.extend_from_slice(&[0; 8]);
+    let mut form = b"FORM".to_vec();
+    form.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+    form.extend_from_slice(&body);
+    std::fs::write(&no_comm, &form).unwrap();
+    // A header that promises more than the file holds.
+    let truncated = dir.path().join("Truncated.aiff");
+    std::fs::write(&truncated, b"FORM\x00\x00\x10\x00AIFFCOMM\x00\x00\x00\x12\x00").unwrap();
+
+    let mut f = fixture();
+    let files = [no_comm.clone(), good.clone(), truncated.clone()];
+    let outcomes = f.writer.import_files(&files).unwrap();
+    let mut lines = Vec::new();
+    for (file, outcome) in files.iter().zip(&outcomes) {
+        if let rbl_db::write::ImportOutcome::Refused(reason) = outcome {
+            lines.push(rbl_db::write::skipped_file(file, reason));
+        }
+    }
+    assert!(matches!(outcomes[1], rbl_db::write::ImportOutcome::Added(_)), "{outcomes:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("No COMM.aiff: its tags could not be read: "), "{lines:?}");
+    assert!(lines[1].starts_with("Truncated.aiff: its tags could not be read: "), "{lines:?}");
+}
+
+#[test]
+fn zero_bpm_metadata_and_grid_revisions_are_bound_to_the_planned_row() {
+    let mut f = fixture();
+    let id = track_id(1);
+    let path = "/PIONEER/USBANLZ/one/ANLZ0000.DAT";
+    f.conn().execute("UPDATE djmdContent SET BPM=60000, AnalysisDataPath=?2, AnalysisUpdated='9' WHERE ID=?1", params![id, path]).unwrap();
+    let before_usn = f.one::<i64>("SELECT rb_local_usn FROM djmdContent WHERE ID=?1", &[&id]);
+    for (expected, analysis) in [(12800, path), (60000, "different-analysis")] {
+        assert!(f.writer.set_bpm_metadata(&id, expected, analysis, 0).is_err());
+        assert!(f.writer.save_grid_revision_if_current(&id, 15000, expected, analysis).is_err());
+        assert_eq!(f.one::<i64>("SELECT rb_local_usn FROM djmdContent WHERE ID=?1", &[&id]), before_usn);
+        assert_eq!(f.one::<i64>("SELECT BPM FROM djmdContent WHERE ID=?1", &[&id]), 60000);
+        assert_eq!(f.one::<String>("SELECT AnalysisUpdated FROM djmdContent WHERE ID=?1", &[&id]), "9");
+    }
+    f.writer.set_bpm_metadata(&id, 60000, path, 0).unwrap();
+    assert_eq!(f.one::<i64>("SELECT BPM FROM djmdContent WHERE ID=?1", &[&id]), 0);
+    assert_eq!(f.one::<String>("SELECT AnalysisUpdated FROM djmdContent WHERE ID=?1", &[&id]), "9");
+    f.writer.save_grid_revision_if_current(&id, 15000, 0, path).unwrap();
+    assert_eq!(f.one::<String>("SELECT AnalysisUpdated FROM djmdContent WHERE ID=?1", &[&id]), ":");
+    assert_eq!(f.one::<i64>("SELECT BPM FROM djmdContent WHERE ID=?1", &[&id]), 15000);
+    f.conn().execute("UPDATE djmdContent SET rb_local_deleted=1 WHERE ID=?1", [&id]).unwrap();
+    assert!(f.writer.set_bpm_metadata(&id, 15000, path, 0).is_err());
+    assert!(f.writer.set_bpm_metadata("missing", 0, "", 0).is_err());
+    assert_eq!(f.one::<i64>("SELECT BPM FROM djmdContent WHERE ID=?1", &[&track_id(2)]), 12802);
+}
+
+
+fn shared_master_paths_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let f = fixture();
+    let root = f._dir.path().to_string_lossy().replace('\\', "/");
+    let current = if cfg!(windows) { root[..3].to_owned() } else { format!("{root}/") };
+    f.conn().execute("UPDATE djmdProperty SET BaseDBDrive = 'X:/', CurrentDBDrive = ?1", [&current]).unwrap();
+    let first = f._dir.path().join("Shared First.wav");
+    let second = f._dir.path().join("Shared Second.wav");
+    write_wav(&first, 1);
+    write_wav(&second, 1);
+    (f, first, second)
+}
+
+fn shared_master_folder(f: &Fixture, path: &std::path::Path) -> String {
+    let (base, current): (String, String) = f.conn().query_row(
+        "SELECT BaseDBDrive, CurrentDBDrive FROM djmdProperty", [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let physical = path.to_string_lossy().replace('\\', "/");
+    format!("{base}{}", physical.strip_prefix(&current).unwrap())
+}
+
+#[test]
+fn shared_master_paths_single_batch_and_lookup_use_base_namespace() {
+    let (mut f, first, second) = shared_master_paths_fixture();
+    let stored_first = shared_master_folder(&f, &first);
+    let stored_second = shared_master_folder(&f, &second);
+    let id = f.writer.import_file(&first).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), stored_first);
+    assert_eq!(std::path::PathBuf::from(f.writer.library().real_folder_path(&stored_first)), first);
+    assert_eq!(f.writer.track_id_at(&first).unwrap(), Some(id.clone()));
+    let outcomes = f.writer.import_files(&[first.clone(), second.clone(), second.clone()]).unwrap();
+    assert!(matches!(&outcomes[0], rbl_db::write::ImportOutcome::Existing(found) if found == &id));
+    let rbl_db::write::ImportOutcome::Added(second_id) = &outcomes[1] else { panic!("new second track") };
+    assert!(matches!(&outcomes[2], rbl_db::write::ImportOutcome::Existing(found) if found == second_id));
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[second_id]), stored_second);
+    assert!(f.writer.import_file(&first).is_err());
+}
+
+#[test]
+fn shared_master_paths_legacy_raw_row_is_existing_without_rewrite() {
+    let (mut f, first, _) = shared_master_paths_fixture();
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![first.to_string_lossy(), track_id(0)]).unwrap();
+    assert_eq!(f.writer.track_id_at(&first).unwrap(), Some(track_id(0)));
+    let outcomes = f.writer.import_files(std::slice::from_ref(&first)).unwrap();
+    assert!(matches!(&outcomes[0], rbl_db::write::ImportOutcome::Existing(found) if found == &track_id(0)));
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&track_id(0)]), first.to_string_lossy());
+}
+
+#[test]
+fn shared_master_paths_manual_relocate_repairs_same_id_and_undo_restores_raw() {
+    let (mut f, first, _) = shared_master_paths_fixture();
+    let stored = shared_master_folder(&f, &first);
+    let id = track_id(0);
+    let raw = first.to_string_lossy().into_owned();
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![raw, id]).unwrap();
+    let old_name: String = f.one("SELECT FileNameL FROM djmdContent WHERE ID = ?1", &[&id]);
+    let (_, edit) = f.writer.relocate_manual_with_undo(&[(id.clone(), first.clone())]).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), stored);
+    assert_eq!(f.one::<String>("SELECT FileNameL FROM djmdContent WHERE ID = ?1", &[&id]), old_name);
+    assert_eq!(f.one::<String>("SELECT rb_file_id FROM djmdContent WHERE ID = ?1", &[&id]), rbl_db::file_id::column(&first));
+    f.writer.undo_relocation(&edit).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), raw);
+    f.writer.redo_relocation(&edit).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), stored);
+}
+
+
+#[test]
+fn shared_master_paths_alias_conflict_refuses_only_that_batch_file() {
+    let (mut f, first, second) = shared_master_paths_fixture();
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![first.to_string_lossy(), track_id(0)]).unwrap();
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![shared_master_folder(&f, &first), track_id(1)]).unwrap();
+    assert!(matches!(f.writer.track_id_at(&first), Err(DbError::Conflict(_))));
+    assert!(f.writer.import_file(&first).is_err());
+    let outcomes = f.writer.import_files(&[first, second]).unwrap();
+    assert!(matches!(&outcomes[0], rbl_db::write::ImportOutcome::Refused(_)));
+    assert!(matches!(&outcomes[1], rbl_db::write::ImportOutcome::Added(_)));
+}
+
+#[test]
+fn shared_master_paths_manual_mac_base_and_cloud_policy() {
+    let (mut f, first, _) = shared_master_paths_fixture();
+    f.conn().execute("UPDATE djmdProperty SET BaseDBDrive = '/Volumes/Original/'", []).unwrap();
+    let stored = shared_master_folder(&f, &first);
+    let id = track_id(0);
+    let raw = first.to_string_lossy().into_owned();
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![raw, id]).unwrap();
+    let (_, edit) = f.writer.relocate_manual_with_undo(&[(id.clone(), first.clone())]).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), stored);
+    f.writer.undo_relocation(&edit).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), raw);
+    f.writer.redo_relocation(&edit).unwrap();
+    assert_eq!(std::path::PathBuf::from(f.writer.library().real_folder_path(&stored)), first);
+    f.conn().execute("UPDATE djmdContent SET ContentLink = 128 WHERE ID = ?1", [&id]).unwrap();
+    f.writer.relocate_manual_with_undo(&[(id.clone(), first.clone())]).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), raw);
+}
+
+
+#[test]
+fn shared_master_paths_extra_aliases_exclude_cloud_but_keep_exact_raw_and_normal_bits() {
+    let (mut f, first, second) = shared_master_paths_fixture();
+    let old = track_id(0);
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1, ContentLink = ?2 WHERE ID = ?3", params![shared_master_folder(&f, &first), rbl_db::track_path::CLOUD_SHARED, old]).unwrap();
+    assert_eq!(f.writer.track_id_at(&first).unwrap(), None);
+    let outcomes = f.writer.import_files(std::slice::from_ref(&first)).unwrap();
+    assert!(matches!(&outcomes[0], rbl_db::write::ImportOutcome::Added(_)));
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![second.to_string_lossy(), old]).unwrap();
+    assert_eq!(f.writer.track_id_at(&second).unwrap(), Some(old.clone()));
+    let outcomes = f.writer.import_files(std::slice::from_ref(&second)).unwrap();
+    assert!(matches!(&outcomes[0], rbl_db::write::ImportOutcome::Existing(id) if id == &old));
+    let stored = shared_master_folder(&f, &second);
+    f.conn().execute("UPDATE djmdContent SET FolderPath = ?1, ContentLink = 1 WHERE ID = ?2", params![stored, old]).unwrap();
+    assert_eq!(f.writer.track_id_at(&second).unwrap(), Some(old.clone()));
+    f.writer.relocate_manual_with_undo(&[(old.clone(), second)]).unwrap();
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&old]), stored);
 }

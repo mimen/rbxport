@@ -55,6 +55,8 @@ export interface SyncManagerProps {
    * open (the browser build), so it is drawn over this one.
    */
   onOpenPreferences?: ((target: UsbExportTarget) => void) | undefined;
+  /** Browser fallback: resolves after the main-owned manager is visible. */
+  onOpenMissingFiles?: (() => Promise<void>) | undefined;
 }
 
 /** Ticked, not ticked, or a folder with some of its playlists ticked. */
@@ -131,7 +133,7 @@ function TickBox({
   );
 }
 
-export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOpenPreferences }: SyncManagerProps) {
+export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOpenPreferences, onOpenMissingFiles }: SyncManagerProps) {
   const t = useTranslation();
   const exportJobs = useExportProgress();
   const window_ = useRef<HTMLDivElement>(null);
@@ -149,8 +151,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(new Set());
   const [deviceErrors, setDeviceErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [states, setStates] = useState<ReadonlyMap<string, DeviceSyncState>>(new Map());
-  const [estimates, setEstimates] = useState<ReadonlyMap<string, SyncEstimate>>(new Map());
+  const [estimates, setEstimates] = useState<ReadonlyMap<string, { estimate: SyncEstimate; volumeId: string | undefined }>>(new Map());
   const [estimatesLoading, setEstimatesLoading] = useState(false);
+  const [estimateRefresh, setEstimateRefresh] = useState(0);
   const [query, setQuery] = useState("");
   const [loadingTree, setLoadingTree] = useState(true);
   // Sync Manager can open before the library has finished loading; the tree is
@@ -165,7 +168,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // of rekordbox's process lock instead of relying on the main window.
   // Unknown is locked: do not briefly enable SYNC before the first check.
   const [rekordboxOpen, setRekordboxOpen] = useState<boolean | null>(null);
-  const [operation, setOperation] = useState<"sync" | "import" | "eject" | "format" | "itunes" | null>(null);
+  const [operation, setOperation] = useState<"sync" | "sync-refresh" | "import" | "eject" | "format" | "itunes" | null>(null);
   // The iTunes / Music library shown in the left column, its ticks, and which
   // of its folders are closed. Null until the auto-detect answers, or when no
   // shared Library.xml is found and the DJ has not chosen one.
@@ -222,6 +225,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     : t("Import {kinds} from the selected USB devices.", { kinds: IMPORT_KINDS.filter(({ kind }) => importKinds.includes(kind)).map(({ noun }) => t(noun)).join(", ") });
 
   const deleteUnlistedMusic = preferences.usbExport.deleteUnlistedMusic;
+  const xdjR1Support = preferences.usbExport.xdjR1Support;
   const compatibilityFormat = preferences.usbExport.maximumCompatibility ? preferences.usbExport.conversionFormat : undefined;
   const verifyAll = preferences.usbExport.verifyAllFiles;
 
@@ -239,7 +243,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // ticking has settled. A key rather than the device list: that is re-read
   // on a timer and would restart the estimate every time.
   const estimateDevices = [...tickedDevices].sort().join("\n");
-  const capacityRevision = devices.map(d => `${d.path}:${d.totalBytes}:${d.freeBytes}:${d.fileSystem}`).join("\n");
+  const capacityRevision = JSON.stringify(devices.map(d => [d.path, d.volumeId, d.totalBytes, d.freeBytes, d.fileSystem]));
   const reported = completedReports.size;
   useEffect(() => {
     const ids = nodes.filter((n) => isExportablePlaylist(n) && ticked.has(n.id)).map((n) => n.id);
@@ -249,17 +253,31 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       setEstimatesLoading(false);
       return;
     }
+    // Capture the exact owners represented by this revision, not a later
+    // render's device list. The estimate and its owner publish together.
+    const owners = new Map((JSON.parse(capacityRevision) as [string, string, ...unknown[]][]).map(([path, volumeId]) => [path, volumeId]));
     setEstimates(new Map());
     setEstimatesLoading(true);
     let live = true;
     const timer = window.setTimeout(() => {
       void getBackend()
-        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat))
-        .then((found) => { if (live) { setEstimates(new Map(found.map((e) => [e.path, e] as const))); setEstimatesLoading(false); } })
-        .catch(() => { if (live) { setEstimates(new Map(destinations.map(path => [path, { path, copyBytes: 0, freeBytes: 0, reuseBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: t("Could not calculate space. Refresh the device and try again.") }]))); setEstimatesLoading(false); } });
+        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat, xdjR1Support))
+        .then((found) => { if (live) { setEstimates(new Map(found.map((e) => [e.path, { estimate: e, volumeId: owners.get(e.path) }] as const))); setEstimatesLoading(false); } })
+        .catch((error: unknown) => {
+          if (!live) return;
+          const loading = error !== null && typeof error === "object"
+            && "kind" in error && error.kind === "notFound"
+            && "message" in error && error.message === "The library has not finished loading yet.";
+          // Only this known native contract is user guidance; arbitrary error
+          // messages and details can contain private paths or developer data.
+          const message = t(loading ? "The library has not finished loading yet."
+            : "Could not calculate space. Refresh the device and try again.");
+          setEstimates(new Map(destinations.map(path => [path, { volumeId: owners.get(path), estimate: { path, copyBytes: 0, freeBytes: 0, reuseBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: message } }])));
+          setEstimatesLoading(false);
+        });
     }, 200);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [nodes, ticked, estimateDevices, capacityRevision, deleteUnlistedMusic, compatibilityFormat, reported, t]);
+  }, [nodes, ticked, estimateDevices, capacityRevision, estimateRefresh, deleteUnlistedMusic, compatibilityFormat, xdjR1Support, reported, t]);
   const playlistCount = selectedCount === 1 ? t("{count} playlist", { count: selectedCount }) : t("{count} playlists", { count: selectedCount });
   const deviceCount = tickedDevices.size === 1 ? t("{count} USB device", { count: tickedDevices.size }) : t("{count} USB devices", { count: tickedDevices.size });
   const selectionSummary = t("{playlists} → {devices}", { playlists: playlistCount, devices: deviceCount });
@@ -351,21 +369,39 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     };
   }, []);
 
-  const refreshDevices = useCallback(async () => {
+  const deviceScan = useRef({ generation: 0, retryEstimate: false });
+  useEffect(() => () => {
+    deviceScan.current.generation++;
+    deviceScan.current.retryEstimate = false;
+  }, []);
+  const refreshDevices = useCallback(async (retryEstimate = false) => {
+    const scan = deviceScan.current;
+    const generation = ++scan.generation;
+    scan.retryEstimate ||= retryEstimate;
     setLoadingDevices(true);
     setDevicesError("");
     try {
       const backend = await getBackend();
       const found = await backend.listDevices();
+      if (generation !== scan.generation) return found;
       setDevices(found);
+      // A newer device notification may take over a manual refresh. Keep its
+      // estimate retry paired with the winning device snapshot.
+      if (scan.retryEstimate) setEstimateRefresh(revision => revision + 1);
+      scan.retryEstimate = false;
       // A stick that was pulled is not a destination any more.
       const present = new Set(found.map((d) => d.path));
       setTickedDevices((current) => new Set([...current].filter((path) => present.has(path))));
       return found;
     } catch (e) {
-      setDevicesError("Couldn’t read USB devices. Click Refresh to try again.");
+      if (generation === scan.generation) {
+        scan.retryEstimate = false;
+        setDevicesError("Couldn’t read USB devices. Click Refresh to try again.");
+      }
       throw e;
-    } finally { setLoadingDevices(false); }
+    } finally {
+      if (generation === scan.generation) setLoadingDevices(false);
+    }
   }, []);
   useEffect(() => {
     void refreshDevices().catch(() => {
@@ -714,7 +750,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         // library unless Import is clicked (#199).
         const ineligible = new Map<string, string>();
         for (const path of destinations) {
-          if (estimates.get(path)?.enoughSpace === false) ineligible.set(path, t("Not enough temporary space to sync safely"));
+          const measured = estimates.get(path);
+          const current = currentDevices.find(device => device.path === path);
+          if (measured && current && measured.volumeId === current.volumeId && measured.estimate.enoughSpace === false) {
+            ineligible.set(path, t("Not enough temporary space to sync safely"));
+          }
         }
         const eligible = destinations.filter(path => !ineligible.has(path));
         if (eligible.length === 0) {
@@ -726,7 +766,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           if (progress.state === "ejecting") setStatus([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
         });
         const reports: SyncDeviceReport[] = [
-          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll),
+          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support),
           ...[...ineligible].map(([path, error]) => ({ path, error })),
         ];
         setCompletedReports(new Map(reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])));
@@ -741,6 +781,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           ...(r.report?.failed ?? []).map(track => `${nameOf(r.path)}: ${t("Could not be written")}: ${track}`),
           ...(r.report?.warnings ?? []).map(warning => `${nameOf(r.path)}: ${warning.reason === "source-unavailable"
             ? t("{track}: source unavailable; existing USB version kept", { track: warning.title })
+            : warning.reason === "r1-format-excluded" ? t("{track}: format excluded from XDJ-R1", { track: warning.title })
             : warning.reason === "analysis-kept" ? t("{track}: source analysis unavailable; existing USB analysis kept", { track: warning.title })
             : warning.reason === "analysis-unavailable" ? t("{track}: exported without analysis", { track: warning.title })
             : warning.reason === "analysis-stale" ? t("{track}: audio changed; reanalyze it before exporting waveforms and cues", { track: warning.title })
@@ -759,6 +800,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             t("Some tracks were left out"),
           );
         }
+        // The write is complete. Keep the same operation lock until the
+        // device list and contents have caught up, without calling it syncing.
+        setOperation("sync-refresh");
         // What the sticks hold now, without touching the ticks.
         await refreshDevices().catch(() => {});
         await Promise.all(reports.filter(r => !r.ejected).map(({ path }) => readDevice(path, false).catch(() => {})));
@@ -770,12 +814,12 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, estimates, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, estimates, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support, refreshDevices, readDevice, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
-  const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number }) => {
+  const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number; warnings?: string[] }) => {
     const unchanged = result.unchanged ?? 0;
-    if (result.tracks === 0 && unchanged > 0 && result.skipped === 0) {
+    if (result.tracks === 0 && unchanged > 0 && result.skipped === 0 && !result.warnings?.length) {
       return t("{device}: cues and beat grids already match your library; nothing was changed.", { device });
     }
     const parts = [result.tracks === 1
@@ -830,6 +874,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   ? t("{device}: imported {count} CDJ/mixer settings files. Sync gives them to USB devices that have no settings of their own.", { device: device.name, count: result.settings })
                   : t("{device}: no CDJ/mixer settings files found.", { device: device.name }));
               if (result.warnings?.length) results.push(...result.warnings.map(warning => `${device.name}: ${warning}`));
+              for (const history of result.ambiguousHistoryOrder ?? []) {
+                results.push(t("{device}: History ‘{history}’ was left on the USB because the selected USB database has invalid play positions.", { device: device.name, history }));
+              }
             } catch (e) {
               setImportFailed(true);
               results.push(`${device.name}: Couldn’t import ${noun}. ${errorMessage(e)}`);
@@ -1037,7 +1084,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-busy={busy || undefined}
             aria-describedby="sync-selection-hint"
           >
-            {operation === "sync" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Syncing…</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "sync" || operation === "sync-refresh" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> {operation === "sync-refresh" ? t("Refreshing…") : "Syncing…"}</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportSync")}
             aria-label={t("Change sync preferences")} title={t("Change sync preferences")}>
@@ -1081,7 +1128,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             <button
               type="button"
               className={styles.refresh}
-              onClick={() => void refreshDevices().catch(() => {})}
+              onClick={() => void refreshDevices(true).catch(() => {})}
               disabled={busy || loadingDevices}
             >
               {loadingDevices ? "Refreshing…" : "Refresh"}
@@ -1101,7 +1148,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               const used = device.totalBytes > 0 ? formatSpace(Math.max(0, device.totalBytes - device.freeBytes)) || "0.0 GB" : "";
               // What the ticked playlists would add, net of what the sync
               // takes off: the stick's own copies are already in "used".
-              const estimate = on ? estimates.get(device.path) : undefined;
+              const measured = on ? estimates.get(device.path) : undefined;
+              const estimate = measured?.volumeId === device.volumeId ? measured?.estimate : undefined;
               const net = estimate?.netAdditionalBytes ?? (estimate ? estimate.copyBytes - estimate.freeBytes : 0);
               const adding = Math.max(0, net);
               const freeing = Math.max(0, -net);
@@ -1219,7 +1267,16 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   );
 
   const dialogs = <>
-    {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} /> : null}
+    {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} onRepair={async () => {
+      const backend = await getBackend();
+      if (!await backend.openMissingFiles()) {
+        if (!onOpenMissingFiles) throw new Error("No main window available");
+        await onOpenMissingFiles();
+      }
+      if (!window_.current) return;
+      missingPrompt.resolve(false);
+      onClose();
+    }} /> : null}
     {formatTarget ? <FormatDeviceDialog
       device={formatTarget}
       onFormat={layout => formatDevice(formatTarget, layout)}

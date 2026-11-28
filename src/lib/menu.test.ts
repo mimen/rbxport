@@ -14,8 +14,9 @@ describe("menu", () => {
   });
 
   it("leaves Track › Analyze Track to the command, which refuses a read-only library itself", () => {
-    expect(menuCommand("analyze-track")?.writes).toBe(false);
-    expect(resolveMenu("analyze-track", true)).toEqual({ action: "analyze-track" });
+    expect(resolveMenu("analyze-track", true)).toMatchObject({
+      action: "bar-command", item: { action: "analyseSelection", owner: "list", writes: false },
+    });
   });
 
   it("hands a Track or Playlist menu item to its shared command", () => {
@@ -82,4 +83,11 @@ describe("menu", () => {
     expect(outcome).not.toBeNull();
     expect(outcome).toHaveProperty("refused");
   });
+});
+
+
+it("guards library writes and ignores an unregistered native destination", () => {
+  expect(resolveMenu("add-to-playlist", true)).toHaveProperty("refused");
+  expect(resolveMenu("import-playlist", true)).toHaveProperty("refused");
+  expect(resolveMenu("export-track:unregistered", true)).toBeNull();
 });

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, writeFileSync, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export async function expanded(c) {
-  const { scenario, until, root, library, out, command, database, destination, native, load, start, stop, editable } = c;
+  const { scenario, until, root, library, out, command, database, destination, native, load, start, stop, editable, finderOnly } = c;
   const app = () => c.app();
   const tree = '[role="treeitem"]';
   const name = 'Desktop regression playlist';
@@ -37,15 +37,124 @@ export async function expanded(c) {
     command(native,['--layout',String(c.pid())],{timeout:30000});
     await until(()=>state('innerWidth===1200 && innerHeight===800'),'fixed 1200 × 800 viewport');
     await state(`(() => { window.__desktopDrops=[];window.__desktopDrags=[];window.__desktopDragListener ??= e=>window.__desktopDrags.push({trusted:e.isTrusted,types:[...e.dataTransfer.types]});document.removeEventListener('dragenter',window.__desktopDragListener,true);document.addEventListener('dragenter',window.__desktopDragListener,true); window.__desktopDropListener ??= e=>window.__desktopDrops.push({trusted:e.isTrusted,names:[...e.dataTransfer.files].map(f=>f.name),types:[...e.dataTransfer.types]}); document.removeEventListener('drop',window.__desktopDropListener,true); document.addEventListener('drop',window.__desktopDropListener,true);return true;})()`);
-    const at = await state(`(() => {const el=[...document.querySelectorAll(${JSON.stringify(targetSelector)})].find(e=>${text===undefined?'true':`e.textContent.includes(${JSON.stringify(text)})`}); if(!el)throw Error('Missing native drop target'); const r=el.getBoundingClientRect(); return {x:r.x+r.width*.65,y:r.y+Math.min(r.height*.65,300),height:innerHeight};})()`);
-    const evidence = JSON.parse(command(native,[String(c.pid()),String(at.x),String(at.y),String(at.height),...files,...(cancel?['--cancel']:[])],{timeout:30000}));
-    const drops=await state('window.__desktopDrops');
-    const drags=await state('window.__desktopDrags');
+    const at = await state(`(() => {
+      const el = [...document.querySelectorAll(${JSON.stringify(targetSelector)})].find(e => ${text === undefined ? 'true' : `e.textContent.includes(${JSON.stringify(text)})`});
+      if (!el) throw Error('Missing native drop target');
+      const bounds = el.getBoundingClientRect();
+      const x = bounds.x + bounds.width * .65;
+      const y = bounds.y + Math.min(bounds.height * .65, 300);
+      const hit = document.elementFromPoint(x, y);
+      return {x, y, height: innerHeight, bounds: bounds.toJSON(), hit: hit?.tagName, hitTarget: el.contains(hit)};
+    })()`);
+    const artifact = path.join(out, `native-drop-${c.resultCount()}.json`);
+    const details = {files, targetSelector, text, at};
+    let evidence;
+    try {
+      evidence = JSON.parse(command(native,[String(c.pid()),String(at.x),String(at.y),String(at.height),...files,...(cancel?['--cancel']:[])],{timeout:30000}));
+    } catch (error) {
+      writeFileSync(artifact, JSON.stringify({...details, helperError: String(error)}, null, 2));
+      throw error;
+    }
+    writeFileSync(artifact, JSON.stringify({...details, evidence}, null, 2));
+    const {drags, drops} = await state('({drags: window.__desktopDrags, drops: window.__desktopDrops})');
+    writeFileSync(artifact, JSON.stringify({...details, evidence, drags, drops}, null, 2));
+    assert.equal(evidence.nativeDrag, true, 'Native drag points must fall on Finder and the test window');
     assert.ok(drags.some(e=>e.trusted && e.types.includes('Files')),'A trusted native file drag must enter the test window');
-    writeFileSync(path.join(out,`native-drop-${c.resultCount()}.json`),JSON.stringify({files,targetSelector,text,evidence,drags,drops},null,2));
     if(cancel) assert.equal(drops.length,0,'Cancelled drag must not reach a drop handler');
     else if(ignored) {assert.ok(drops.length<=1);if(drops.length)assert.equal(drops[0].trusted,true);}
     else { assert.equal(drops.length,1,'OS must deliver exactly one drop'); assert.equal(drops[0].trusted,true,'OS drop must be trusted'); assert.ok(drops[0].types.includes('Files')); }
+  }
+  // A real outgoing drag of a playable fixture track, released on the
+  // toolbar (a completed drag that lands nowhere) or cancelled with Escape.
+  async function trackDragOut({cancel=false}={}) {
+    command(native,['--layout',String(c.pid())],{timeout:30000});
+    await until(()=>state('innerWidth===1200 && innerHeight===800'),'fixed 1200 × 800 viewport');
+    const at = await state(`(() => {
+      const cell = [...document.querySelectorAll('[data-testid="track-scroll"] [role="gridcell"][data-col="title"]')]
+        .find(item => item.textContent.trim() === 'Fixture Track 0');
+      const bar = document.querySelector('header');
+      if (!cell || !bar) throw Error('Missing track row or toolbar');
+      cell.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      const r = cell.getBoundingClientRect();
+      const h = bar.getBoundingClientRect();
+      const x = r.x + r.width / 2;
+      const y = r.y + r.height / 2;
+      const hit = document.elementFromPoint(x, y);
+      if (!cell.contains(hit) || hit.closest('input, button, [contenteditable=true]')) {
+        throw Error('Track drag source is outside the visible, draggable track cell');
+      }
+      const toolbarY = h.y + h.height / 2;
+      const toolbarX = [.5, .4, .6, .3, .7].map(part => h.x + h.width * part).find(point => {
+        const target = document.elementFromPoint(point, toolbarY);
+        return bar.contains(target) && !target.closest('a, button, input, select, [role="button"], [contenteditable=true]');
+      });
+      if (toolbarX === undefined) throw Error('No neutral toolbar point for the outgoing drag');
+      window.__desktopOutgoingEvents = [];
+      window.__desktopOutgoingListener ??= e => {
+        if (!e.isTrusted || (e.type === 'pointermove' && !e.buttons)) return;
+        const cell = e.target instanceof Element ? e.target.closest('[role="gridcell"]')?.getAttribute('data-col') : null;
+        window.__desktopOutgoingEvents.push({type: e.type, x: e.clientX, y: e.clientY, buttons: e.buttons, cell});
+      };
+      for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+        window.addEventListener(type, window.__desktopOutgoingListener, true);
+      }
+      return {x, y, toX: toolbarX, toY: toolbarY, height: innerHeight};
+    })()`);
+    const logDir = path.join(out, 'logs');
+    const dragLog = () => readdirSync(logDir).sort().flatMap(file =>
+      readFileSync(path.join(logDir, file), 'utf8').split('\n')
+        .filter(line => line.includes('rbxport_lib::file_drag:')),
+    );
+    const logStart = dragLog().length;
+    const expectedResult = cancel ? 'Cancel' : 'Dropped';
+    const attempts = [];
+    const artifact = path.join(out, `track-drag-out-${c.resultCount()}.json`);
+    let nativeEvents = [];
+    const captureEvidence = () => {
+      nativeEvents = dragLog().slice(logStart);
+      writeFileSync(artifact, JSON.stringify({cancel, at, attempts, nativeEvents}, null, 2));
+      return nativeEvents;
+    };
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await state('window.__desktopOutgoingEvents = []');
+        const evidence = JSON.parse(command(native, [
+          '--drag-out', String(c.pid()), String(at.x), String(at.y), String(at.height),
+          String(at.toX), String(at.toY), ...(cancel ? ['--cancel'] : []),
+        ], {timeout: 30000}));
+        const observation = {evidence};
+        attempts.push(observation);
+        captureEvidence();
+        const pointerEvents = await state('window.__desktopOutgoingEvents');
+        observation.pointerEvents = pointerEvents;
+        nativeEvents = dragLog().slice(logStart);
+
+        // A lost native press can leave only the preliminary toolbar click.
+        // Replay only when neither WKWebView nor the app saw the track press.
+        const trackPressed = pointerEvents.some(event =>
+          event.type === 'pointerdown' && event.cell === 'title' && event.buttons === 1,
+        );
+        if (trackPressed || nativeEvents.length > 0) {
+          await until(() => dragLog().slice(logStart).some(line => line.includes('native file drag finished')),
+            'outgoing native file drag to finish', 5000);
+          assert.deepEqual(
+            captureEvidence().flatMap(line => line.match(/native file drag finished result=(\w+)/)?.[1] ?? []),
+            [expectedResult],
+            'AppKit must report the expected result for exactly one outgoing drag',
+          );
+          return;
+        }
+      }
+      assert.fail('WKWebView did not receive a native drag press on the fixture track after three attempts');
+    } finally {
+      captureEvidence();
+      await state(`(() => {
+        for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+          window.removeEventListener(type, window.__desktopOutgoingListener, true);
+        }
+        return true;
+      })()`).catch(() => {}); // The failed webview may no longer answer.
+    }
   }
   const sources=path.join(root,`Finder Sources ${path.basename(root)}`);
   mkdirSync(sources);
@@ -60,6 +169,83 @@ export async function expanded(c) {
   writeFileSync(single,wave);
   const canonical = p=>realpathSync(p).normalize('NFC');
   const held = p=>database().tracks.some(t=>t.path && existsSync(t.path) && canonical(t.path)===canonical(p));
+  const allTracksTree = `${tree}[data-kind="allTracks"][data-file-drop-playlist="all"]`;
+  const fileDropList = id => `[data-testid="track-scroll"][data-file-drop-playlist=${JSON.stringify(id)}]`;
+  const finderPreflight = () => scenario('native Finder input permission is available', async () => {
+    const access = JSON.parse(command(native, ['--preflight']));
+    assert.equal(access.accessibility, true);
+    assert.equal(access.postEvents, true);
+  });
+
+  async function verifyFinderImport(file, target, playlist) {
+    await until(() => app().count(target), `writable drop target ${target}`);
+    const before = database();
+    await nativeDrop([file], target);
+    await waitText('footer', playlist ? `Added 1 track to ${playlist.name}.` : 'Imported 1 of 1 files.');
+    const after = database();
+    const imported = after.tracks.filter(track => track.path && existsSync(track.path) && canonical(track.path) === canonical(file));
+    assert.equal(after.tracks.length, before.tracks.length + 1, 'Only one collection track should be added');
+    assert.equal(imported.length, 1, 'Collection must contain the original Finder file path once');
+    const track = imported[0].id;
+    assert.ok(!before.tracks.some(entry => entry.id === track), 'The imported file must have a new track ID');
+    assert.deepEqual(after.playlistEntries.filter(entry => entry.track === track),
+      playlist ? [{ playlist: playlist.id, track }] : [], 'Only the intended playlist may gain the imported track');
+    assert.deepEqual(after.playlistEntries.filter(entry => entry.track !== track), before.playlistEntries,
+      'Existing playlist memberships must be unchanged');
+  }
+
+  const dropOnAllTracksTree = () => scenario('Finder drops audio on the All Tracks tree row while a playlist is open', async () => {
+    const file = path.join(sources, 'All Tracks tree drop.wav');
+    copyFileSync(single, file);
+    await verifyFinderImport(file, allTracksTree);
+  });
+
+  const dropAfterTrackDrag = (cancel = false) => scenario(`a Finder drop still lands after a ${cancel ? 'cancelled' : 'completed'} outgoing track drag`, async () => {
+    await collection();
+    await trackDragOut({cancel});
+    const before = database().tracks.length;
+    const file = path.join(sources, cancel ? 'After cancelled drag out.wav' : 'After drag out.wav');
+    copyFileSync(single, file);
+    await nativeDrop([file], fileDropList('all'));
+    await until(() => database().tracks.length === before + 1, 'drop after an outgoing drag reaches the library');
+    assert.ok(held(file));
+  });
+
+  if (finderOnly) {
+    await finderPreflight();
+    const newPlaylist = 'New playlist';
+    let playlist;
+    await scenario('prepare an empty Finder drop playlist', async () => {
+      await collection();
+      await until(() => app().count(allTracksTree), 'writable All Tracks tree row');
+      await context(`${tree}[data-kind="collection"]`, undefined, 'Create New Playlist');
+      await waitText(tree, newPlaylist);
+      const snapshot = database();
+      playlist = snapshot.playlists.find(entry => entry.name === newPlaylist);
+      assert.ok(playlist, 'The fixture playlist must exist in SQLCipher');
+      assert.ok(!snapshot.playlistEntries.some(entry => entry.playlist === playlist.id), 'The fixture playlist must be empty');
+    });
+    await scenario('Finder drops audio into the open playlist list', async () => {
+      await clickText(tree, newPlaylist);
+      await waitText(title, `${newPlaylist} (0 Tracks)`);
+      await verifyFinderImport(single, fileDropList(playlist.id), playlist);
+    });
+    await scenario('Finder drops audio into the open All Tracks list', async () => {
+      await collection();
+      await verifyFinderImport(multi[0], fileDropList('all'));
+    });
+    await scenario('Finder drops audio on the playlist tree row while All Tracks is open', async () => {
+      await waitText(title, 'All Tracks (');
+      const target = `${tree}[data-kind="playlist"][data-file-drop-playlist=${JSON.stringify(playlist.id)}]`;
+      await verifyFinderImport(multi[1], target, playlist);
+    });
+    await clickText(tree, newPlaylist);
+    await waitText(title, `${newPlaylist} (2 Tracks)`);
+    await dropOnAllTracksTree();
+    await dropAfterTrackDrag();
+    await dropAfterTrackDrag(true);
+    return;
+  }
 
   await scenario('desktop viewport is fixed across reloads and restarts',async()=> {
     assert.deepEqual(await state('({width:innerWidth,height:innerHeight})'),{width:1200,height:800});
@@ -98,10 +284,7 @@ export async function expanded(c) {
     await until(()=>state(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-checked')==='true'`),'rating redo');
     await until(()=>database().tracks.find(t=>t.title===track).rating===4,'rating redo reaches SQLCipher');
   });
-  await scenario('native Finder input permission is available',async()=> {
-    const access=JSON.parse(command(native,['--preflight']));
-    assert.equal(access.accessibility,true); assert.equal(access.postEvents,true);
-  });
+  await finderPreflight();
   await scenario('Finder drops a Unicode filename into an open playlist with its real path',async()=> {
     await clickText(tree,name); await waitText(title,'(0 Tracks)');
     await nativeDrop([single],'[data-testid="track-scroll"]');
@@ -149,6 +332,19 @@ export async function expanded(c) {
     await waitText(tree,path.basename(folder));await clickText(tree,path.basename(folder));await waitText(title,'(1 Tracks)');
     assert.ok(held(file));
   });
+  await clickText(tree, name);
+  await waitText(title, name);
+  await dropOnAllTracksTree();
+  await scenario('Finder drops audio on All Tracks and adds it to the library',async()=> {
+    await collection();
+    const before=database().tracks.length;
+    const file=path.join(sources,'All Tracks drop.wav');copyFileSync(single,file);
+    await nativeDrop([file],'[data-testid="track-scroll"]');
+    await until(()=>database().tracks.length===before+1,'dropped file reaches the library');
+    assert.ok(held(file));
+  });
+  await dropAfterTrackDrag();
+  await dropAfterTrackDrag(true);
   await scenario('missing audio is refused without replacing the loaded deck',async()=> {
     await collection();await load('Fixture Track 0');
     await app().click('[role="gridcell"][data-col="title"]',{text:'Track 003',event:'dblclick'});

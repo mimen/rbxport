@@ -29,6 +29,34 @@ fn track(dir: &std::path::Path, n: u32, title: &str, artist: &str) -> SourceTrac
 }
 
 #[test]
+fn mp4_export_types_follow_the_final_container_after_optional_conversion() {
+    let src = tempfile::tempdir().unwrap();
+    let path = src.path().join("container.mp4");
+    let original = include_bytes!("../../rbl-db/tests/fixtures/silent.m4a");
+    std::fs::write(&path, original).unwrap();
+    for (compatibility, expected, extension) in [(None, 3, "mp4"), (Some(rbl_export::CompatibilityFormat::Wav), 11, "wav")] {
+        let dest = common::stick();
+        let source = SourceTrack { id: 1, source_path: path.clone(), title: "Container".into(), ..Default::default() };
+        let options = rbl_export::ExportOptions { compatibility, ..Default::default() };
+        let report = rbl_export::export_with_options(dest.path(), std::slice::from_ref(&source), &[], &[], &options, &mut |_| {}).unwrap();
+        assert!(report.verified);
+        let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+        assert!(manifest.tracks[0].audio.ends_with(extension));
+        let bytes = std::fs::read(dest.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+        let row = pdb.rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap())[0];
+        assert_eq!(pdb.u2_at(row, 0x5a), expected);
+        let one = rbl_onelibrary::ExportLibrary::open_read_only(&dest.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let kind: u16 = one.connection().query_row("SELECT fileType FROM content", [], |row| row.get(0)).unwrap();
+        assert_eq!(kind, expected);
+        let repeat = rbl_export::export_with_options(dest.path(), &[source], &[], &[], &options, &mut |_| {}).unwrap();
+        assert!(repeat.up_to_date);
+        assert_eq!(repeat.bytes_copied, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn writes_a_tree_a_player_can_browse() {
     let src = tempfile::tempdir().unwrap();
     let dest = common::stick();
@@ -216,6 +244,166 @@ fn a_missing_source_file_skips_that_track_rather_than_failing_the_export() {
     assert!(verify(dest.path()).unwrap().is_ok());
 }
 
+/// Win32 reserves COM/LPT followed by Latin-1 superscript 1, 2 or 3,
+/// including extensions. Only generated path components change: both
+/// database formats keep the original metadata and agree with ANLZ PPTH.
+#[test]
+fn superscript_device_names_are_escaped_in_generated_paths_and_reused() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = common::stick();
+    let mut reserved = track(src.path(), 1, "Reserved superscripts", "COM¹");
+    reserved.album = "lpt²".into();
+    let mut allowed = track(src.path(), 2, "Allowed Unicode", "COM⁴");
+    allowed.album = "LPT⁵".into();
+    let tracks = [reserved, allowed];
+    let originals: Vec<_> = tracks.iter().map(|track| std::fs::read(&track.source_path).unwrap()).collect();
+    assert!(export(dest.path(), &tracks, &[]).unwrap().verified);
+    let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+    assert_eq!(manifest.tracks[0].audio, "/Contents/_COM¹/_lpt²/source-1.mp3");
+    assert_eq!(manifest.tracks[1].audio, "/Contents/COM⁴/LPT⁵/source-2.mp3");
+    let snapshot = rbl_export::snapshot::Snapshot::read(dest.path()).unwrap();
+    assert_eq!(snapshot.legacy, snapshot.one);
+    let exported = &snapshot.legacy.as_ref().unwrap().tracks;
+    assert_eq!(exported[0].artist, "COM¹");
+    assert_eq!(exported[0].album, "lpt²");
+    let mut before = Vec::new();
+    for (index, entry) in manifest.tracks.iter().enumerate() {
+        assert_eq!(exported[index].path, entry.audio);
+        let audio = dest.path().join(entry.audio.trim_start_matches('/'));
+        assert_eq!(std::fs::read(&audio).unwrap(), originals[index]);
+        before.push((audio.clone(), std::fs::read(&audio).unwrap(), std::fs::metadata(&audio).unwrap().modified().unwrap()));
+        for extension in &entry.analysis_extensions {
+            let path = dest.path().join(entry.anlz_dir.trim_start_matches('/')).join(format!("ANLZ0000.{extension}"));
+            assert_eq!(rbl_anlz::Anlz::read(&path).unwrap().path().as_deref(), Some(entry.audio.as_str()));
+            before.push((path.clone(), std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap()));
+        }
+    }
+    assert!(verify(dest.path()).unwrap().is_ok());
+    let again = export(dest.path(), &tracks, &[]).unwrap();
+    assert!(again.up_to_date);
+    assert_eq!((again.bytes_copied, again.analysis_files), (0, 0));
+    for (path, bytes, modified) in before {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+    for (track, bytes) in tracks.iter().zip(originals) {
+        assert_eq!(std::fs::read(&track.source_path).unwrap(), bytes);
+    }
+}
+
+// Only metadata contains reserved names; source files are ordinary files on
+// every platform. Never try to open a console-device alias as a source.
+#[test]
+fn console_device_metadata_exports_with_safe_collision_paths_and_repeat() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = common::stick();
+    let mut tracks = Vec::new();
+    for id in [1, 2, 3] {
+        let directory = src.path().join(format!("source-{id}"));
+        std::fs::create_dir(&directory).unwrap();
+        let (artist, album) = match id {
+            1 => ("CONIN$", "conout$"),
+            // An ordinary name already spelling the escaped path collides
+            // with it, but still keeps its own metadata and distinct audio.
+            2 => ("_CONIN$", "_conout$"),
+            _ => ("CONIN$ Band", "CONOUT$X"),
+        };
+        let mut t = track(&directory, id, "Console name fixture", artist);
+        t.id = u64::from(id);
+        t.album = album.into();
+        let source = directory.join("ordinary.mp3");
+        std::fs::rename(&t.source_path, &source).unwrap();
+        t.source_path = source;
+        tracks.push(t);
+    }
+    let originals: Vec<_> = tracks.iter().map(|t| (std::fs::read(&t.source_path).unwrap(), std::fs::metadata(&t.source_path).unwrap().modified().unwrap())).collect();
+    assert!(export(dest.path(), &tracks, &[]).unwrap().verified);
+    let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+    assert_eq!(manifest.tracks.iter().map(|entry| entry.audio.as_str()).collect::<Vec<_>>(), [
+        "/Contents/_CONIN$/_conout$/ordinary.mp3",
+        "/Contents/_CONIN$/_conout$/ordinary-2.mp3",
+        "/Contents/CONIN$ Band/CONOUT$X/ordinary.mp3",
+    ]);
+    let snapshot = rbl_export::snapshot::Snapshot::read(dest.path()).unwrap();
+    assert_eq!(snapshot.legacy, snapshot.one);
+    let mut before = Vec::new();
+    for (index, entry) in manifest.tracks.iter().enumerate() {
+        let row = &snapshot.legacy.as_ref().unwrap().tracks[index];
+        assert_eq!((&row.artist, &row.album, &row.path), (&tracks[index].artist, &tracks[index].album, &entry.audio));
+        let audio = dest.path().join(entry.audio.trim_start_matches('/'));
+        assert_eq!(std::fs::read(&audio).unwrap(), originals[index].0);
+        before.push((audio.clone(), std::fs::read(&audio).unwrap(), std::fs::metadata(&audio).unwrap().modified().unwrap()));
+        for extension in &entry.analysis_extensions {
+            let path = dest.path().join(entry.anlz_dir.trim_start_matches('/')).join(format!("ANLZ0000.{extension}"));
+            assert_eq!(rbl_anlz::Anlz::read(&path).unwrap().path().as_deref(), Some(entry.audio.as_str()));
+            before.push((path.clone(), std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap()));
+        }
+    }
+    assert!(verify(dest.path()).unwrap().is_ok());
+    let again = export(dest.path(), &tracks, &[]).unwrap();
+    assert!(again.up_to_date);
+    assert_eq!((again.bytes_copied, again.analysis_files), (0, 0));
+    for (path, bytes, modified) in before {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+    for (t, (bytes, modified)) in tracks.iter().zip(originals) {
+        assert_eq!(std::fs::read(&t.source_path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&t.source_path).unwrap().modified().unwrap(), modified);
+    }
+}
+
+#[test]
+fn truncated_reserved_components_export_with_safe_paths_and_stable_receipts() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = common::stick();
+    let mut tracks = Vec::new();
+    let name = format!("CON{}x.mp3", " ".repeat(113));
+    for id in [1, 2] {
+        let directory = src.path().join(format!("source-{id}"));
+        std::fs::create_dir(&directory).unwrap();
+        let mut t = track(&directory, id, "Truncation fixture", &format!("CON{}Band", " ".repeat(45)));
+        t.id = u64::from(id);
+        t.album = format!("LPT¹{}Band", " ".repeat(44));
+        let source = directory.join(&name); // A valid, non-reserved source basename.
+        std::fs::rename(&t.source_path, &source).unwrap();
+        t.source_path = source;
+        tracks.push(t);
+    }
+    let originals: Vec<_> = tracks.iter().map(|t| (std::fs::read(&t.source_path).unwrap(), std::fs::metadata(&t.source_path).unwrap().modified().unwrap())).collect();
+    assert!(export(dest.path(), &tracks, &[]).unwrap().verified);
+    let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+    assert_eq!(manifest.tracks[0].audio, "/Contents/_CON/_LPT¹/_CON.mp3");
+    assert_eq!(manifest.tracks[1].audio, "/Contents/_CON/_LPT¹/_CON-2.mp3");
+    let snapshot = rbl_export::snapshot::Snapshot::read(dest.path()).unwrap();
+    assert_eq!(snapshot.legacy, snapshot.one);
+    let mut before = Vec::new();
+    for (index, entry) in manifest.tracks.iter().enumerate() {
+        let row = &snapshot.legacy.as_ref().unwrap().tracks[index];
+        assert_eq!((&row.artist, &row.album, &row.path), (&tracks[index].artist, &tracks[index].album, &entry.audio));
+        let audio = dest.path().join(entry.audio.trim_start_matches('/'));
+        assert_eq!(std::fs::read(&audio).unwrap(), originals[index].0);
+        before.push((audio.clone(), std::fs::read(&audio).unwrap(), std::fs::metadata(&audio).unwrap().modified().unwrap()));
+        for extension in &entry.analysis_extensions {
+            let path = dest.path().join(entry.anlz_dir.trim_start_matches('/')).join(format!("ANLZ0000.{extension}"));
+            assert_eq!(rbl_anlz::Anlz::read(&path).unwrap().path().as_deref(), Some(entry.audio.as_str()));
+            before.push((path.clone(), std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap()));
+        }
+    }
+    assert!(verify(dest.path()).unwrap().is_ok());
+    let again = export(dest.path(), &tracks, &[]).unwrap();
+    assert!(again.up_to_date);
+    assert_eq!((again.bytes_copied, again.analysis_files), (0, 0));
+    for (path, bytes, modified) in before {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+    for (t, (bytes, modified)) in tracks.iter().zip(originals) {
+        assert_eq!(std::fs::read(&t.source_path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&t.source_path).unwrap().modified().unwrap(), modified);
+    }
+}
+
 #[test]
 fn names_that_fat32_cannot_hold_are_made_safe() {
     let src = tempfile::tempdir().unwrap();
@@ -365,6 +553,56 @@ fn an_export_carries_a_readable_export_library_beside_the_pdb() {
         .unwrap();
     assert!(audio.starts_with("/Contents/"), "{audio}");
     assert!(dir.path().join(audio.trim_start_matches('/')).exists(), "{audio} is not on the stick");
+}
+
+#[test]
+fn fresh_exports_do_not_force_a_sub_column_in_either_library() {
+    for empty in [true, false] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        if empty {
+            assert!(rbl_export::create_library(dest.path(), None, &[], None).unwrap());
+        } else {
+            export(dest.path(), &[track(src.path(), 1, "One", "A")], &[]).unwrap();
+        }
+        assert_sub_column(dest.path(), None);
+    }
+}
+
+fn assert_sub_column(dest: &std::path::Path, expected: Option<i64>) {
+    let settings = rbl_onelibrary::settings::StickSettings::read(
+        &dest.join("PIONEER/rekordbox/exportLibrary.db"),
+    ).unwrap();
+    assert_eq!(settings.sub_column, expected, "OneLibrary column");
+
+    let bytes = std::fs::read(dest.join("PIONEER/rekordbox/export.pdb")).unwrap();
+    let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+    let selected: Vec<_> = pdb.rows(pdb.table(rbl_pdb::PageType::Sorts).unwrap())
+        .iter()
+        .filter_map(|row| {
+            let row = &bytes[row.offset..row.offset + 8];
+            (row[4] & 2 != 0).then(|| i64::from(u16::from_le_bytes([row[0], row[1]])))
+        })
+        .collect();
+    assert_eq!(selected, expected.into_iter().collect::<Vec<_>>(), "Device Library column");
+}
+
+#[test]
+fn explicit_and_existing_sub_column_choices_survive_in_both_libraries() {
+    use rbl_onelibrary::settings::StickSettings;
+
+    for choice in [None, Some(5), Some(21)] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        let tracks = [track(src.path(), 1, "One", "A")];
+        let defaults = StickSettings { sub_column: choice, ..StickSettings::default() };
+        rbl_export::export_with(dest.path(), &tracks, &[], Some(&defaults)).unwrap();
+        assert_sub_column(dest.path(), choice);
+
+        let other = StickSettings { sub_column: Some(2), ..StickSettings::default() };
+        rbl_export::export_with(dest.path(), &tracks, &[], Some(&other)).unwrap();
+        assert_sub_column(dest.path(), choice);
+    }
 }
 
 #[test]
@@ -890,6 +1128,43 @@ fn an_export_brings_an_old_pwv2_into_the_range_players_accept() {
     let parsed = rbl_anlz::Anlz::read(&saved).unwrap();
     assert_eq!(parsed.waveform(b"PWV2").unwrap().1, &[8, 15, 1, 15]);
     assert_eq!(parsed.waveform(b"PWAV").unwrap().1, &[0xa2, 0xe5, 0x03, 0x22]);
+}
+
+#[test]
+fn rgb_overview_export_fields_do_not_change_the_library_analysis() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = common::stick();
+    let mut t = track(src.path(), 1, "RGB Overview", "Artist");
+    let local = [90, 180, 15, 60, 40, 20, 12, 250, 6, 9, 8, 7];
+    let ext = rbl_anlz::AnlzBuilder::new().path("?/library.mp3")
+        .waveform_scroll(b"PWV4", 6, &local)
+        .waveform_scroll(b"PWV5", 2, &[0xff, 0x80, 0xe0, 0x40])
+        .finish();
+    let source_ext = src.path().join("library.EXT");
+    std::fs::write(&source_ext, &ext).unwrap();
+    std::fs::write(src.path().join("library.DAT"), &t.analysis[0].1).unwrap();
+    t.analysis.clear();
+    t.analysis_source = Some(src.path().join("library.DAT"));
+    let report = export(dest.path(), std::slice::from_ref(&t), &[]).unwrap();
+    assert!(report.skipped.is_empty());
+    let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+    let saved = dest.path().join(manifest.tracks[0].anlz_dir.trim_start_matches('/')).join("ANLZ0000.EXT");
+    let parsed = rbl_anlz::Anlz::read(&saved).unwrap();
+    assert_eq!(parsed.waveform(b"PWV4").unwrap().1, &[90, 255, 127, 60, 40, 20, 12, 255, 127, 9, 8, 7]);
+    assert_eq!(parsed.waveform(b"PWV5").unwrap().1, &[0xff, 0x80, 0xe0, 0x40]);
+    let snapshot = rbl_export::snapshot::Snapshot::read(dest.path()).unwrap();
+    for library in [snapshot.legacy.as_ref().unwrap(), snapshot.one.as_ref().unwrap()] {
+        let device_copy = dest.path().join(library.tracks[0].analysis.trim_start_matches('/')).with_extension("EXT");
+        assert_eq!(device_copy, saved, "both libraries point at the normalized analysis");
+    }
+    assert_eq!(std::fs::read(&source_ext).unwrap(), ext);
+    let mut older = manifest;
+    older.generation.as_mut().unwrap().transform_version = 1;
+    older.save(dest.path()).unwrap();
+    let refreshed = export(dest.path(), std::slice::from_ref(&t), &[]).unwrap();
+    assert_eq!(refreshed.bytes_copied, 0, "the existing audio is reused");
+    assert!(refreshed.metrics.analysis_bytes_read > 0, "an older receipt must reprocess the source analysis");
+    assert_eq!(std::fs::read(&source_ext).unwrap(), ext);
 }
 
 #[test]

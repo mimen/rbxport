@@ -417,6 +417,23 @@ describe("deleting", () => {
 });
 
 describe("what the deck is told when a write fails", () => {
+  it("reports a committed memory-limit refusal and releases the next save", async () => {
+    const message = "A track can have at most 10 memory cues or loops.";
+    const onError = vi.fn();
+    __setBackend({ edits: { addLoop: () => Promise.reject(new Error(message)) } } as unknown as Backend);
+    mount({ cues: [], onError, playingLoop: () => ({ inSeconds: 30, outSeconds: 32 }) });
+    act(() => memory.store());
+    await settle();
+    expect(onError).toHaveBeenLastCalledWith(message);
+    expect(sent).toEqual([]);
+    __setBackend(stubBackend());
+    act(() => memory.store());
+    await settle();
+    expect(sent).toEqual(["loop:track-1:memory:30000-32000:-"]);
+    expect(onError).toHaveBeenLastCalledWith(null);
+  });
+
+
   it("passes the backend's refusal up", async () => {
     const onError = vi.fn();
     __setBackend({
@@ -427,4 +444,29 @@ describe("what the deck is told when a write fails", () => {
     await settle();
     expect(onError).toHaveBeenLastCalledWith("the library is open read-only");
   });
+});
+
+it("refuses memory writes for a file identity but still calls its saved cues", async () => {
+  mount({ trackId: "file:/fixture/loose.wav", cuePoint: 2 });
+  expect(memory.canEdit).toBe(false);
+  act(() => { memory.store(); memory.remove(CUES[0]!); memory.callNumber(1); });
+  await settle();
+  expect(sent).toEqual([]);
+  expect(seeked).toEqual([1]);
+});
+
+it("stores a new track's memory cue while the previous track's write is pending", async () => {
+  let finishOld: (id: string) => void = () => {};
+  __setBackend({ edits: { addCue: (id: string) => {
+    sent.push(id);
+    return id === "memory-owner-A" ? new Promise<string>(resolve => { finishOld = resolve; }) : Promise.resolve("new B cue");
+  } } } as unknown as Backend);
+  mount({ trackId: "memory-owner-A", cues: [], cuePoint: 1 });
+  act(() => memory.store());
+  await settle();
+  mount({ trackId: "memory-owner-B", cues: [], cuePoint: 2 });
+  act(() => memory.store());
+  await settle();
+  expect(sent).toEqual(["memory-owner-A", "memory-owner-B"]);
+  await act(async () => { finishOld("old A cue"); await Promise.resolve(); });
 });

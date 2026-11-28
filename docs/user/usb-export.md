@@ -6,6 +6,10 @@ USB export writes player libraries and audio copies to a device. These
 preferences apply to playlist export and Sync Manager; compatibility
 conversion also applies to individual track export.
 
+If **Export Folder** or **Export Playlist** from the tree menu fails, its
+status-bar error remains visible instead of expiring. Click the message to
+open the log.
+
 ## Import from a USB device
 
 Sync Manager has two actions. **SYNC** writes the ticked playlists to the
@@ -99,6 +103,21 @@ rating import reads the old values as the same stars.
   folder ticks every playlist and intelligent playlist under it. The list
   updates when the library changes while the window is open; ticks on
   deleted playlists are removed.
+
+## Musical key notation on USB
+
+- **Preferences → View → Display Type → Key display format** controls how
+  RBXport displays keys and how new key analyses save them. Choose **Classic**
+  (`Ebm`) or **Alphanumeric** (`2A`). To change a track's stored key, edit its
+  Key field or run key analysis again. See [Analysis settings](analysis-settings.md).
+- **Preferences → DJ System → General → Key display format** sets the
+  default for USBs without a saved device setting.
+- For a USB that already has its own setting, select the USB under **Devices**
+  and choose **General → Key display format**. Sync preserves the setting saved
+  on that USB.
+
+Exports write each track's stored key to both Device Library and OneLibrary.
+The USB's display setting is stored separately from those track keys.
 
 ## Playlists on a stick
 
@@ -227,11 +246,19 @@ and saving. Stop works before publication; “Stop all exports” stops cancella
 jobs together. Saving must finish before eject. An interrupted export is
 recovered on the next explicit operation. Do not unplug while saving.
 
+If an older build left a journal after moving a track and reusing its old audio
+path for another track, retry Sync with the same USB attached. RBXport checks
+the saved receipts before restoring the previous export and continuing the sync. A retry can reuse unchanged audio from the restored
+library. If the saved files cannot be verified, RBXport leaves the recovery
+data on the USB and reports the failure.
+
 Missing sources keep a usable existing USB version and report a warning. Tracks
 without a usable copy are skipped. If audio changed but its analysis did not,
 re-analyse it before expecting current waveforms/cues. **Verify all files
 (slower)** in Preferences › USB Export › Sync reads exported audio and analysis to detect changes that preserve
-size and timestamps; ordinary sync uses inexpensive verified receipts.
+size and timestamps. The optional scan shows **Verifying all existing files**.
+Ordinary sync uses inexpensive verified receipts and still verifies changed
+files and databases before saving.
 
 Conversion changes export copies, preserving source audio and analysis timing.
 It updates device database/analysis paths and reuses unchanged conversions on
@@ -256,3 +283,32 @@ at 96 kHz. Tests cover stereo, duration, resampling alignment, MP3 bitrate,
 incremental reuse, format changes, source preservation, and failure before
 publication. FFmpeg generated that fixture; tests do not require it.
 Player behavior needs separate firmware/physical validation; see [Testing](../development/testing.md).
+
+## Experimental XDJ-R1 support
+
+Enable **XDJ-R1 support (experimental)** in Preferences > USB Export to add a legacy R1 library
+alongside Device Library and OneLibrary. It defaults to off and applies to all
+USB exports. Sync Manager's Sync preferences button opens the setting.
+Unsupported R1 formats are reported and remain in the normal libraries;
+Maximum CDJ compatibility can convert shared USB audio first. Foreign R1
+libraries or pending device edits block sync to preserve their data. Initial
+support exports only. Playback on an XDJ-R1 has not yet been verified;
+device-edit import and physical compatibility remain
+unverified. See [implementation and acceptance](../reference/xdj-r1.md).
+
+## Custom jog-display image
+
+In **Preferences → DJ System → General**, use **Import image file** to keep a
+JPEG or PNG as the image source. This changes only RBXport's own stored image.
+
+Select a connected drive under **Devices**, open its **General** tab, and use
+**Copy from Preferences** or **Import image file** in **Image On-Jog Display**.
+Select **CUSTOMIMAGE** to use the custom image or **ARTWORK** to use the loaded
+track's cover. Copying or deleting an image does not change this mode.
+**Delete image** removes only the selected drive's custom image.
+
+Images are converted to a square JPEG, up to 800 × 800 pixels, with black
+padding instead of cropping. JPEG/PNG sources are limited to 32 MiB and
+4096 × 4096 pixels. Existing custom images remain through ordinary exports.
+This workflow writes USB media; it does not send a custom image over LINK.
+If an interrupted export is pending, retry **Sync** before changing the image.

@@ -48,6 +48,12 @@ pub enum KeyOrder {
 pub trait Source: Send + Sync {
     /// The library as it is now.
     fn library(&self) -> Option<Arc<Library>>;
+    /// The analysis file bound to the captured index. Mutable sources must
+    /// capture its owner, association and share root together before file IO.
+    fn analysis_file(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<PathBuf> {
+        let relative = library.analysis_path.get(row as usize);
+        (!relative.is_empty()).then(|| rbl_anlz::resolve(&self.share_root(), relative))
+    }
     fn key_notation(&self) -> KeyNotation {
         KeyNotation::Alphanumeric
     }
@@ -157,9 +163,18 @@ struct BrowseCache {
     artwork_bytes: usize,
 }
 
+/// Parsed files are scoped to their library snapshot without retaining it.
+struct AnalysisCache {
+    epoch: u64,
+    entries: Vec<Arc<Parsed>>,
+}
+
 /// The three analysis files of one track, parsed, or `None` where absent.
 struct Parsed {
+    library: Weak<Library>,
     row: rbl_index::Row,
+    track: u64,
+    path: PathBuf,
     dat: Option<Anlz>,
     ext: Option<Anlz>,
     two_ex: Option<Anlz>,
@@ -240,7 +255,7 @@ pub struct IndexCatalog {
     /// but kept across sessions (#540).
     colour: Played,
     /// Most recently used last.
-    analysis: Mutex<Vec<Arc<Parsed>>>,
+    analysis: Mutex<AnalysisCache>,
     /// Menus and their visible rows are shared between every player session.
     /// Entries carry a weak library identity, so a reload makes them vanish.
     browse: Mutex<BrowseCache>,
@@ -254,7 +269,7 @@ impl IndexCatalog {
             source,
             played,
             colour: Played::default(),
-            analysis: Mutex::new(Vec::with_capacity(ANALYSIS_CACHE)),
+            analysis: Mutex::new(AnalysisCache { epoch: 0, entries: Vec::with_capacity(ANALYSIS_CACHE) }),
             browse: Mutex::new(BrowseCache::default()),
             link_history: Mutex::new(LinkHistory::default()),
         }
@@ -527,7 +542,7 @@ impl IndexCatalog {
                 .into_iter()
                 .map(|id| Row::Named {
                     id,
-                    name: color_name(id).to_owned(),
+                    name: library.color_name(id).to_owned(),
                 })
                 .collect(),
             Query::DurationMinutes => library
@@ -820,6 +835,11 @@ impl IndexCatalog {
                 });
                 view.rows.iter().map(|&row| (row, 0)).collect()
             }
+            TrackScope::Track(id) => library
+                .row_of_id(u64::from(*id))
+                .map(|row| (row, 0))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -1093,43 +1113,68 @@ impl IndexCatalog {
     }
 
     /// The parsed analysis files of a track, from the cache or the disk.
-    fn parsed(&self, library: &Library, row: rbl_index::Row) -> Option<Arc<Parsed>> {
-        {
+    fn parsed(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<Arc<Parsed>> {
+        self.parsed_with_reader(library, row, |path| {
+            std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok())
+        })
+    }
+
+    fn parsed_with_reader(
+        &self,
+        library: &Arc<Library>,
+        row: rbl_index::Row,
+        read: impl Fn(&std::path::Path) -> Option<Anlz>,
+    ) -> Option<Arc<Parsed>> {
+        let owner = Arc::downgrade(library);
+        let epoch = {
             let mut cache = self.analysis.lock();
-            if let Some(at) = cache.iter().position(|p| p.row == row) {
-                let hit = cache.remove(at);
-                cache.push(Arc::clone(&hit));
+            if let Some(at) = cache.entries.iter().position(|p| p.row == row && p.library.ptr_eq(&owner)) {
+                let hit = cache.entries.remove(at);
+                cache.entries.push(Arc::clone(&hit));
                 return Some(hit);
             }
-        }
-        let relative = library.analysis_path.get(row as usize);
-        if relative.is_empty() {
-            return None;
-        }
-        let dat_path = rbl_anlz::resolve(&self.source.share_root(), relative);
-        let read = |path: &std::path::Path| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|bytes| rbl_anlz::parse(&bytes).ok())
+            cache.epoch
         };
+        let dat_path = self.source.analysis_file(library, row)?;
+        let track = *library.ids.get(row as usize)?;
         let parsed = Arc::new(Parsed {
+            library: owner,
             row,
             dat: read(&dat_path),
             ext: read(&rbl_anlz::sibling(&dat_path, "EXT")),
             two_ex: read(&rbl_anlz::sibling(&dat_path, "2EX")),
+            track,
+            path: dat_path,
         });
         let mut cache = self.analysis.lock();
-        if cache.len() >= ANALYSIS_CACHE {
-            cache.remove(0);
+        // A read already in flight may finish, but a reload or analysis
+        // invalidation must prevent it from repopulating the cleared cache.
+        if cache.epoch == epoch {
+            if cache.entries.len() >= ANALYSIS_CACHE {
+                cache.entries.remove(0);
+            }
+            cache.entries.push(Arc::clone(&parsed));
         }
-        cache.push(Arc::clone(&parsed));
         Some(parsed)
+    }
+
+    /// Retire a completed track and rows sharing its exact published file.
+    /// IDs and paths were captured from each entry's library snapshot; `file`
+    /// is the resolved DAT used for publication. Only the bounded cache is
+    /// inspected; no Source calls, path normalization or file IO occur.
+    pub fn forget_analysis_for(&self, track: u64, file: &std::path::Path) {
+        let mut cache = self.analysis.lock();
+        // Increment even on a cold miss: a read may already be in flight.
+        cache.epoch = cache.epoch.wrapping_add(1);
+        cache.entries.retain(|parsed| parsed.track != track && parsed.path.as_path() != file);
     }
 
     /// Forgets parsed analysis files, for after a library reload or an
     /// analysis run: the next request reads the files again.
     pub fn forget_analysis(&self) {
-        self.analysis.lock().clear();
+        let mut cache = self.analysis.lock();
+        cache.epoch = cache.epoch.wrapping_add(1);
+        cache.entries.clear();
     }
 }
 
@@ -1154,20 +1199,6 @@ fn album_constrained(scope: &TrackScope) -> bool {
 
 fn track_number_visible(scope: &TrackScope) -> bool {
     album_constrained(scope) || matches!(scope, TrackScope::Matching(_))
-}
-
-fn color_name(id: u32) -> &'static str {
-    match id {
-        1 => "Pink",
-        2 => "Red",
-        3 => "Orange",
-        4 => "Yellow",
-        5 => "Green",
-        6 => "Aqua",
-        7 => "Blue",
-        8 => "Purple",
-        _ => "",
-    }
 }
 
 fn secondary_column(
@@ -1242,7 +1273,7 @@ fn secondary_column(
         }
         TrackColumn::Color => {
             let color = u32::from(library.color.get(at).copied().unwrap_or(0));
-            (color_name(color).to_owned(), color)
+            (library.color_name(color).to_owned(), color)
         }
         TrackColumn::Comment => (library.comment.get(at).to_owned(), 0),
         TrackColumn::OriginalArtist => details.map_or_else(
@@ -1397,11 +1428,14 @@ impl Catalog for IndexCatalog {
         // The database's row for what the index leaves out; a read that
         // fails costs those fields, not the reply.
         let details = self.source.details(&id.to_string());
-        let file_size = details
-            .as_ref()
-            .map(|d| d.file_size)
-            .filter(|&size| size > 0)
-            .or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()))
+        // A key-tag rewrite can change the file length before its saved size
+        // is refreshed. Describe the file NFS opens now, including an empty
+        // file; retain the library's size when no regular file is reachable.
+        let file_size = std::fs::metadata(&path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| metadata.len())
+            .or_else(|| details.as_ref().map(|d| d.file_size).filter(|&size| size > 0))
             .unwrap_or(0);
         let track_row = self.track_row(id, None)?;
         let key_name = track_row.key_name.clone();
@@ -1877,6 +1911,30 @@ mod tests {
                 Row::Date(v) => *v,
             })
             .collect()
+    }
+
+    #[test]
+    fn colours_are_served_under_the_librarys_own_names() {
+        let mut lib = library_from(&[
+            TestTrack { id: 10, color: 1, ..TestTrack::default() },
+            TestTrack { id: 11, color: 5, ..TestTrack::default() },
+        ]);
+        let mut names: [String; 8] = Default::default();
+        names[0] = "Opener".to_owned();
+        lib.set_color_names(names);
+        let c = IndexCatalog::new(Arc::new(Fixed(Arc::new(lib))), Played::default());
+        let colors: Vec<(u32, String)> = c
+            .list(&Query::Colors)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Named { id, name } => Some((id, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(colors.first(), Some(&(1, "Opener".to_owned())));
+        assert_eq!(colors.get(4), Some(&(5, "Green".to_owned())));
+        assert_eq!(c.track_row(10, Some(TrackColumn::Color)).unwrap().secondary_text, "Opener");
+        assert_eq!(c.track_row(11, Some(TrackColumn::Color)).unwrap().secondary_text, "Green");
     }
 
     #[test]
@@ -2776,6 +2834,63 @@ mod tests {
     }
 
     #[test]
+    fn a_track_scope_lists_just_that_track() {
+        let c = catalog();
+        let one = |id| {
+            ids(&c.list(&Query::Tracks {
+                scope: TrackScope::Track(id),
+                sort: Sort::Default,
+            }))
+        };
+        assert_eq!(one(10), [10]);
+        assert_eq!(one(99), [] as [u32; 0]);
+    }
+
+    /// XDJ-RX3 1.20 loading a search result: it searches, then asks `1200`
+    /// for the picked id and loads row 0 of that list. Answering with the
+    /// whole library loaded the first track by title instead.
+    #[test]
+    fn rx3_loads_the_search_result_it_picked() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+        const CTX: u32 = 0x0c03_0401;
+        let number = |m: &Message, i: usize| match m.arguments.get(i) {
+            Some(Argument::Number(n)) => *n,
+            _ => panic!("argument {i} of {m:?} is not a number"),
+        };
+        let mut s = rbl_dbserver::session::CatalogHandler::new(Arc::new(catalog())).open();
+        s.handle(&setup_request(1));
+        let search = s.handle(&Message::new(
+            2,
+            kind::SEARCH,
+            vec![
+                Argument::Number(0x0c07_0401),
+                Argument::Number(0),
+                Argument::Number(14),
+                Argument::String("SECOND".into()),
+                Argument::Number(0),
+            ],
+        ));
+        assert_eq!(number(&search[0], 1), 2);
+        // Zebra (10) is the second hit; Apple (11) is first by title.
+        let numbers = |tx, kind, args: &[u32]| {
+            Message::new(
+                tx,
+                kind,
+                args.iter().map(|&n| Argument::Number(n)).collect(),
+            )
+        };
+        let content = s.handle(&numbers(3, kind::CONTENT_TRACKS, &[CTX, 0, 10]));
+        assert_eq!(number(&content[0], 1), 1);
+        let rendered = s.handle(&numbers(4, kind::RENDER, &[CTX, 0, 1, 0, 1, 0]));
+        assert_eq!(rendered[1].kind, kind::MENU_ITEM);
+        assert_eq!(number(&rendered[1], 1), 10);
+        // Without an id it stays the all-track alias.
+        let all = s.handle(&numbers(5, kind::CONTENT_TRACKS, &[CTX, 0]));
+        assert_eq!(number(&all[0], 1), 3);
+    }
+
+    #[test]
     fn track_details_come_from_the_index_with_the_absolute_path() {
         let c = catalog();
         let details = c.track(10).unwrap();
@@ -2785,6 +2900,157 @@ mod tests {
         assert_eq!(details.date_added, "2025-03-04");
         assert_eq!(details.row.bpm_x100, 12_800);
         assert!(c.track(99).is_none());
+    }
+
+    struct AnalysisSource {
+        library: Mutex<Arc<Library>>,
+        root: PathBuf,
+    }
+
+    impl Source for AnalysisSource {
+        fn library(&self) -> Option<Arc<Library>> { Some(Arc::clone(&self.library.lock())) }
+        fn share_root(&self) -> PathBuf { self.root.clone() }
+        fn details(&self, _id: &str) -> Option<rbl_db::details::TrackDetails> { None }
+    }
+
+    fn analysis_library(path: &str) -> Arc<Library> {
+        let mut library = library_from(&[TestTrack { id: 10, ..TestTrack::default() }]);
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        library.analysis_path.push(path);
+        Arc::new(library)
+    }
+
+    fn write_preview(root: &std::path::Path, path: &str, value: u8) {
+        let path = rbl_anlz::resolve(root, path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, rbl_anlz::AnlzBuilder::new().waveform_preview(b"PWAV", &[value]).finish()).unwrap();
+    }
+
+    #[test]
+    fn analysis_cache_binds_a_row_to_its_library_without_retaining_the_library() {
+        let root = tempfile::tempdir().unwrap();
+        write_preview(root.path(), "/old.DAT", 2);
+        write_preview(root.path(), "/new.DAT", 9);
+        let old = analysis_library("/old.DAT");
+        let weak = Arc::downgrade(&old);
+        let source = Arc::new(AnalysisSource { library: Mutex::new(old.clone()), root: root.path().into() });
+        let catalog = IndexCatalog::new(source.clone(), Played::default());
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[2], &[])));
+        *source.library.lock() = analysis_library("/new.DAT");
+        drop(old);
+        assert!(weak.upgrade().is_none(), "the cache must not retain a whole old library");
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
+    }
+
+    fn preview_after_late_read(replace_library: bool, missing: bool) {
+        preview_after_late_read_with_target(replace_library, missing, false);
+    }
+
+    fn preview_after_late_read_with_target(replace_library: bool, missing: bool, targeted: bool) {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        if !missing { write_preview(root.path(), "/old.DAT", 2); }
+        let old = analysis_library("/old.DAT");
+        let source = Arc::new(AnalysisSource { library: Mutex::new(old.clone()), root: root.path().into() });
+        let catalog = Arc::new(IndexCatalog::new(source.clone(), Played::default()));
+        let reader = catalog.clone();
+        let (entered, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            reader.parsed_with_reader(&old, 0, |path| {
+                let result = std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok());
+                if path.extension().is_some_and(|ext| ext == "DAT") {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                }
+                result
+            })
+        });
+        waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let current = if replace_library { analysis_library("/new.DAT") } else { source.library().unwrap() };
+        write_preview(root.path(), current.analysis_path.get(0), 9);
+        let changed_file = rbl_anlz::resolve(root.path(), current.analysis_path.get(0));
+        *source.library.lock() = current;
+        // This must complete while file IO is paused, and must prevent its
+        // already-started read from repopulating the cache afterward.
+        if targeted { catalog.forget_analysis_for(10, &changed_file); }
+        else { catalog.forget_analysis(); }
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
+    }
+
+    #[test]
+    fn a_late_read_cannot_repopulate_analysis_after_library_replacement() {
+        preview_after_late_read(true, false);
+    }
+
+    #[test]
+    fn a_late_read_cannot_repopulate_analysis_after_same_library_invalidation() {
+        preview_after_late_read(false, false);
+    }
+
+    #[test]
+    fn a_late_missing_read_cannot_hide_analysis_after_same_library_invalidation() {
+        preview_after_late_read(false, true);
+    }
+
+    #[test]
+    fn targeted_completion_rejects_an_already_started_fill_without_a_cached_entry() {
+        preview_after_late_read_with_target(false, false, true);
+        preview_after_late_read_with_target(false, true, true);
+    }
+
+    #[test]
+    fn targeted_completion_keeps_unrelated_previews_cached() {
+        let root = tempfile::tempdir().unwrap();
+        write_preview(root.path(), "/target.DAT", 2);
+        write_preview(root.path(), "/other.DAT", 7);
+        let mut library = library_from(&[
+            TestTrack { id: 10, ..TestTrack::default() },
+            TestTrack { id: 20, ..TestTrack::default() },
+        ]);
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        library.analysis_path.push("/target.DAT");
+        library.analysis_path.push("/other.DAT");
+        let source = AnalysisSource { library: Mutex::new(Arc::new(library)), root: root.path().into() };
+        let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        let preview = Wanted::WaveformPreview;
+        assert_eq!(catalog.analysis(10, &preview), Some(blobs::waveform_preview_blob(&[2], &[])));
+        let other = catalog.analysis(20, &preview);
+        assert_eq!(other, Some(blobs::waveform_preview_blob(&[7], &[])));
+        std::fs::remove_file(root.path().join("other.DAT")).unwrap();
+        write_preview(root.path(), "/target.DAT", 9);
+        catalog.forget_analysis_for(10, &root.path().join("target.DAT"));
+        assert_eq!(catalog.analysis(10, &preview), Some(blobs::waveform_preview_blob(&[9], &[])));
+        assert_eq!(catalog.analysis(20, &preview), other, "unrelated data is still cached");
+        catalog.forget_analysis();
+        assert_eq!(catalog.analysis(20, &preview), None, "a full reload still clears every entry");
+    }
+
+    #[test]
+    fn analysis_cache_keeps_its_bounded_least_recently_used_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut library = library_from(&(0..=ANALYSIS_CACHE).map(|row| TestTrack {
+            id: row as u64 + 1, ..TestTrack::default()
+        }).collect::<Vec<_>>());
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        for row in 0..=ANALYSIS_CACHE { library.analysis_path.push(&format!("/{row}.DAT")); }
+        let library = Arc::new(library);
+        let catalog = IndexCatalog::new(Arc::new(Fixed(library.clone())), Played::default());
+        let reads = AtomicUsize::new(0);
+        let read = |path: &std::path::Path| {
+            if path.extension().is_some_and(|ext| ext == "DAT") { reads.fetch_add(1, Ordering::Relaxed); }
+            None
+        };
+        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), read); }
+        assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE);
+        catalog.parsed_with_reader(&library, 0, read);
+        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), read);
+        catalog.parsed_with_reader(&library, 0, read);
+        assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 1, "the touched row remains cached");
+        catalog.parsed_with_reader(&library, 1, read);
+        assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 2, "the oldest untouched row was evicted");
     }
 
     #[test]

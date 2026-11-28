@@ -1,10 +1,10 @@
 /** @vitest-environment jsdom */
-import { act } from "react";
+import { act, startTransition, StrictMode, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setBackend } from "@/ipc/client";
-import type { Backend, GridState, GridEdit, GridEditOptions } from "@/ipc/types";
+import type { Backend, GridState, GridEdit, GridEditOptions, DeviceTrackSource } from "@/ipc/types";
 import { SHIFT_MS, HELD_SHIFT_MS, MAX_STRETCH_MS } from "@/lib/gridEdit";
 import { useGridEditor, type GridEditorActions } from "./useGridEditor";
 
@@ -42,16 +42,20 @@ let edits: {
 };
 
 interface ProbeProps {
+  deviceSource?: DeviceTrackSource | undefined;
   trackId: string | null;
   state: GridState | null;
   readOnly: boolean;
   dynamic?: boolean;
+  suspend?: boolean;
 }
 
 /** Mounts the hook and hands the test what it returned. */
-function Probe({ trackId, state, readOnly, dynamic = false }: ProbeProps) {
+const never = new Promise<void>(() => {});
+
+function Probe({ trackId, deviceSource, state, readOnly, dynamic = false, suspend = false }: ProbeProps) {
   grid = useGridEditor({
-    trackId,
+    trackId, deviceSource,
     deck: "a",
     state,
     setState,
@@ -61,13 +65,16 @@ function Probe({ trackId, state, readOnly, dynamic = false }: ProbeProps) {
     isDynamicFrom: () => dynamic,
     onNudge,
   });
+  // A speculative render reaches the hook before suspending.
+  // eslint-disable-next-line @typescript-eslint/only-throw-error
+  if (suspend) throw never;
   return null;
 }
 
 function mount(props: Partial<ProbeProps> = {}) {
   const full: ProbeProps = { trackId: "t1", state: gridState(), readOnly: false, ...props };
   act(() => {
-    root.render(<Probe {...full} />);
+    root.render(<Suspense fallback={null}><Probe {...full} /></Suspense>);
   });
 }
 
@@ -215,7 +222,7 @@ describe("recovered grid control behavior", () => {
     expect(edits.gridEdit).toHaveBeenCalledTimes(2);
   });
   it("validates typed BPM and sends a tempo edit", async () => {
-    mount(); act(() => { grid.setBpm("20"); grid.setBpm("500"); }); await settle();
+    mount(); act(() => { grid.setBpm("0"); grid.setBpm("20"); grid.setBpm("500"); }); await settle();
     expect(edits.gridEdit).not.toHaveBeenCalled();
     act(() => grid.setBpm("128.5")); await settle();
     expect(edits.gridEdit.mock.calls[0]?.[1]).toEqual({ kind: "tempo", bpmX100: 12850, anchorMs: 0 });
@@ -227,9 +234,64 @@ describe("recovered grid control behavior", () => {
   });
   it("allows unlocking a locked grid but refuses edits", async () => {
     mount({state: gridState({locked: true})});
-    act(() => { grid.double(); grid.toggleLock(); }); await settle();
+    act(() => { grid.double(); grid.mark(); grid.toggleLock(); }); await settle();
     expect(edits.gridEdit).not.toHaveBeenCalled(); expect(edits.gridLock).toHaveBeenCalledWith("t1", false);
   });
+  it("edits a Devices tree track's grid but never sets its lock (#660)", async () => {
+    mount({ trackId: "file:/Volumes/TEST/Contents/a.mp3", state: gridState({ lockable: false }) });
+    expect(grid.canEdit).toBe(true);
+    act(() => { grid.double(); grid.toggleLock(); }); await settle();
+    expect(edits.gridEdit.mock.calls[0]?.[0]).toBe("file:/Volumes/TEST/Contents/a.mp3");
+    expect(edits.gridLock).not.toHaveBeenCalled();
+  });
+  it("the downbeat button keeps its existing edit and loaded device source", async () => {
+    const source: DeviceTrackSource = { path: "/Volumes/TEST", format: "oneLibrary", trackId: 7 };
+    const id = "file:/Volumes/TEST/Contents/a.mp3";
+    mount({ trackId: id, deviceSource: source, state: gridState({ lockable: false }) });
+    playhead = 1600;
+    act(() => grid.mark()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledWith(id, { kind: "downbeat", timeMs: 1600 }, { deck: "a", deviceSource: source });
+  });
+  it("binds edit, undo and redo to the loaded device row", async () => {
+    const source: DeviceTrackSource = { path: "/Volumes/TEST", format: "oneLibrary", trackId: 7 };
+    mount({ trackId: "file:/Volumes/TEST/Contents/a.mp3", deviceSource: source, state: gridState({ lockable: false }) });
+    act(() => grid.double()); await settle();
+    expect(edits.gridEdit.mock.calls[0]?.[2]).toMatchObject({ deviceSource: source });
+    act(() => grid.undo()); await settle();
+    act(() => grid.redo()); await settle();
+    expect(edits.gridUndo).toHaveBeenCalledWith("file:/Volumes/TEST/Contents/a.mp3", "a", source);
+    expect(edits.gridRedo).toHaveBeenCalledWith("file:/Volumes/TEST/Contents/a.mp3", "a", source);
+  });
+
+  it("drops a queued edit when the same audio switches device libraries", async () => {
+    const path = "/Volumes/TEST";
+    const id = "file:/Volumes/TEST/Contents/a.mp3";
+    mount({ trackId: id, deviceSource: { path, format: "deviceLibrary", trackId: 1 } });
+    act(() => grid.double());
+    mount({ trackId: id, deviceSource: { path, format: "oneLibrary", trackId: 9 } });
+    await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+  });
+
+  it("binds a held device-grid shift to the loaded row without a stale deck reset", async () => {
+    const source: DeviceTrackSource = { path: "/Volumes/TEST", format: "oneLibrary", trackId: 7 };
+    mount({ trackId: "file:/Volumes/TEST/Contents/a.mp3", deviceSource: source });
+    act(() => grid.shift(1, true)); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledWith("file:/Volumes/TEST/Contents/a.mp3",
+      { kind: "nudge", ms: HELD_SHIFT_MS }, { deviceSource: source });
+    expect((edits.gridEdit.mock.calls[0]?.[2] as GridEditOptions).deck).toBeUndefined();
+  });
+
+  it("does not send a queued device-grid shift after switching libraries", async () => {
+    const path = "/Volumes/TEST", id = "file:/Volumes/TEST/Contents/a.mp3";
+    mount({ trackId: id, deviceSource: { path, format: "deviceLibrary", trackId: 1 } });
+    act(() => grid.shift(1));
+    mount({ trackId: id, deviceSource: { path, format: "oneLibrary", trackId: 9 } });
+    await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+    expect(grid.nudging).toBe(false);
+  });
+
   it("clears scope when loading another track", async () => {
     mount(); act(() => grid.adjustFrom()); await settle();
     mount({trackId: "t2"}); expect(grid.fromMs).toBeNull();
@@ -270,4 +332,171 @@ describe("recovered grid control behavior", () => {
     edits.gridEdit.mockRejectedValue({message: "write failed"}); mount();
     act(() => grid.double()); await settle(); expect(onError).toHaveBeenCalledWith("write failed");
   });
+  it("retains the native reason when a grid publication is refused", async () => {
+    edits.gridEdit.mockRejectedValue({ message: "Could not update USB.", detail: "The paired row changed." }); mount();
+    act(() => grid.double()); await settle();
+    expect(onError).toHaveBeenCalledWith("Could not update USB. The paired row changed.");
+  });
+});
+
+
+describe("grid edit session ownership", () => {
+  it("retires queued edits and returned state across A to B to A", async () => {
+    let finish: (state: GridState) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>(resolve => { finish = resolve; }));
+    mount(); act(() => grid.double()); await settle();
+    act(() => grid.halve());
+    mount({ trackId: "t2" }); mount();
+    setState.mockClear(); onError.mockClear();
+    await act(async () => { finish(gridState({ bpmX100: 25600 })); await Promise.resolve(); }); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledTimes(1);
+    expect(setState).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    act(() => grid.halve()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledTimes(2);
+    expect(setState).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report an old failure to the returned A session", async () => {
+    let fail: (error: Error) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>((_resolve, reject) => { fail = reject; }));
+    mount(); act(() => grid.double()); await settle();
+    mount({ trackId: "t2" }); mount(); onError.mockClear();
+    await act(async () => { fail(new Error("old grid failure")); await Promise.resolve(); }); await settle();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("keeps committed A active when a B render is abandoned", async () => {
+    mount();
+    const committed = grid;
+    await act(async () => {
+      startTransition(() => root.render(<Suspense fallback={null}><Probe
+        trackId="t2" state={gridState()} readOnly={false} suspend
+      /></Suspense>));
+      await Promise.resolve();
+    });
+    act(() => committed.double()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledWith("t1", { kind: "double" }, { deck: "a" });
+    expect(setState).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not notify after unmount", async () => {
+    let finish: (state: GridState) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>(resolve => { finish = resolve; }));
+    mount(); act(() => grid.double()); await settle();
+    act(() => root.render(null)); setState.mockClear(); onError.mockClear();
+    await act(async () => { finish(gridState()); await Promise.resolve(); }); await settle();
+    expect(setState).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+  it("does not clear a newer session's validation error when an old edit succeeds", async () => {
+    let finish: (state: GridState) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>(resolve => { finish = resolve; }));
+    mount(); act(() => grid.double()); await settle();
+    mount({ trackId: "t2" }); mount();
+    act(() => grid.setBpm("wrong"));
+    expect(onError).toHaveBeenLastCalledWith("Enter a BPM from 40 to 499.");
+    onError.mockClear();
+    await act(async () => { finish(gridState()); await Promise.resolve(); }); await settle();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("retires retained callbacks across A to B to A", async () => {
+    mount(); const old = grid.double;
+    mount({ trackId: "t2" }); mount();
+    act(() => old()); await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+    act(() => grid.double()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not dispatch after the old session's delayed confirmation", async () => {
+    let finish: (allowed: boolean) => void = () => {};
+    confirm.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    mount({ dynamic: true }); act(() => grid.setBpm("128")); await settle();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    mount({ trackId: "t2" }); mount({ dynamic: true });
+    await act(async () => { finish(true); await Promise.resolve(); }); await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the committed session usable through StrictMode setup and cleanup", async () => {
+    act(() => root.render(<StrictMode><Suspense fallback={null}><Probe
+      trackId="t1" state={gridState()} readOnly={false}
+    /></Suspense></StrictMode>));
+    act(() => grid.double()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledTimes(1);
+    expect(setState).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenLastCalledWith(null);
+  });
+
+  it("retired local controls cannot nudge, validate, tap, or change scope on fresh A", async () => {
+    mount(); const old = grid;
+    mount({ trackId: "t2" }); mount();
+    playhead = 1400;
+    act(() => grid.adjustFrom()); await settle();
+    expect(grid.fromMs).toBe(1400);
+    setState.mockClear(); onError.mockClear(); onNudge.mockClear(); edits.gridEdit.mockClear();
+    act(() => { old.shift(1); old.setBpm("bad"); old.tap(); old.adjustAll(); });
+    await settle();
+    expect(onNudge).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(grid.nudging).toBe(false);
+    expect(grid.fromMs).toBe(1400);
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+    act(() => grid.adjustAll());
+    act(() => grid.tap()); tick(500); act(() => grid.tap()); await settle();
+    expect(grid.tapBpmX100).toBe(12000);
+  });
+
+  it("a retired stretch cannot join the fresh session's waiting batch", async () => {
+    mount(); const old = grid;
+    mount({ trackId: "t2" }); mount();
+    let finish: (state: GridState) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>(resolve => { finish = resolve; }));
+    act(() => grid.double()); await settle();
+    act(() => { grid.stretch(1); old.stretch(1); });
+    await act(async () => { finish(gridState()); await Promise.resolve(); }); await settle();
+    expect(edits.gridEdit.mock.calls.map(call => call[1] as GridEdit)).toEqual([
+      { kind: "double" }, { kind: "stretch", byMs: -1, timeMs: 0 },
+    ]);
+  });
+
+  it.each(["protection", "lock"] as const)("rechecks current %s before a delayed tempo confirmation writes", async restriction => {
+    let finish: (allowed: boolean) => void = () => {};
+    confirm.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    mount({ dynamic: true }); act(() => grid.setBpm("128")); await settle();
+    mount({ dynamic: true, readOnly: restriction === "protection", state: gridState({ locked: restriction === "lock" }) });
+    await act(async () => { finish(true); await Promise.resolve(); }); await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+  });
+
+  it("retires a protected queue and allows fresh nudge and stretch after unprotecting", async () => {
+    let finish: (state: GridState) => void = () => {};
+    edits.gridEdit.mockImplementationOnce(() => new Promise<GridState>(resolve => { finish = resolve; }));
+    mount(); act(() => grid.shift(1)); await settle();
+    act(() => { grid.shift(1); grid.stretch(1); });
+    mount({ readOnly: true });
+    expect(grid.nudging).toBe(false);
+    mount();
+    await act(async () => { finish(gridState()); await Promise.resolve(); }); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledTimes(1);
+    act(() => grid.shift(-1)); await settle();
+    expect(grid.nudging).toBe(false);
+    act(() => grid.stretch(-1)); await settle();
+    expect(edits.gridEdit.mock.calls.map(call => call[1] as GridEdit)).toEqual([
+      { kind: "nudge", ms: SHIFT_MS }, { kind: "nudge", ms: -SHIFT_MS },
+      { kind: "stretch", byMs: 1, timeMs: 0 },
+    ]);
+  });
+
+  it("retains Adjust from scope across protection changes and allows unlocking", async () => {
+    mount(); playhead = 900; act(() => grid.adjustFrom()); await settle();
+    mount({ readOnly: true }); mount();
+    expect(grid.fromMs).toBe(900);
+    mount({ state: gridState({ locked: true }) });
+    act(() => grid.toggleLock()); await settle();
+    expect(edits.gridLock).toHaveBeenCalledWith("t1", false);
+  });
+
 });

@@ -162,6 +162,14 @@ impl Shell {
         run(commands::deck_state(self.player())).unwrap()
     }
 
+    fn wait_for_ticker_to_stop(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.player().ticking().load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the idle ticker did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn preview(&self) -> State<'_, Arc<Preview>> {
         self.app.state::<Arc<Preview>>()
     }
@@ -395,6 +403,34 @@ fn a_full_page_stays_inside_the_ipc_response_budget() {
         rows.len(),
         bytes as f64 / 1024.0,
     );
+}
+
+#[test]
+fn requested_system_date_labels_share_the_row_and_info_response_without_rewriting_dates() {
+    let s = shell_prepared(Shape::default(), |_, location| {
+        let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+        db.connection().execute("UPDATE djmdContent SET StockDate='2025-03-04 23:59:00 -11:00', ReleaseDate='2025-03-04', DateCreated='2025-03-04'", []).unwrap();
+    });
+    let (view, _) = s.open(collection_spec());
+    let plain = run(commands::fetch_rows(s.state(), view, 0, 2, None)).unwrap();
+    assert!(plain.iter().all(|row| row.date_labels.is_empty()));
+    let columns = ["dateAdded", "releaseDate", "dateCreated", "fileCreated", "unknownDate"].map(str::to_owned).to_vec();
+    let page = run(commands::fetch_rows(s.state(), view, 0, 2, Some(columns))).unwrap();
+    for row in &page {
+        assert_eq!(row.date_labels.len(), 4);
+        assert_ne!(row.date_labels["dateAdded"], "");
+        assert_eq!(row.date_labels["dateAdded"], row.date_labels["releaseDate"]);
+        assert_eq!(row.date_labels["dateAdded"], row.date_labels["dateCreated"]);
+        assert_eq!(row.date_labels["fileCreated"], "", "fixture audio does not exist");
+        assert_eq!(row.date_added, "2025-03-04 23:59:00 -11:00");
+        assert_eq!(row.release_date, "2025-03-04");
+    }
+    let info = run(details::track_details(s.state(), page[0].id.clone())).unwrap();
+    assert_eq!(info.date_created, "2025-03-04");
+    assert_eq!(info.date_created_label, page[0].date_labels["dateCreated"]);
+    let db = Db::open(s.location.clone(), OpenMode::ReadOnly).unwrap();
+    let stored: (String, String, String) = db.connection().query_row("SELECT StockDate, ReleaseDate, DateCreated FROM djmdContent WHERE ID=?1", [&page[0].id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+    assert_eq!(stored, ("2025-03-04 23:59:00 -11:00".into(), "2025-03-04".into(), "2025-03-04".into()));
 }
 
 #[test]
@@ -1324,6 +1360,43 @@ fn playlist_add_reports_only_stored_visible_membership() {
     assert_eq!(ids(&s.playlist_rows(&playlist)), [track.as_str()]);
 }
 
+#[test]
+fn a_cross_playlist_append_is_visible_at_position_88_after_a_fresh_library_read() {
+    let s = shell_with_shape(Shape { tracks: 88, playlists: 2, tracks_per_playlist: 0, history_sessions: 0, start_usn: 1000 });
+    let source = playlist_id(0);
+    let destination = playlist_id(1);
+    let copied = track_id(87);
+    let initial: Vec<_> = (0..87).map(track_id).collect();
+    run(commands::add_tracks_to_playlist(s.handle(), s.state(), destination.clone(), initial, None, None)).unwrap();
+    run(commands::add_tracks_to_playlist(s.handle(), s.state(), source.clone(), vec![copied.clone()], None, None)).unwrap();
+    assert_eq!(s.playlist_rows(&destination).len(), 87);
+    assert!(run(commands::playlist_duplicates(s.state(), destination.clone(), vec![copied.clone()])).unwrap().is_empty());
+    let added = run(commands::add_tracks_to_playlist(s.handle(), s.state(), destination.clone(), vec![copied.clone()], None, None)).unwrap();
+    assert_eq!(added.added, 1);
+    let rows = s.playlist_rows(&destination);
+    assert_eq!(rows.len(), 88);
+    assert_eq!((&rows[87].id, rows[87].track_no), (&copied, 88));
+    assert_eq!(ids(&s.playlist_rows(&source)), [copied.as_str()], "copying does not remove source membership");
+    let title = rows[87].title.clone();
+    let (searched, _) = s.open(ViewSpecDto { query: title.clone(), ..playlist_spec(&destination) });
+    assert!(s.rows(searched).iter().any(|row| row.id == copied && row.track_no == 88));
+
+    // Discard the command's live index and rebuild from an independent
+    // read-only database connection, as a subsequent app start would.
+    let db = Db::open(s.location.clone(), OpenMode::ReadOnly).unwrap();
+    let (reopened, _) = rbl_index::load(&db).unwrap();
+    let destination_index = reopened.playlists().index_of(destination.parse().unwrap()).unwrap();
+    let spec = rbl_index::ViewSpec { source: rbl_index::TrackSource::Playlist(destination_index),
+        sort: rbl_index::SortColumn::TrackNo, descending: false, query: String::new(), filter: Default::default() };
+    let view = reopened.open_view(&spec);
+    assert_eq!(view.len(), 88);
+    assert_eq!(reopened.ids[view.rows[87] as usize].to_string(), copied);
+    assert_eq!(view.track_no_at(87), 88);
+    let narrowed = reopened.open_view(&rbl_index::ViewSpec { query: title, ..spec });
+    let at = narrowed.rows.iter().position(|row| reopened.ids[*row as usize].to_string() == copied).unwrap();
+    assert_eq!(narrowed.track_no_at(at), 88);
+}
+
 /// #499: a reorder, and Renumber Track Order, which comes the same way, is
 /// one Undo that puts the old order back; Redo the new one.
 #[test]
@@ -2216,6 +2289,60 @@ fn a_memory_cue_saved_by_the_command_survives_a_library_reopen() {
     assert_eq!((saved[0].id.to_string(), saved[0].position_ms, saved[0].kind), (added, 12_500, 0));
 }
 
+#[test]
+fn issue_608_collection_cue_read_does_not_accept_linux_usb_file_ids() {
+    let s = shell();
+    let collection_id = track_id(4);
+    run(cues::add_cue(
+        s.handle(),
+        s.state(),
+        collection_id.clone(),
+        CueKind::Hot('A'),
+        25,
+    ))
+    .unwrap();
+    let collection_cues = run(commands::track_cues(s.state(), collection_id)).unwrap();
+    assert_eq!(collection_cues.len(), 1);
+    assert_eq!(
+        (
+            collection_cues[0].letter.as_str(),
+            collection_cues[0].position_ms
+        ),
+        ("A", 25)
+    );
+
+    for usb_id in [
+        "file:/run/media/tester/TEST_USB/Contents/Artist/Album/Track.wav",
+        "file:/run/media/tester/TEST_USB/contents/artist/album/track.wav",
+        "file:/run/media/tester/test_usb/Contents/Artist/Album/Track.wav",
+    ] {
+        assert!(run(commands::track_cues(s.state(), usb_id.into())).unwrap().is_empty(),
+            "file: IDs cannot resolve the collection row, regardless of mount or folder case: {usb_id}");
+    }
+}
+
+/// The directory the file system holding `folder` is mounted at, with a
+/// trailing `/`; `None` off Linux or on the root file system.
+fn linux_mount_point(folder: &std::path::Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata(folder).ok()?.dev();
+        let mut mount = folder;
+        for a in folder.ancestors().skip(1) {
+            if std::fs::metadata(a).map(|m| m.dev()).ok() != Some(dev) {
+                break;
+            }
+            mount = a;
+        }
+        if mount != std::path::Path::new("/") {
+            return Some(format!("{}/", mount.to_string_lossy().trim_end_matches('/')));
+        }
+    }
+    let _ = folder;
+    None
+}
+
 /// A drive library's Location, in the Info panel and the browser column, is
 /// the path rekordbox shows: the stored `FolderPath` with `BaseDBDrive`
 /// swapped for `CurrentDBDrive` (`replaceDrivePath`), not the raw column.
@@ -2224,6 +2351,7 @@ fn a_drive_librarys_location_reads_under_the_drives_current_mount() {
     let s = shell();
     let track = track_id(3);
     let location = s.state().location().unwrap();
+    let folder = location.master_db.parent().unwrap().to_path_buf();
     fixture::point_at_audio(&location, 3, "/Volumes/Music/Tracks/a.mp3", 300).unwrap();
     let writer = rbl_db::write::Writer::open(location, s._dir.path().join("drive-backups")).unwrap();
     writer
@@ -2234,9 +2362,13 @@ fn a_drive_librarys_location_reads_under_the_drives_current_mount() {
     drop(writer);
 
     // On Windows a fixture folder off the default sits on a lettered drive,
-    // which rekordbox takes as the current drive instead.
+    // which rekordbox takes as the current drive instead. On Linux a fixture
+    // folder on its own file system (a tmpfs /tmp) is taken the same way, as
+    // that mount.
     let expected = if cfg!(windows) {
         format!("{}/Tracks/a.mp3", &s._dir.path().to_string_lossy()[..2])
+    } else if let Some(mount) = linux_mount_point(&folder) {
+        format!("{mount}Tracks/a.mp3")
     } else {
         "/Volumes/Music 1/Tracks/a.mp3".to_owned()
     };
@@ -2365,6 +2497,78 @@ fn a_conversion_stops_at_the_last_free_hot_slot_and_a_track_with_no_memory_cues_
 }
 
 // ---------------------------------------------------------------- playing
+
+#[test]
+fn paused_move_commands_restart_the_tick_after_the_idle_ticker_stops() {
+    for grid in [false, true] {
+        let s = shell();
+        let audio = s._dir.path().join("Paused Move.wav");
+        write_wav(&audio, 10);
+        let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+        let id = report.tracks[0].id.clone();
+        run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "a".into(), id, 1)).unwrap();
+        let loaded = s.pull_until("the paused deck to load", |t| t.a.loaded);
+        assert!(!loaded.a.playing);
+
+        s.wait_for_ticker_to_stop();
+        let (sent, received) = std::sync::mpsc::channel();
+        s.app.listen("deck:tick", move |event| {
+            let _ = sent.send(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        if grid {
+            let times = (0..=20).map(|beat| f64::from(beat) * 500.0).collect();
+            run(commands::deck_move_grid(s.handle(), s.player(), "a".into(), times, 2.0)).unwrap();
+        } else {
+            run(commands::deck_move(s.handle(), s.player(), "a".into(), 1_000.0)).unwrap();
+        }
+        s.pull_until("the paused move to reach the engine", |t| t.a.frames == i64::from(RATE));
+        let tick = loop {
+            let tick = received.recv_timeout(Duration::from_secs(2)).expect("a paused move must publish a new deck tick without PLAY");
+            if tick["a"]["frames"].as_i64() == Some(i64::from(RATE)) { break tick; }
+        };
+        assert_eq!(tick["a"]["frames"].as_i64(), Some(i64::from(RATE)));
+        assert_eq!(tick["a"]["playing"].as_bool(), Some(false));
+        assert!(tick["a"]["generation"].as_u64().unwrap() > u64::from(loaded.a.generation));
+    }
+}
+
+#[test]
+fn a_paused_move_requested_from_the_final_idle_tick_is_not_lost() {
+    let s = shell();
+    let audio = s._dir.path().join("Closing Tick.wav");
+    write_wav(&audio, 10);
+    let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+    run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "a".into(), report.tracks[0].id.clone(), 1)).unwrap();
+    s.pull_until("the paused deck to load", |t| t.a.loaded);
+    s.wait_for_ticker_to_stop();
+
+    let (sent, received) = std::sync::mpsc::channel();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let handle = s.handle();
+    let listener = s.app.listen("deck:tick", move |event| {
+        let tick: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        let at = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        // The fifth silent tick is the one after which the ticker stops.
+        // Request a move inside its synchronous native event callback, while
+        // the ticker still owns its running flag but has sampled the old head.
+        if at == 5 {
+            run(commands::deck_move(handle.clone(), handle.state::<Arc<Player>>(), "a".into(), 1_000.0)).unwrap();
+        }
+        let _ = sent.send((at, tick));
+    });
+    rbxport_lib::player::start_ticker(&s.handle());
+    while received.recv_timeout(Duration::from_secs(2)).unwrap().0 != 5 {}
+    s.pull_until("the move from the final tick to reach the engine", |t| t.a.frames == i64::from(RATE));
+    loop {
+        let (_, tick) = received.recv_timeout(Duration::from_secs(2)).expect("a move requested during the final idle tick must publish its new head");
+        if tick["a"]["frames"].as_i64() == Some(i64::from(RATE)) {
+            assert_eq!(tick["a"]["playing"].as_bool(), Some(false));
+            break;
+        }
+    }
+    s.app.unlisten(listener);
+    s.wait_for_ticker_to_stop();
+}
 
 #[test]
 fn an_imported_file_goes_into_a_playlist_and_plays_on_a_deck() {
@@ -3284,6 +3488,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         stick.path().display().to_string(),
         None,
         None,
+        None,
     ))
     .unwrap();
     assert_eq!((written.tracks, written.playlists), (1, 0));
@@ -3297,6 +3502,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         s.state(),
         vec![playlist_id(1)],
         vec![stick.path().display().to_string()],
+        None,
         None,
         None,
         None,
@@ -3321,6 +3527,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         stick.path().display().to_string(),
         None,
         None,
+        None,
     ))
     .unwrap();
     assert_eq!((again.tracks, again.playlists, again.removed), (2, 1, 0));
@@ -3335,6 +3542,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
     for single_playlist in [false, true] {
         run(commands::export_tracks_to_device(
             s.handle(), s.state(), vec![second.clone()], stick.path().display().to_string(), None, None,
+            None,
         )).unwrap();
         let before = rbl_export::Manifest::load(stick.path()).unwrap();
         let loose = before.tracks.iter().find(|t| t.library_id.to_string() == second).unwrap();
@@ -3344,11 +3552,13 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         let cleaned = if single_playlist {
             run(commands::export_playlist(
                 s.handle(), s.state(), playlist_id(1), stick.path().display().to_string(), None, Some(true), None,
+                None,
             )).unwrap()
         } else {
             run(commands::sync_devices(
                 s.handle(), s.state(), vec![playlist_id(1)], vec![stick.path().display().to_string()],
                 None, None, None, Some(true), None, None,
+                None,
             )).unwrap().remove(0).report.unwrap()
         };
         assert_eq!((cleaned.tracks, cleaned.playlists, cleaned.removed), (1, 1, 1));
@@ -3383,6 +3593,7 @@ fn a_stick_pulled_during_a_sync_is_reported_as_disconnected() {
     });
     let reports = run(commands::sync_devices(
         s.handle(), s.state(), vec![playlist_id(1)], vec![mount.display().to_string()], None, None, None, None, None, None,
+        None,
     ))
     .unwrap();
     let error = reports[0].error.as_deref().expect("the sync failed");
@@ -3438,6 +3649,7 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
         None,
         Some(true),
         Some(true),
+        None,
         None,
         None,
         None,
@@ -3517,6 +3729,7 @@ fn exporting_a_folder_writes_the_folder_with_its_playlists_inside() {
     let stick = tempfile::tempdir().unwrap();
     let written = run(commands::export_playlist(
         s.handle(), s.state(), set.id.clone(), stick.path().display().to_string(), None, None, None,
+        None,
     ))
     .unwrap();
     assert_eq!(written.tracks, 1, "one track, however many playlists hold it");
@@ -4215,4 +4428,244 @@ fn a_cue_edit_after_an_undo_ends_the_redo_branch() {
     assert!(undo(&s).can_redo);
     run(cues::add_cue(s.handle(), s.state(), track, CueKind::Memory, 1_000)).unwrap();
     assert!(!commands::current_history(&s.state()).can_redo);
+}
+
+#[test]
+fn a_device_grid_command_stays_bound_to_the_loaded_database_after_another_is_browsed() {
+    use rbl_export::device_library::{self as device, Format};
+    use rbxport_lib::grid::{self, GridEdit, GridEditor};
+    let s = shell();
+    s.app.manage(Arc::new(GridEditor::at(&s._dir.path().join("grid-editor"))));
+    let personal_before = std::fs::read(&s.location.master_db).unwrap();
+    let usb = s._dir.path().join("usb-grid");
+    std::fs::create_dir(&usb).unwrap();
+    let audio = s._dir.path().join("device-grid.wav");
+    write_wav(&audio, 10);
+    let beats: Vec<_> = (0..8).map(|i| rbl_anlz::Beat { beat_number: (i % 4 + 1) as u16, tempo_x100: 12_000, time_ms: i * 500 }).collect();
+    let track = rbl_export::SourceTrack {
+        id: 1, source_path: audio, title: "Device grid".into(), bpm_x100: 12_000, duration_sec: 10,
+        analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/audio.wav").beat_grid(&beats).finish())],
+        ..Default::default()
+    };
+    rbl_export::export(&usb, &[track], &[]).unwrap();
+    let legacy = device::read(&usb, Format::DeviceLibrary).unwrap().track(1).unwrap().clone();
+    let dat = usb.join(legacy.analysis_path.trim_start_matches('/'));
+    let original = std::fs::read(&dat).unwrap();
+    let alternate = usb.join("PIONEER/USBANLZ/alternate/ANLZ0000.DAT");
+    std::fs::create_dir_all(alternate.parent().unwrap()).unwrap();
+    let other_beats: Vec<_> = beats.iter().map(|b| rbl_anlz::Beat { tempo_x100: 13_000, time_ms: b.time_ms + 100, ..*b }).collect();
+    let other = rbl_anlz::AnlzBuilder::new().path("/audio.wav").beat_grid(&other_beats).finish();
+    std::fs::write(&alternate, &other).unwrap();
+    let conn = rbl_onelibrary::playlists::open_read_write(&usb.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    conn.execute("UPDATE content SET analysisDataFilePath='/PIONEER/USBANLZ/alternate/ANLZ0000.DAT' WHERE content_id=1", []).unwrap();
+    drop(conn);
+    let source = |format: &str| rbxport_lib::dto::DeviceTrackSourceDto { path: usb.to_string_lossy().into_owned(), format: format.into(), track_id: 1 };
+    let id = rbl_index::folder::loose_id(&usb.join(legacy.path.trim_start_matches('/')));
+    for format in ["deviceLibrary", "oneLibrary"] {
+        s.open(ViewSpecDto { source: TrackSourceDto::Device { path: usb.to_string_lossy().into_owned(), format: format.into(), playlist: "0".into() }, ..collection_spec() });
+    }
+    let editor = || s.app.state::<Arc<GridEditor>>();
+    let legacy_state = run(grid::grid_state(s.state(), editor(), id.clone(), Some(source("deviceLibrary")))).unwrap();
+    let one_state = run(grid::grid_state(s.state(), editor(), id.clone(), Some(source("oneLibrary")))).unwrap();
+    assert_eq!((legacy_state.bpm_x100, one_state.bpm_x100), (12_000, 13_000));
+    assert!(run(grid::grid_edit(s.handle(), s.state(), s.player(), editor(), id.clone(), GridEdit::Nudge { ms: 5 }, None, None, None)).is_err(), "unbound device writes must be refused");
+    let options = serde_json::from_value(serde_json::json!({ "deviceSource": source("deviceLibrary") })).unwrap();
+    run(grid::grid_edit(s.handle(), s.state(), s.player(), editor(), id.clone(), GridEdit::Nudge { ms: 5 }, None, None, Some(options))).unwrap();
+    assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().beat_grid().unwrap()[0].time_ms, 5);
+    assert_eq!(std::fs::read(&alternate).unwrap(), other);
+    assert!(run(grid::grid_undo(s.handle(), s.state(), s.player(), editor(), id.clone(), None, Some(source("oneLibrary")))).is_err());
+    run(grid::grid_undo(s.handle(), s.state(), s.player(), editor(), id.clone(), None, Some(source("deviceLibrary")))).unwrap();
+    assert_eq!(std::fs::read(&dat).unwrap(), original);
+    run(grid::grid_redo(s.handle(), s.state(), s.player(), editor(), id, None, Some(source("deviceLibrary")))).unwrap();
+    assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().beat_grid().unwrap()[0].time_ms, 5);
+    assert_eq!(std::fs::read(&alternate).unwrap(), other);
+    assert_eq!(std::fs::read(&s.location.master_db).unwrap(), personal_before);
+}
+
+#[test]
+fn colour_name_reads_bind_the_requested_owner_and_never_write_the_master() {
+    let s = shell_prepared(Shape { tracks: 1, ..Shape::default() }, |_, location| {
+        let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+        db.connection().execute("UPDATE djmdColor SET Commnt='Master label' WHERE ID='1'", []).unwrap();
+    });
+    let before = std::fs::read(&s.location.master_db).unwrap();
+    assert_eq!(run(details::color_names(s.state(), None, None)).unwrap()[0], "Master label");
+    let stick = tempfile::tempdir().unwrap();
+    let directory = stick.path().join("PIONEER/rekordbox");
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut pdb = rbl_pdb::build::FileBuilder::new(4096);
+    pdb.add_table(6, &[rbl_pdb::rows::color_row(1, "Device label")]);
+    let path = directory.join("export.pdb");
+    let bytes = pdb.finish(); std::fs::write(&path, &bytes).unwrap();
+    let mount = stick.path().display().to_string();
+    assert_eq!(run(details::color_names(s.state(), Some(mount.clone()), Some("deviceLibrary".into()))).unwrap()[0], "Device label");
+    assert!(run(details::color_names(s.state(), Some(mount.clone()), Some("oneLibrary".into()))).is_err());
+    assert_eq!(run(details::color_names(s.state(), Some(mount), None)).unwrap_err().kind, ErrorKind::Malformed);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&s.location.master_db).unwrap(), before);
+}
+
+#[test]
+fn loaded_row_matching_uses_confirmed_source_receipts_through_pause_and_relocation() {
+    let s = shell_prepared(Shape { tracks: 3, ..Shape::default() }, |dir, location| {
+        let a = write_wav(&dir.join("a.wav"), 1);
+        let b = write_wav(&dir.join("b.wav"), 1);
+        let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+        for id in [track_id(0), track_id(1)] {
+            db.connection().execute("UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2", [a.to_string_lossy().into_owned(), id]).unwrap();
+        }
+        db.connection().execute("UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2", [b.to_string_lossy().into_owned(), track_id(2)]).unwrap();
+    });
+    let library = s.app.state::<Arc<AppState>>().library().unwrap();
+    let same_file = rbl_index::folder::loose_id(Path::new(library.audio_path_of(&track_id(0)).unwrap()));
+    let other_file = "file:/other-stick/same-name.mp3".to_owned();
+    let rows = vec![track_id(0), track_id(1), track_id(2), same_file.clone(), other_file.clone(), "invalid".into()];
+    let matches = |owners: Vec<String>| commands::loaded_rows(s.state(), s.player(), rows.clone(), owners.into_iter().map(|id| { let request = if id == track_id(2) {92} else {91}; (id, request) }).collect()).unwrap();
+    assert!(s.player().opened().is_none());
+    assert!(matches(vec![track_id(0)]).is_empty(), "selected IDs alone are not installed audio");
+    assert!(s.player().opened().is_none(), "marker reads never open an audio device");
+    run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "a".into(), track_id(0), 91)).unwrap();
+    s.pull_until("A loaded", |tick| tick.a.loaded && tick.a.load_id == 91);
+    let before = std::fs::read(&s.location.master_db).unwrap();
+    assert_eq!(matches(vec![track_id(0)]), [track_id(0), track_id(1), same_file.clone()]);
+    assert!(matches(vec!["invalid".into()]).is_empty());
+    assert!(matches(vec![]).is_empty());
+    assert!(commands::loaded_rows(s.state(), s.player(), vec![same_file.clone(); 129], vec![(track_id(0), 91)]).is_err());
+    assert!(commands::loaded_rows(s.state(), s.player(), vec![track_id(0)], vec![(track_id(0), 91); 3]).is_err());
+    run(commands::deck_play(s.handle(), s.player(), s.preview(), "a".into())).unwrap();
+    s.pull_until("A playing", |tick| tick.a.playing);
+    run(commands::deck_pause(s.player(), "a".into())).unwrap();
+    assert_eq!(matches(vec![track_id(0)]), [track_id(0), track_id(1), same_file.clone()]);
+    assert_eq!(std::fs::read(&s.location.master_db).unwrap(), before);
+    run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "b".into(), track_id(2), 92)).unwrap();
+    s.pull_until("B loaded", |tick| tick.b.loaded && tick.b.load_id == 92);
+    assert_eq!(matches(vec![track_id(0), track_id(2)]), [track_id(0), track_id(1), track_id(2), same_file.clone()]);
+    // A still owns a.wav while the same numeric library row is relocated.
+    let db = Db::open(s.location.clone(), OpenMode::ReadWrite).unwrap();
+    db.connection().execute("UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2", [s._dir.path().join("b.wav").display().to_string(), track_id(0)]).unwrap();
+    let (reloaded, _) = rbl_index::load(&db).unwrap();
+    s.state().set_library(reloaded, false, db.schema().db_version, 0, s.location.clone());
+    let relocated = std::fs::read(&s.location.master_db).unwrap();
+    assert_eq!(matches(vec![track_id(0)]), [track_id(1), same_file.clone()], "do not reinterpret the installed owner through new metadata");
+    assert_eq!(std::fs::read(&s.location.master_db).unwrap(), relocated);
+    run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "a".into(), track_id(0), 93)).unwrap();
+    s.pull_until("relocated A loaded", |tick| tick.a.loaded && tick.a.load_id == 93);
+    assert!(matches(vec![track_id(0)]).is_empty(), "same row ID under an old load cannot satisfy a new owner");
+    assert_eq!(commands::loaded_rows(s.state(), s.player(), rows.clone(), vec![(track_id(0), 93)]).unwrap(), [track_id(0), track_id(2)]);
+    run(commands::deck_unload(s.player(), "a".into())).unwrap();
+    assert!(matches(vec![track_id(0)]).is_empty());
+    assert_eq!(matches(vec![track_id(2)]), [track_id(0), track_id(2)]);
+}
+
+
+#[test]
+fn a_device_row_keeps_its_marker_when_loading_resolves_the_library_spelling() {
+    let s = shell();
+    let source = write_wav(&s._dir.path().join("source.wav"), 1);
+    let stick = tempfile::tempdir().unwrap();
+    rbl_export::export(stick.path(), &[rbl_export::SourceTrack {
+        id: 1, source_path: source, title: "Case-bound source".into(), ..Default::default()
+    }], &[]).unwrap();
+    // Preserve the DB spelling while the real directory uses lower case.
+    // Linux takes openable's cached-device fallback; case-insensitive hosts
+    // still exercise the identical immutable file-ID/receipt contract.
+    std::fs::rename(stick.path().join("Contents"), stick.path().join("case-transition")).unwrap();
+    std::fs::rename(stick.path().join("case-transition"), stick.path().join("contents")).unwrap();
+    let mount = stick.path().display().to_string();
+    let spec = ViewSpecDto { source: TrackSourceDto::Device { path: mount.clone(), format: "deviceLibrary".into(), playlist: "0".into() }, ..collection_spec() };
+    let view = run(commands::open_view(s.state(), spec)).unwrap();
+    let rows = run(commands::fetch_rows(s.state(), view.view_id, 0, 1, None)).unwrap();
+    let id = rows[0].id.clone();
+    assert!(id.contains("/Contents/"));
+    #[cfg(target_os = "linux")]
+    assert!(!Path::new(id.strip_prefix("file:").unwrap()).exists(), "Linux must exercise fallback spelling");
+    run(commands::deck_load(s.handle(), s.state(), s.player(), s.preview(), "a".into(), id.clone(), 201)).unwrap();
+    s.pull_until("device audio installed", |tick| tick.a.loaded && tick.a.load_id == 201);
+    let marked = commands::loaded_rows(s.state(), s.player(), vec![id.clone()], vec![(id.clone(), 201)]).unwrap();
+    assert_eq!(marked.as_slice(), std::slice::from_ref(&id));
+    assert!(commands::loaded_rows(s.state(), s.player(), vec![id.clone()], vec![(id, 200)]).unwrap().is_empty());
+}
+
+#[test]
+fn missing_export_files_name_only_the_selected_containing_playlists() {
+    let s = shell();
+    let one = s._dir.path().join("ContextTrack One.wav");
+    let two = s._dir.path().join("ContextTrack Two.wav");
+    write_wav(&one, 1);
+    write_wav(&two, 1);
+    let imported = run(commands::import_files(s.handle(), s.state(), vec![one.display().to_string(), two.display().to_string()])).unwrap();
+    let x = imported.tracks[0].id.clone();
+    let y = imported.tracks[1].id.clone();
+    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into())).unwrap();
+    let shows = s.node("Shows");
+    run(commands::create_playlist(s.handle(), s.state(), "Play".into(), shows.id.clone(), None)).unwrap();
+    let a = s.node("Play");
+    run(commands::create_folder(s.handle(), s.state(), "Archive".into(), ROOT.into())).unwrap();
+    let archive = s.node("Archive");
+    run(commands::create_playlist(s.handle(), s.state(), "Play".into(), archive.id, None)).unwrap();
+    let b = s.tree().into_iter().find(|node| node.name == "Play" && node.id != a.id).unwrap();
+    run(commands::create_playlist(s.handle(), s.state(), "Unselected".into(), ROOT.into(), None)).unwrap();
+    let outside = s.node("Unselected");
+    for (id, tracks) in [(a.id.clone(), vec![x.clone(), x.clone()]), (b.id.clone(), vec![x.clone(), y.clone()]), (outside.id, vec![x.clone()])] {
+        run(commands::add_tracks_to_playlist(s.handle(), s.state(), id, tracks, Some(true), None)).unwrap();
+    }
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Rule".into(), ROOT.into(), smart_rule("name", "ContextTrack One"))).unwrap();
+    let smart = s.node("Rule");
+    assert_eq!(ids(&s.playlist_rows(&smart.id)), [x.as_str()]);
+    std::fs::remove_file(&one).unwrap();
+    std::fs::remove_file(&two).unwrap();
+    let missing = run(commands::validate_export_files(s.state(), vec![shows.id, a.id.clone(), b.id.clone(), smart.id.clone()])).unwrap();
+    let result = serde_json::to_value(missing).unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    let entry = |id: &str| result.as_array().unwrap().iter().find(|entry| entry["id"] == id).expect("preflight must retain each missing collection track ID");
+    assert_eq!(entry(&x)["playlists"], serde_json::json!([
+        { "id": a.id, "path": "Shows / Play" },
+        { "id": b.id, "path": "Archive / Play" },
+        { "id": smart.id, "path": "Rule" },
+    ]));
+    assert_eq!(entry(&y)["playlists"], serde_json::json!([
+        { "id": b.id, "path": "Archive / Play" },
+    ]));
+}
+
+#[test]
+fn r1_option_is_captured_by_usb_export_commands_and_defaults_off() {
+    let s = shell();
+    let audio = s._dir.path().join("R1 generated.wav");
+    write_wav(&audio, 1);
+    let imported = run(commands::import_files(
+        s.handle(),
+        s.state(),
+        vec![audio.display().to_string()],
+    ))
+    .unwrap();
+    let id = imported.tracks[0].id.clone();
+    let stick = tempfile::tempdir().unwrap();
+    let report = run(commands::export_tracks_to_device(
+        s.handle(),
+        s.state(),
+        vec![id.clone()],
+        stick.path().display().to_string(),
+        None,
+        None,
+        Some(true),
+    ))
+    .unwrap();
+    assert!(report.verified);
+    let file = stick.path().join("PIONEER/DBH/CbmDB.DBH");
+    let parsed = rbl_export::cbm::parse_contents(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(parsed.records.len(), 1);
+    let report = run(commands::export_tracks_to_device(
+        s.handle(),
+        s.state(),
+        vec![id],
+        stick.path().display().to_string(),
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert!(report.verified);
+    assert!(!file.exists());
+    assert!(rbl_export::verify(stick.path()).unwrap().is_ok());
 }

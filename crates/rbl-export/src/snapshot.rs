@@ -51,6 +51,62 @@ pub struct History {
     pub sequence: i64,
     pub tracks: Vec<u32>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFormat {
+    OneLibrary,
+    DeviceLibrary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryPlay {
+    pub ordinal: Option<i64>,
+    pub content_id: u32,
+}
+
+/// The session ID and play positions read from a single database. These
+/// values describe this snapshot and may be reused by a player later.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistorySource {
+    pub format: HistoryFormat,
+    pub session_id: i64,
+    pub plays: Vec<HistoryPlay>,
+}
+
+impl HistorySource {
+    #[must_use]
+    pub fn has_ordered_ordinals(&self) -> bool {
+        self.plays.iter().all(|play| play.ordinal.is_some_and(|n| n >= 0))
+            && self.plays.windows(2).all(|pair| pair[0].ordinal < pair[1].ordinal)
+    }
+}
+
+/// One merged history with the on-media evidence retained. `source` supplies
+/// the merged order. `aliases` records the name-and-track grouping for this
+/// snapshot only. `history.id` may differ from `session_id` after a collision.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryImport {
+    pub history: History,
+    pub source: HistorySource,
+    pub aliases: Vec<HistorySource>,
+}
+
+struct ReadHistory {
+    history: History,
+    sources: Vec<HistorySource>,
+}
+
+impl ReadHistory {
+    fn new(mut history: History, format: HistoryFormat, plays: Vec<HistoryPlay>, preserve_sources: bool) -> Self {
+        history.tracks = plays.iter().map(|play| play.content_id).collect();
+        let sources = if preserve_sources {
+            vec![HistorySource { format, session_id: history.id, plays }]
+        } else {
+            Vec::new()
+        };
+        Self { history, sources }
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub legacy: Option<Library>,
@@ -71,6 +127,25 @@ pub struct Snapshot {
 }
 fn sql(e: impl std::fmt::Display) -> ExportError {
     ExportError::OneLibrary(e.to_string())
+}
+
+/// Ordinals belong to a logical read, not to the entire database. Keep rejected
+/// values and arbitrary SQLite error text out of the additional diagnostic.
+fn log_read_error(query: &'static str, error: &rusqlite::Error) {
+    let (column_index, error_kind) = match error {
+        rusqlite::Error::IntegralValueOutOfRange(index, _) => (Some(*index), "integer-out-of-range"),
+        rusqlite::Error::InvalidColumnType(index, _, _) => (Some(*index), "invalid-column-type"),
+        rusqlite::Error::FromSqlConversionFailure(index, _, _) => (Some(*index), "conversion"),
+        rusqlite::Error::InvalidColumnIndex(index) => (Some(*index), "column-index"),
+        _ => (None, "query"),
+    };
+    let column_index = column_index.filter(|index| *index != usize::MAX);
+    tracing::warn!(read_group = query, ?column_index, error_kind, "OneLibrary snapshot read failed");
+}
+
+fn read_error(query: &'static str, error: rusqlite::Error) -> ExportError {
+    log_read_error(query, &error);
+    sql(error)
 }
 
 /// An `exportLibrary.db` integer column read as the unsigned type this crate
@@ -100,34 +175,53 @@ impl Snapshot {
         Self::read_at(root, crate::export_root_name(root)?)
     }
     pub fn read_at(root: &Path, name: &str) -> Result<Self> {
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false)?;
+        snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
+        Ok(snapshot)
+    }
+
+    pub fn read_history_import(root: &Path) -> Result<Vec<HistoryImport>> {
+        let (_, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true)?;
+        Ok(histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
+            let mut sources = entry.sources.into_iter();
+            Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
+        }).collect())
+    }
+
+    fn read_with_history(root: &Path, name: &str, preserve_sources: bool) -> Result<(Self, Vec<ReadHistory>)> {
         let dir = root.join(name).join("rekordbox");
         let mut out = Self::default();
+        let mut legacy_history = Vec::new();
+        let mut history = Vec::new();
         let pdb = dir.join("export.pdb");
         if pdb.exists() {
-            read_legacy_into(&mut out, &pdb)?;
+            read_legacy_into(&mut out, &pdb, &mut legacy_history, preserve_sources)?;
         }
         let one = dir.join("exportLibrary.db");
         if one.exists() {
-            read_one_into(&mut out, &one)?;
+            read_one_into(&mut out, &one, &mut history, preserve_sources)?;
+        }
+        if !preserve_sources {
+            out.legacy_history = legacy_history.iter().map(|entry| entry.history.clone()).collect();
         }
         // Merge histories by full session contents. Equal numeric IDs alone
         // are insufficient when the stick was used by both generations of player.
-        for legacy in &out.legacy_history {
-            if out
-                .history
-                .iter()
-                .any(|h| h.name == legacy.name && h.tracks == legacy.tracks)
+        for mut legacy in legacy_history {
+            if let Some(existing) = history.iter_mut().find(|entry| {
+                entry.history.name == legacy.history.name && entry.history.tracks == legacy.history.tracks
+            })
             {
+                existing.sources.append(&mut legacy.sources);
                 continue;
             }
-            let mut h = legacy.clone();
-            if out.history.iter().any(|old| old.id == h.id) {
-                h.id = out.history.iter().map(|h| h.id).max().unwrap_or(0) + 1;
+            if history.iter().any(|entry| entry.history.id == legacy.history.id) {
+                legacy.history.id = history.iter().map(|entry| entry.history.id).max().unwrap_or(0)
+                    .checked_add(1).ok_or_else(|| ExportError::Conflict("USB history IDs exceed the database range.".into()))?;
             }
-            out.history.push(h);
+            history.push(legacy);
         }
-        out.history.sort_by_key(|h| h.id);
-        Ok(out)
+        history.sort_by_key(|entry| entry.history.id);
+        Ok((out, history))
     }
     pub fn merged_library(&self) -> Option<Library> {
         self.merged_library_above(0)
@@ -248,7 +342,7 @@ impl Snapshot {
                     .my_tags
                     .iter()
                     .find(|t| t.id == tag.id)
-                    .is_some_and(|old| old != tag)
+                    .is_some_and(|old| old != tag && !renumbered_only(old, tag, &baseline.my_tags, &self.my_tags))
                     && !next.my_tags.contains(tag)
                 {
                     return Err(ExportError::Conflict(format!(
@@ -309,6 +403,121 @@ impl Snapshot {
         Ok(())
     }
 }
+/// The sibling group a My Tag is positioned in: the root categories, or the
+/// tags under one category.
+fn tag_group(tag: &crate::SourceMyTag) -> u64 {
+    if tag.attribute == 1 {
+        0
+    } else {
+        tag.parent
+    }
+}
+
+fn group_min(tags: &[crate::SourceMyTag], group: u64) -> Option<u32> {
+    tags.iter()
+        .filter(|t| tag_group(t) == group)
+        .map(|t| t.seq)
+        .min()
+}
+
+/// Whether `now` is `old` with only its position moved by the one-based to
+/// zero-based shift rekordbox makes when it opens a `OneLibrary` this app
+/// wrote one-based (#893): the same id, name, kind and parent, and every tag
+/// that both readings hold in the group is `1` lower (or higher) than before
+/// while the group starts at 0 on one side and 1 on the other. Anything else,
+/// such as a reorder, still differs.
+fn renumbered_only(
+    old: &crate::SourceMyTag,
+    now: &crate::SourceMyTag,
+    baseline: &[crate::SourceMyTag],
+    current: &[crate::SourceMyTag],
+) -> bool {
+    if old.id != now.id
+        || old.name != now.name
+        || old.attribute != now.attribute
+        || old.parent != now.parent
+    {
+        return false;
+    }
+    let group = tag_group(old);
+    let (Some(base_min), Some(now_min)) = (group_min(baseline, group), group_min(current, group))
+    else {
+        return false;
+    };
+    let shift = i64::from(now_min) - i64::from(base_min);
+    if !matches!((base_min, now_min), (1, 0) | (0, 1)) {
+        return false;
+    }
+    baseline.iter().filter(|t| tag_group(t) == group).all(|t| {
+        current.iter().find(|c| c.id == t.id).is_none_or(|c| {
+            i64::from(c.seq) - i64::from(t.seq) == shift && c.name == t.name && c.parent == t.parent
+        })
+    })
+}
+
+/// Merge device-only tags after the library sibling they follow on the
+/// stick, retaining each run's order. Numeric positions alone cannot be
+/// combined: an inserted device tag can share the next library tag's number.
+/// Source siblings keep their source order; groups with device-only tags
+/// receive fresh one-based positions for both library writers.
+pub(crate) fn merge_my_tags(
+    device: &[crate::SourceMyTag],
+    library: &[crate::SourceMyTag],
+) -> Vec<crate::SourceMyTag> {
+    let library_ids: BTreeSet<u64> = library.iter().map(|t| t.id).collect();
+    let groups: BTreeSet<u64> = library.iter().chain(device).map(tag_group).collect();
+    let mut merged = Vec::new();
+    for group in groups {
+        let mut source: Vec<_> = library.iter().filter(|t| tag_group(t) == group).collect();
+        source.sort_by_key(|t| (t.seq, t.id));
+        let mut current: Vec<_> = device.iter().filter(|t| tag_group(t) == group).collect();
+        current.sort_by_key(|t| (t.seq, t.id));
+        if current.iter().all(|t| library_ids.contains(&t.id)) {
+            merged.extend(source.into_iter().cloned());
+            continue;
+        }
+        let mut anchor = None;
+        let mut after: BTreeMap<Option<u64>, Vec<&crate::SourceMyTag>> = BTreeMap::new();
+        for tag in current {
+            if source.iter().any(|t| t.id == tag.id) {
+                anchor = Some(tag.id);
+            } else if !library_ids.contains(&tag.id) {
+                after.entry(anchor).or_default().push(tag);
+            }
+        }
+        let mut ordered = after.remove(&None).unwrap_or_default();
+        for tag in source {
+            ordered.push(tag);
+            ordered.extend(after.remove(&Some(tag.id)).unwrap_or_default());
+        }
+        merged.extend(ordered.into_iter().enumerate().map(|(index, tag)| {
+            crate::SourceMyTag {
+                seq: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                ..tag.clone()
+            }
+        }));
+    }
+    merged
+}
+
+/// The positions `OneLibrary` writes: consecutive from 0 within each sibling
+/// group (root categories together, each category's tags together), in the
+/// order of the tags' one-based `seq`, then id.
+pub(crate) fn zero_based_tag_positions(tags: &[crate::SourceMyTag]) -> BTreeMap<u64, u32> {
+    let mut groups: BTreeMap<u64, Vec<&crate::SourceMyTag>> = BTreeMap::new();
+    for tag in tags {
+        groups.entry(tag_group(tag)).or_default().push(tag);
+    }
+    let mut out = BTreeMap::new();
+    for members in groups.values_mut() {
+        members.sort_by_key(|t| (t.seq, t.id));
+        for (i, tag) in members.iter().enumerate() {
+            out.insert(tag.id, u32::try_from(i).unwrap_or(u32::MAX));
+        }
+    }
+    out
+}
+
 /// The stick's rows a sync writes afresh from the library: the device ids of
 /// the tracks and playlists its selection names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -469,7 +678,7 @@ pub(crate) fn legacy_playlist_ids_with(legacy: &Library, one: &Library, floor: u
 }
 
 /// The legacy `export.pdb` side of [`Snapshot::read_at`].
-fn read_legacy_into(out: &mut Snapshot, pdb: &Path) -> Result<()> {
+fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     use rbl_pdb::PageType;
     let bytes = std::fs::read(pdb)?;
     let parsed = rbl_pdb::Pdb::parse(&bytes)
@@ -544,21 +753,25 @@ fn read_legacy_into(out: &mut Snapshot, pdb: &Path) -> Result<()> {
     for h in parsed.played_histories() {
         let mut rows: Vec<_> = entries.iter().filter(|e| e.playlist_id == h.id).collect();
         rows.sort_by_key(|e| e.entry_index);
-        out.legacy_history.push(History {
+        let source = History {
             id: i64::from(h.id),
             name: h.name,
             parent: 0,
             folder: false,
             sequence: i64::from(h.id),
-            tracks: rows.iter().map(|e| e.track_id).collect(),
-        });
+            tracks: Vec::new(),
+        };
+        let plays = rows.into_iter().map(|e| HistoryPlay {
+            ordinal: Some(i64::from(e.entry_index)), content_id: e.track_id,
+        }).collect();
+        history.push(ReadHistory::new(source, HistoryFormat::DeviceLibrary, plays, preserve_sources));
     }
     library.normalize();
     out.legacy = Some(library);
     Ok(())
 }
 /// The `OneLibrary` (`exportLibrary.db`) side of [`Snapshot::read_at`].
-fn read_one_into(out: &mut Snapshot, path: &Path) -> Result<()> {
+fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     let db = rbl_onelibrary::ExportLibrary::open_read_only(path).map_err(sql)?;
     let conn = db.connection();
     conn.execute_batch("BEGIN").map_err(sql)?;
@@ -578,19 +791,18 @@ fn read_one_into(out: &mut Snapshot, path: &Path) -> Result<()> {
     // A sync rebuilds the database, so a version other than ours is safe only
     // when rekordbox is known to write it and every table and column is one
     // the rebuild writes back; otherwise data would be dropped.
-    if version != rbl_onelibrary::build::DB_VERSION {
-        let known = rbl_onelibrary::build::ALSO_READABLE_DB_VERSIONS.contains(&version.as_str());
-        let differences = if known { db.schema_differences().map_err(sql)? } else { Vec::new() };
-        if !known || !differences.is_empty() {
-            let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
-            return Err(ExportError::Conflict(format!(
-                "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged.",
-                rbl_onelibrary::build::DB_VERSION,
-            )));
-        }
+    let known = version == rbl_onelibrary::build::DB_VERSION
+        || rbl_onelibrary::build::ALSO_READABLE_DB_VERSIONS.contains(&version.as_str());
+    let differences = if known { db.schema_differences().map_err(sql)? } else { Vec::new() };
+    if !known || !differences.is_empty() {
+        let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
+        return Err(ExportError::Conflict(format!(
+            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged.",
+            rbl_onelibrary::build::DB_VERSION,
+        )));
     }
     read_one_library(&db, out)?;
-    read_one_history_and_tags(&db, out)?;
+    read_one_history_and_tags(&db, out, history, preserve_sources)?;
     Ok(())
 }
 
@@ -629,28 +841,24 @@ fn read_one_library(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot) -> R
         out.identity.insert(track.id, identity);
         library.tracks.push(track);
     }
-    let mut q = conn.prepare("SELECT playlist_id, COALESCE(playlist_id_parent,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(sequenceNo,0) FROM playlist ORDER BY sequenceNo, playlist_id").map_err(sql)?;
-    let nodes = q
-        .query_map([], |r| {
-            Ok(Playlist {
-                id: r.get(0)?,
-                parent: r.get(1)?,
-                name: r.get(2)?,
-                folder: r.get::<_, i64>(3)? == 1,
-                sequence: r.get(4)?,
-                tracks: Vec::new(),
-            })
-        })
-        .map_err(sql)?;
-    for node in nodes {
-        let mut node = node.map_err(sql)?;
-        let mut q = conn.prepare("SELECT content_id FROM playlist_content WHERE playlist_id=?1 ORDER BY sequenceNo").map_err(sql)?;
-        node.tracks = q
-            .query_map([node.id], |r| r.get(0))
-            .map_err(sql)?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(sql)?;
-        library.playlists.push(node);
+    let (rows, mut contents) = rbl_onelibrary::playlists::read(conn).map_err(|error| {
+        // This reader owns both tree and membership queries. An ordinal alone
+        // must not be mislabeled as a particular table's column.
+        if let rbl_onelibrary::Error::Sqlite(ref source) = error {
+            log_read_error("playlists", source);
+        }
+        sql(error)
+    })?;
+    for (row, sequence) in crate::playlist_order::ranked(rows)? {
+        library.playlists.push(Playlist {
+            id: u32::try_from(row.id).map_err(sql)?,
+            parent: u32::try_from(row.parent).map_err(sql)?,
+            name: row.name,
+            folder: row.attribute == rbl_onelibrary::playlists::FOLDER,
+            sequence,
+            tracks: contents.remove(&row.id).unwrap_or_default().into_iter()
+                .map(u32::try_from).collect::<std::result::Result<_, _>>().map_err(sql)?,
+        });
     }
     library.normalize();
     out.one = Some(library);
@@ -658,7 +866,7 @@ fn read_one_library(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot) -> R
 }
 
 /// The play history, My Tags and cue fingerprints half of [`read_one_into`].
-fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot) -> Result<()> {
+fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     use std::fmt::Write as _;
     let conn = db.connection();
     let mut q = conn.prepare("SELECT history_id, COALESCE(history_id_parent,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(sequenceNo,0) FROM history ORDER BY history_id").map_err(sql)?;
@@ -675,16 +883,16 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
         })
         .map_err(sql)?;
     for h in histories {
-        let mut h = h.map_err(sql)?;
-        let mut q = conn.prepare("SELECT content_id FROM history_content WHERE history_id=?1 ORDER BY sequenceNo").map_err(sql)?;
-        h.tracks = q
-            .query_map([h.id], |r| r.get(0))
+        let h = h.map_err(sql)?;
+        let mut q = conn.prepare("SELECT content_id, CASE WHEN typeof(sequenceNo)='integer' THEN sequenceNo END FROM history_content WHERE history_id=?1 ORDER BY sequenceNo").map_err(sql)?;
+        let plays = q
+            .query_map([h.id], |r| Ok(HistoryPlay { content_id: r.get(0)?, ordinal: r.get(1)? }))
             .map_err(sql)?
             .collect::<std::result::Result<_, _>>()
             .map_err(sql)?;
-        out.history.push(h);
+        history.push(ReadHistory::new(h, HistoryFormat::OneLibrary, plays, preserve_sources));
     }
-    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(sql)?;
+    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
     out.my_tags = tags
         .query_map([], |r| {
             Ok(crate::SourceMyTag {
@@ -695,9 +903,9 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
                 parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
             })
         })
-        .map_err(sql)?
+        .map_err(|error| read_error("myTag", error))?
         .collect::<std::result::Result<_, _>>()
-        .map_err(sql)?;
+        .map_err(|error| read_error("myTag", error))?;
     let mut tags = conn
         .prepare(
             "SELECT content_id, myTag_id FROM myTag_content ORDER BY content_id, myTag_id",
@@ -857,4 +1065,103 @@ pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<Strin
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod my_tag_position_tests {
+    use super::*;
+    use crate::SourceMyTag;
+
+    fn tag(id: u64, seq: u32, name: &str, attribute: u8, parent: u64) -> SourceMyTag {
+        SourceMyTag {
+            id,
+            seq,
+            name: name.into(),
+            attribute,
+            parent,
+        }
+    }
+
+    fn tags(base: u32) -> Vec<SourceMyTag> {
+        vec![
+            tag(1, base, "Genre", 1, 0),
+            tag(11, base, "Peak", 0, 1),
+            tag(12, base + 1, "Warm-up", 0, 1),
+        ]
+    }
+
+    fn manifest(my_tags: Vec<SourceMyTag>) -> Manifest {
+        Manifest {
+            baseline: Some(Snapshot {
+                my_tags,
+                ..Default::default()
+            }),
+            ..serde_json::from_str(r#"{"version":1,"written":""}"#).unwrap()
+        }
+    }
+
+    fn check(baseline: Vec<SourceMyTag>, current: Vec<SourceMyTag>) -> Result<()> {
+        // `next` holds none of the stick's tags as they are, so only the
+        // renumbering tolerance can accept the difference.
+        let current = Snapshot {
+            my_tags: current,
+            ..Default::default()
+        };
+        current.check_changes(Some(&manifest(baseline)), &Snapshot::default())
+    }
+
+    #[test]
+    fn a_uniform_shift_either_way_is_no_conflict() {
+        assert!(check(tags(1), tags(0)).is_ok());
+        assert!(check(tags(0), tags(1)).is_ok());
+    }
+
+    #[test]
+    fn a_shift_with_a_reorder_rename_or_move_is_a_conflict() {
+        let mut reordered = tags(0);
+        reordered[1].seq = 1;
+        reordered[2].seq = 0;
+        let mut renamed = tags(0);
+        renamed[1].name = "Other".into();
+        let mut moved = tags(0);
+        moved[2].parent = 2;
+        for current in [reordered, renamed, moved] {
+            assert!(check(tags(1), current).is_err());
+        }
+    }
+
+    #[test]
+    fn a_move_by_more_than_the_base_is_a_conflict() {
+        assert!(check(tags(1), tags(3)).is_err());
+    }
+
+    #[test]
+    fn positions_are_consecutive_from_zero_per_group() {
+        let got = zero_based_tag_positions(&[
+            tag(2, 9, "B", 1, 0),
+            tag(1, 4, "A", 1, 0),
+            tag(11, 7, "x", 0, 1),
+            tag(21, 7, "y", 0, 2),
+        ]);
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            vec![(1, 0), (2, 1), (11, 0), (21, 0)]
+        );
+    }
+
+    #[test]
+    fn device_only_tags_from_a_zero_based_group_join_the_one_based_numbering() {
+        let device = vec![
+            tag(11, 0, "Peak", 0, 1),
+            tag(13, 1, "Device", 0, 1),
+            tag(31, 1, "One-based", 0, 3),
+        ];
+        let library = vec![tag(11, 1, "Peak", 0, 1)];
+        let got = merge_my_tags(&device, &library);
+        assert_eq!(
+            got.iter().map(|t| (t.id, t.seq)).collect::<Vec<_>>(),
+            vec![(11, 1), (13, 2), (31, 1)]
+        );
+    }
 }

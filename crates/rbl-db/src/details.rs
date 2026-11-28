@@ -23,8 +23,8 @@
 //! - **`Lyricist`** is a plain text column on the track, not a reference.
 //! - **`Subtitle`** holds what the ID3 subtitle frame holds — "extended mix",
 //!   "Original Mix", "remastered" on the 479 rows that have one — which is
-//!   the field rekordbox labels Mix Name. Read as that; not written, because
-//!   no capture shows a non-empty Mix Name to confirm it.
+//!   the field rekordbox labels Mix Name. File imports and Reload Tag store
+//!   the embedded subtitle here.
 //! - **`HotCueAutoLoad`** is the text `"on"` on all 38,681 rows. What the
 //!   unticked box is spelled as has never been seen, so it is not written.
 //! - **`DeliveryControl`** is `"on"` on 220 rows, `""` on 825 and NULL on the
@@ -652,9 +652,14 @@ fn text(r: &rusqlite::Row<'_>, index: usize) -> String {
 /// `DBVersion`), so reading them as `i64` fails on some rows and not others;
 /// whatever type the cell has is read and parsed, the way `rbl-index` does.
 fn number(r: &rusqlite::Row<'_>, index: usize) -> i64 {
-    match r.get::<_, Value>(index).unwrap_or(Value::Null) {
-        Value::Integer(n) => n,
-        Value::Real(f) => real_to_i64(f),
+    number_value(&r.get::<_, Value>(index).unwrap_or(Value::Null))
+}
+
+/// The same tolerant numeric interpretation for an already-read snapshot.
+pub(crate) fn number_value(value: &Value) -> i64 {
+    match value {
+        Value::Integer(n) => *n,
+        Value::Real(f) => real_to_i64(*f),
         Value::Text(s) => s.trim().parse::<f64>().map_or(0, real_to_i64),
         Value::Null | Value::Blob(_) => 0,
     }

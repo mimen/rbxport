@@ -49,6 +49,78 @@ fn track(root: &Path, id: u64) -> SourceTrack {
         ..Default::default()
     }
 }
+
+#[test]
+fn relocating_audio_can_replace_its_old_path_in_either_publication_order() {
+    use rbl_export::device_library::{self, Format};
+    fn tree_bytes(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn walk(root: &Path, at: &Path, files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { walk(root, &path, files); }
+                else { files.insert(path.strip_prefix(root).unwrap().to_owned(), std::fs::read(path).unwrap()); }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        walk(root, root, &mut files);
+        files
+    }
+    for (old_artist, new_artist) in [("Z", "A"), ("A", "Z")] {
+        let sources = tempfile::tempdir().unwrap();
+        let usb = common::stick();
+        let make = |id, artist: &str| {
+            let folder = sources.path().join(format!("source-{id}"));
+            std::fs::create_dir(&folder).unwrap();
+            let mut t = track(&folder, id);
+            let source = folder.join("same.mp3");
+            std::fs::rename(&t.source_path, &source).unwrap();
+            t.source_path = source;
+            t.artist = artist.into();
+            t
+        };
+        let mut original = make(1, old_artist);
+        sync(usb.path(), &[original.clone()], &[playlist(10, &[0])]).unwrap();
+        original.artist = new_artist.into();
+        let replacement = make(2, old_artist);
+        let mut tracks = [original, replacement];
+        let published_before = tree_bytes(usb.path());
+        let cancelled = std::cell::Cell::new(false);
+        let source = SyncSource { db_id: 123, tree: vec![rbl_export::SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+        let stopped = rbl_export::export_cancellable(
+            usb.path(), &tracks, &[playlist(10, &[0, 1])], &[],
+            &rbl_export::ExportOptions { sync: Some(&source), ..Default::default() },
+            &mut |event| { if event.stage == "copying" && event.title == "same.mp3" { cancelled.set(true); } },
+            &|| cancelled.get(),
+        );
+        assert!(cancelled.get(), "cancel during the exceptional overlap copy");
+        assert!(matches!(stopped, Err(rbl_export::ExportError::Cancelled)), "{stopped:?}");
+        assert_eq!(tree_bytes(usb.path()), published_before, "cancelled staging preserves the complete old generation");
+        let report = sync(usb.path(), &tracks, &[playlist(10, &[0, 1])]).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.bytes_copied, 256, "the exceptional USB-side copy is accounted for");
+        for format in [Format::OneLibrary, Format::DeviceLibrary] {
+            let library = device_library::read(usb.path(), format).unwrap();
+            assert_eq!(library.tracks.len(), 2);
+            for (id, artist) in [(1, new_artist), (2, old_artist)] {
+                let row = library.tracks.iter().find(|t| t.master_content_id == id).unwrap();
+                assert_eq!(row.master_db_id, 123);
+                assert_eq!(row.path, format!("/Contents/{artist}/Album/same.mp3"));
+                assert_eq!(std::fs::read(usb.path().join(row.path.trim_start_matches('/'))).unwrap(), vec![id as u8; 128]);
+            }
+        }
+        for t in &tracks { assert_eq!(std::fs::read(&t.source_path).unwrap(), vec![t.id as u8; 128]); }
+        let before = tree_bytes(usb.path());
+        let repeat = sync(usb.path(), &tracks, &[playlist(10, &[0, 1])]).unwrap();
+        assert!(repeat.up_to_date);
+        assert_eq!(repeat.bytes_copied, 0);
+        assert_eq!(tree_bytes(usb.path()), before);
+        tracks[0].artist = "M".into();
+        let disjoint = sync(usb.path(), &tracks, &[playlist(10, &[0, 1])]).unwrap();
+        assert!(disjoint.verified);
+        assert_eq!((disjoint.bytes_copied, disjoint.reused), (0, 2), "ordinary relocations remain zero-copy");
+        assert_eq!(std::fs::read(usb.path().join("Contents/M/Album/same.mp3")).unwrap(), vec![1; 128]);
+    }
+}
 fn playlist(id: u64, indices: &[usize]) -> SourcePlaylist {
     SourcePlaylist {
         id,
@@ -127,14 +199,32 @@ fn collisions_and_unicode_names_keep_distinct_audio() {
     sync(usb.path(), &[a.clone(), b.clone()], &[playlist(1, &[0, 1])]).unwrap();
     let m = Manifest::load(usb.path()).unwrap();
     assert_ne!(m.tracks[0].audio, m.tracks[1].audio);
-    for (row, byte) in m.tracks.iter().zip([1, 2]) {
-        assert_eq!(
-            std::fs::read(usb.path().join(row.audio.trim_start_matches('/'))).unwrap(),
-            vec![byte; 128]
-        );
+    let before: std::collections::BTreeMap<_, _> = m.tracks.iter().map(|row| (row.library_id, row.audio.clone())).collect();
+    // #788: a Windows Path::join put a backslash before the collision suffix.
+    // Windows can find that audio locally, but macOS would treat the backslash
+    // in the databases/analysis as part of a filename. Inspect portable paths
+    // explicitly rather than relying on this host's filesystem lookup alone.
+    for tracks in [[a.clone(), b.clone()], [b, a]] {
+        sync(usb.path(), &tracks, &[playlist(1, &[0, 1])]).unwrap();
+        let manifest = Manifest::load(usb.path()).unwrap();
+        let bytes = std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+        let rows = pdb.track_rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap());
+        let one = rbl_onelibrary::ExportLibrary::open_read_only(&usb.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        for row in &manifest.tracks {
+            let expected = if row.library_id == 1 { "1.mp3".to_owned() } else { format!("1-{}.mp3", row.export_id) };
+            assert_eq!(row.audio, format!("/Contents/{}/Album/{expected}", "a".repeat(48)));
+            assert_eq!(before[&row.library_id], row.audio, "repeat sync must preserve collision names");
+            assert!(!row.audio.contains('\\'), "USB paths must use forward slashes");
+            assert_eq!(rows.iter().find(|p| p.id == row.export_id).unwrap().file_path, row.audio);
+            let one_path: String = one.connection().query_row("SELECT path FROM content WHERE content_id = ?1", [row.export_id], |r| r.get(0)).unwrap();
+            assert_eq!(one_path, row.audio);
+            let anlz = rbl_anlz::Anlz::read(&usb.path().join(row.anlz_dir.trim_start_matches('/')).join("ANLZ0000.DAT")).unwrap();
+            assert_eq!(anlz.path().as_deref(), Some(row.audio.as_str()));
+            assert_eq!(std::fs::read(usb.path().join(row.audio.trim_start_matches('/'))).unwrap(), vec![row.library_id as u8; 128]);
+        }
+        assert!(verify(usb.path()).unwrap().is_ok());
     }
-    sync(usb.path(), &[b, a], &[playlist(1, &[0, 1])]).unwrap();
-    assert!(verify(usb.path()).unwrap().is_ok());
 }
 #[test]
 fn identity_is_written_and_another_master_cannot_reuse_the_manifest() {
@@ -418,7 +508,10 @@ fn device_only_tags_and_cue_rows_are_preserved() {
     sync(usb.path(), &[], &[]).unwrap();
     let after = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap();
     assert_eq!(after.cues, before.cues);
-    assert_eq!(after.my_tags, before.my_tags);
+    // The device's tag stays, renumbered from 0 as OneLibrary has it (#893).
+    let kept = |tags: &[rbl_export::SourceMyTag]| tags.iter().map(|t| (t.id, t.name.clone(), t.parent)).collect::<Vec<_>>();
+    assert_eq!(kept(&after.my_tags), kept(&before.my_tags));
+    assert_eq!(after.my_tags.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![0]);
     assert_eq!(after.tag_memberships, before.tag_memberships);
 }
 /// An export that adds to a stick (Export Playlist, Export Track) leaves
@@ -619,18 +712,21 @@ fn a_track_we_exported_and_a_device_playlist_kept_is_removed_once_unnamed() {
     assert!(verify(usb.path()).unwrap().is_ok());
 }
 
-/// Rekordbox's own exports carry `dbVersion` "10000" (issues #796, #618): the
-/// sync must read and rebuild them when the tables are the known ones.
+/// Earlier RBXport exports used "1000". Rebuild a known layout using the
+/// current writer version without losing compatibility with those exports.
 #[test]
-fn newer_db_version_with_the_known_schema_is_accepted() {
+fn legacy_db_version_with_the_known_schema_is_accepted_and_rewritten() {
     let src = tempfile::tempdir().unwrap();
     let usb = common::stick();
     let t = track(src.path(), 1);
     sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
-    edit(usb.path(), "UPDATE property SET dbVersion='10000'");
+    edit(usb.path(), "UPDATE property SET dbVersion='1000'");
     sync(usb.path(), &[t], &[]).unwrap();
     let snapshot = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap();
     assert_eq!(snapshot.one.as_ref().map(|l| l.tracks.len()), Some(1));
+    let db = rbl_onelibrary::ExportLibrary::open_read_only(&usb.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    let version: String = db.connection().query_row("SELECT dbVersion FROM property", [], |row| row.get(0)).unwrap();
+    assert_eq!(version, "10000");
 }
 
 #[test]
@@ -656,7 +752,7 @@ fn newer_db_version_with_an_unknown_column_is_rejected_unchanged() {
     let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
     let bytes = std::fs::read(&path).unwrap();
     let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
-    assert!(err.contains("\"10000\"") && err.contains("expected \"1000\""), "{err}");
+    assert!(err.contains("\"10000\"") && err.contains("expected \"10000\""), "{err}");
     assert!(err.contains("futureField"), "{err}");
     assert_eq!(bytes, std::fs::read(path).unwrap());
 }
@@ -680,5 +776,19 @@ fn unknown_db_version_names_expected_and_found() {
     sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
     edit(usb.path(), "UPDATE property SET dbVersion='9999'");
     let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
-    assert!(err.contains("\"9999\"") && err.contains("expected \"1000\""), "{err}");
+    assert!(err.contains("\"9999\"") && err.contains("expected \"10000\""), "{err}");
+}
+
+#[test]
+fn legacy_version_with_an_unknown_layout_is_rejected_unchanged() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let t = track(src.path(), 1);
+    sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
+    edit(usb.path(), "UPDATE property SET dbVersion='1000'; ALTER TABLE content ADD COLUMN futureField integer");
+    let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let bytes = std::fs::read(&path).unwrap();
+    let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
+    assert!(err.contains("futureField"), "{err}");
+    assert_eq!(bytes, std::fs::read(path).unwrap());
 }

@@ -57,6 +57,7 @@ const details: TrackDetails = {
   sampleRate: 44_100,
   bitDepth: 16,
   dateCreated: "2023-08-06",
+  dateCreatedLabel: "8/6/23",
   releaseDate: "",
   path: "/Volumes/SD/RB/_2025-10-moved4/unknownartist/unknownalbum/age.wav",
   hotCueAutoLoad: true,
@@ -148,6 +149,11 @@ describe("the Info tab's fields", () => {
     expect(acceptable("year", "10000")).toBe(false);
     expect(acceptable("discNumber", "1000")).toBe(false);
     expect(acceptable("title", "")).toBe(true);
+  });
+
+  it("accepts zero BPM metadata while rejecting negative and overflowing values", () => {
+    for (const value of ["0", "0.00", " 0 ", "120.25"]) expect(acceptable("bpm", value)).toBe(true);
+    for (const value of ["-1", "0.01", "NaN", "Infinity", "1e999", "999999999999", "", "120junk"]) expect(acceptable("bpm", value)).toBe(false);
   });
 
   it("splits a release date into day, month name and year", () => {
@@ -248,4 +254,10 @@ describe("the Info tab for several selected tracks", () => {
     expect(view.myTags).toEqual([]);
     expect(singleView(row, null).myTags).toBeNull();
   });
+});
+
+it("uses the matching record's native date label without reformatting it", () => {
+  const current = { ...details, dateCreatedLabel: "06.08.23 custom" };
+  expect(summaryFacts(row, current).find(f => f.label === "Date Created")?.value).toBe("06.08.23 custom");
+  expect(summaryFacts({ ...row, id: "other" }, current).find(f => f.label === "Date Created")?.value).toBe("");
 });

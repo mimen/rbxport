@@ -10,6 +10,8 @@ pub struct SyncPlan {
     pub database_bytes: u64,
     pub asset_bytes: u64,
     pub peak_bytes: u64,
+    /// Temporary staging of relocations whose source is replaced by this sync.
+    pub overlap_bytes: u64,
     pub net_additional_bytes: i64,
     pub approximate: bool,
     pub unknown_size: bool,
@@ -26,6 +28,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }
     let previous = Manifest::load(destination);
+    crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
         g.request == incremental::request(tracks, playlists, tags, options).unwrap_or_default()
@@ -34,7 +37,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     }) && options.settings_files.is_empty()) {
         return Ok(SyncPlan { tracks: tracks.to_vec(), playlists: playlists.to_vec(),
             estimate: crate::estimate::Estimate { tracks_kept: manifest.tracks.len(), reuse_bytes: manifest.tracks.iter().map(|t| t.copy_stamp.map_or(t.size, |s| s.0)).sum(), ..Default::default() },
-            database_bytes: 0, asset_bytes: 0, peak_bytes: 0, net_additional_bytes: 0,
+            database_bytes: 0, asset_bytes: 0, peak_bytes: 0, overlap_bytes: 0, net_additional_bytes: 0,
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
             device_additions: std::collections::BTreeSet::new() });
     }
@@ -54,6 +57,7 @@ pub(crate) fn from_baseline(destination: &Path, before: &Snapshot, previous: Opt
 /// [`from_baseline`] for a stick that stores files in `unit`-byte clusters.
 #[allow(clippy::too_many_arguments, reason = "from_baseline's inputs and the allocation unit it measured")]
 fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Manifest>, tracks: &[SourceTrack], playlists: &[SourcePlaylist], options: &ExportOptions<'_>, record: Option<&crate::sync_record::SyncRecord>, unit: u64) -> Result<SyncPlan> {
+    crate::r1::protect(destination, previous)?;
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, record)?;
@@ -93,8 +97,8 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         });
         if !unchanged {
             if let Some(base) = &track.analysis_source {
-                for ext in ["DAT", "EXT", "2EX"] {
-                    if let Ok(m) = std::fs::metadata(base.with_extension(ext)) { asset_bytes += on_disk(m.len() + 256); new_files += 1; }
+                for (_, path) in incremental::analysis_paths(base) {
+                    if let Ok(m) = std::fs::metadata(path) { asset_bytes += on_disk(m.len() + 256); new_files += 1; }
                 }
             } else {
                 asset_bytes += track.analysis.iter().map(|(_, b)| on_disk(b.len() as u64 + 256)).sum::<u64>();
@@ -123,11 +127,32 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         folders.extend((1..=new_artwork.div_ceil(u64::from(crate::ARTWORK_PER_FOLDER))).map(|n| artwork.join(format!("{n:05}"))));
         folders.insert(artwork);
     }
+    let mut r1_artwork_folders = 0;
+    if options.xdj_r1_support {
+        folders.insert(Path::new("/PIONEER").to_owned());
+        folders.insert(Path::new("/PIONEER/DBH").to_owned());
+        new_files += 6;
+        for track in &tracks {
+            let audio = crate::layout(track, 0).audio;
+            let analysis = std::path::PathBuf::from(crate::analysis_directory(&audio, "PIONEER"));
+            folders.extend(analysis.ancestors().filter(|f| f.parent().is_some()).map(Path::to_path_buf));
+            // Conservatively count an R1 DAT even when shared with classic.
+            new_files += 1;
+        }
+        let covers = tracks.iter().filter_map(|t| t.artwork.as_ref()).collect::<std::collections::HashSet<_>>().len() as u64;
+        if covers > 0 {
+            folders.insert(Path::new("/PIONEER/Artwork").to_owned());
+            // A folder per cover is an upper bound when retained image IDs
+            // leave gaps. Include the small fallback for a non-PIONEER root.
+            r1_artwork_folders = covers;
+            new_files += 2 * covers;
+        }
+    }
     // Folders new to the stick stay; every folder written into is made again
     // inside the publication's staging folder first, and both are there at
     // once until it is published.
-    let new_folders = folders.iter().filter(|folder| !crate::under(destination, &folder.to_string_lossy()).is_dir()).count() as u64;
-    let staging_folders = folders.len() as u64 + 2;
+    let new_folders = folders.iter().filter(|folder| !crate::under(destination, &folder.to_string_lossy()).is_dir()).count() as u64 + r1_artwork_folders;
+    let staging_folders = folders.len() as u64 + r1_artwork_folders + 2;
     asset_bytes += unit * new_folders;
     // macOS writes an AppleDouble `._` companion beside each file and folder
     // it creates on FAT32 and exFAT, a cluster each (#591).
@@ -137,8 +162,23 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         .map(|p| std::fs::metadata(root.join(p)).map_or(0, |m| on_disk(m.len()))).sum();
     let entry_count: usize = playlists.iter().map(|p| p.track_indices.len()).sum();
     // Each of the files takes at least a cluster, and part of one more at its end.
-    let database_bytes = old_database_bytes.max(256 * 1024 + tracks.len() as u64 * 4096 + entry_count as u64 * 32 + playlists.len() as u64 * 1024)
+    let mut database_bytes = old_database_bytes.max(256 * 1024 + tracks.len() as u64 * 4096 + entry_count as u64 * 32 + playlists.len() as u64 * 1024)
         .saturating_add(DATABASE_FILES * unit);
+    if options.xdj_r1_support {
+        database_bytes = database_bytes.saturating_add(6 * 40_028 + 4096 + 416 + tracks.len() as u64 * (2552 + 6 * 24 + 4 * 416) + playlists.len() as u64 * 416 + entry_count as u64 * 24);
+        database_bytes = database_bytes.saturating_add(6 * unit);
+        // Every R1 base DAT and each distinct 320-square JPEG is staged.
+        let mut r1_artwork_sources = std::collections::HashSet::new();
+        for track in &tracks {
+            asset_bytes = asset_bytes.saturating_add(track.analysis.iter().map(|(_, b)| on_disk(b.len() as u64 + 256)).sum::<u64>() + on_disk(8192));
+            if let Some(base) = &track.analysis_source {
+                asset_bytes = asset_bytes.saturating_add(std::fs::metadata(base.with_extension("DAT")).map_or(0, |m| on_disk(m.len())));
+            }
+            if let Some(image) = track.artwork.as_ref().filter(|image| r1_artwork_sources.insert((*image).clone())) {
+                asset_bytes = asset_bytes.saturating_add(on_disk(512 * 1024) + std::fs::metadata(crate::artwork_source(image, false)).map_or(0, |m| on_disk(m.len())));
+            }
+        }
+    }
     let old_replacements: u64 = previous.into_iter().flat_map(|m| &m.tracks).filter(|c| {
         selected.contains(&c.key()) && estimate.actions.get(&c.key()).is_some_and(|action| matches!(action, crate::estimate::AudioAction::Copy | crate::estimate::AudioAction::Convert))
     }).map(|c| std::fs::metadata(crate::under(destination, &c.audio)).map_or(0, |m| on_disk(m.len()))).sum();
@@ -148,7 +188,8 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
     // second copy of the databases: each is written through a temporary file
     // or journal, which is there beside it until it is renamed into place.
     let staging = (unit + companions).saturating_mul(staging_folders).saturating_add((64 * 1024).max(16 * unit)).saturating_add(database_bytes);
-    let peak_bytes = staged.saturating_add(staging).saturating_add(estimate.uncertain_adoption_bytes);
+    let (overlap_bytes, uncertain_overlap) = crate::prepared_audio::preview_overlap(destination, &tracks, previous, &root_name, &estimate, options, &trusted, unit)?;
+    let peak_bytes = staged.saturating_add(staging).saturating_add(estimate.uncertain_adoption_bytes).saturating_add(overlap_bytes);
     let net = i128::from(staged) - i128::from(reclaimed);
     let kept_existing = tracks.iter().filter(|t| t.source_unavailable).count();
     let uncertain_revisions = tracks.iter().any(|t| {
@@ -156,8 +197,8 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         recorded.get(&key).is_some_and(|old| estimate.actions.get(&key).is_some_and(|a| matches!(a, crate::estimate::AudioAction::Copy | crate::estimate::AudioAction::Convert))
             && incremental::revision(&t.source_path).is_ok_and(|r| r.is_some_and(|r| r.size == old.size)))
     });
-    let unknown_size = uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || (options.compatibility.is_some() && tracks.iter().any(|t| t.duration_sec == 0 && !t.device.as_ref().is_some_and(|d| d.preserve)));
-    Ok(SyncPlan { tracks, playlists, approximate: true, estimate, database_bytes, asset_bytes, peak_bytes,
+    let unknown_size = uncertain_overlap || uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || (options.compatibility.is_some() && tracks.iter().any(|t| t.duration_sec == 0 && !t.device.as_ref().is_some_and(|d| d.preserve)));
+    Ok(SyncPlan { tracks, playlists, approximate: true, estimate, database_bytes, asset_bytes, peak_bytes, overlap_bytes,
         net_additional_bytes: i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX }), unknown_size, kept_existing, device_additions })
 }
 
@@ -234,6 +275,22 @@ mod tests {
         std::fs::write(base.with_extension("2EX"), vec![4_u8; 150_000]).unwrap();
         SourceTrack { id, source_path: source, title: format!("Track {id}"), artist: "Artist".into(), album: "Album".into(),
             duration_sec: 120, sample_rate: 44_100, analysis_source: Some(base), ..Default::default() }
+    }
+
+    #[test]
+    fn r1_files_and_analysis_use_large_cluster_accounting() {
+        const UNIT: u64 = 128 * 1024;
+        let source = tempfile::tempdir().unwrap();
+        let usb = tempfile::tempdir().unwrap();
+        let tracks = vec![track(source.path(), 1, 3000)];
+        let before = Snapshot::read(usb.path()).unwrap();
+        let options = ExportOptions { xdj_r1_support: true, ..Default::default() };
+        let at = |unit| from_baseline_in(usb.path(), &before, None, &tracks, &[], &options, None, unit).unwrap();
+        let (small, large) = (at(4096), at(UNIT));
+        assert_eq!(large.database_bytes - small.database_bytes, (DATABASE_FILES + 6) * (UNIT - 4096));
+        assert!(large.asset_bytes > small.asset_bytes);
+        assert!(large.asset_bytes >= 5 * UNIT); // classic analysis plus R1 DAT and folders
+        assert!(large.peak_bytes > small.peak_bytes);
     }
 
     /// What a fresh sync of two tracks takes on an exFAT stick with 128 KiB

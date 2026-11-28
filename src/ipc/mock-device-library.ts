@@ -87,6 +87,13 @@ export interface MockDeviceLibraries {
    * Import Playlist.
    */
   playlist(path: string, format: DeviceFormat, playlist: string): { name: string; entries: MockImportEntry[] };
+  /**
+   * The tempo and length of the stick track a row id names, for its beat
+   * grid; null when no stick holds it. Every track here is analysed, as
+   * an exported track is.
+   */
+  setTempo(row: string, bpmX100: number): boolean;
+  track(row: string): { bpmX100: number; durationSec: number } | null;
 }
 
 /** Depth first from the top level, siblings by sequence then id. */
@@ -120,7 +127,7 @@ function trackRow(path: string, track: MockTrack, position: number): RowDto {
     key: track.key,
     durationSec: track.durationSec,
     rating: 0,
-    analysed: 0,
+    analysed: 1,
     dateAdded: "2026-10-08",
     releaseDate: "",
     hotCues: [],
@@ -147,6 +154,20 @@ export function createMockDeviceLibraries(): MockDeviceLibraries {
   };
 
   return {
+    setTempo: (row, bpmX100) => {
+      for (const path of sticks.keys()) {
+        const track = deviceTracks.find(t => trackRow(path, t, 0).id === row);
+        if (track && track.bpmX100 !== bpmX100) { track.bpmX100 = bpmX100; return true; }
+      }
+      return false;
+    },
+    track: (row) => {
+      for (const path of sticks.keys()) {
+        const track = deviceTracks.find((t) => trackRow(path, t, 0).id === row);
+        if (track) return { bpmX100: track.bpmX100, durationSec: track.durationSec };
+      }
+      return null;
+    },
     libraries: (path) =>
       (sticks.get(path) ?? []).map((library) => ({
         format: library.format,
@@ -183,7 +204,7 @@ export function createMockDeviceLibraries(): MockDeviceLibraries {
         : library.nodes.find((n) => String(n.id) === playlist)?.tracks ?? [];
       return ids.flatMap((id, at) => {
         const track = deviceTracks.find((t) => t.id === id);
-        return track ? [trackRow(path, track, at + 1)] : [];
+        return track ? [{ ...trackRow(path, track, at + 1), deviceSource: { path, format, trackId: id } }] : [];
       });
     },
     playlist: (path, format, playlist) => {

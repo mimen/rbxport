@@ -5,6 +5,7 @@
  * bitmap, so scrolling back over a row is a single `drawImage` rather than an
  * IPC round trip and a redraw.
  */
+import { HoverTarget } from "@/components/HoverTarget";
 import { memo, useEffect, useRef, type MouseEvent as ReactMouseEvent } from "react";
 import { getBackend } from "@/ipc/client";
 import type { RowCue } from "@/ipc/types";
@@ -21,15 +22,6 @@ import styles from "./TrackTable.module.css";
 /** Shared across every row: bounded, and released when entries fall out. */
 const cache = new WaveformCache(500);
 
-export function clearWaveformPreviewCache(): void {
-  cache.clear();
-}
-// A re-analysed track's renderings are stale; its rows draw afresh when they
-// next settle. One subscription for the module rather than one per row.
-void getBackend().then((backend) => {
-  backend.onAnalysisChanged((trackId) => cache.forget(trackId));
-});
-
 /**
  * In-flight renders, shared rather than skipped.
  *
@@ -38,7 +30,37 @@ void getBackend().then((backend) => {
  * on cleanup and the second sees the in-flight marker and returns, so nothing
  * ever painted. Sharing the promise means every caller still gets the result.
  */
-const inFlight = new Map<string, Promise<RenderedWaveform | null>>();
+interface PreviewRequest {
+  trackId: string;
+  retired: boolean;
+  promise: Promise<RenderedWaveform | null>;
+}
+const inFlight = new Map<string, PreviewRequest>();
+const visibleRows = new Map<string, Set<() => void>>();
+
+function retireRequests(trackId?: string): void {
+  for (const [key, request] of inFlight) {
+    if (trackId !== undefined && request.trackId !== trackId) continue;
+    request.retired = true;
+    inFlight.delete(key);
+  }
+}
+
+export function clearWaveformPreviewCache(): void {
+  cache.clear();
+  retireRequests();
+  visibleRows.forEach(listeners => listeners.forEach(refresh => refresh()));
+}
+
+// One native subscription for the module. A completed analysis wakes only its
+// visible rows; requests begun before it cannot refill the bitmap cache.
+void getBackend().then((backend) => {
+  backend.onAnalysisChanged((trackId) => {
+    cache.forget(trackId);
+    retireRequests(trackId);
+    visibleRows.get(trackId)?.forEach(refresh => refresh());
+  });
+});
 
 /**
  * How long a row must stay on screen before its waveform is asked for.
@@ -97,28 +119,35 @@ async function load(
   half: boolean,
 ): Promise<RenderedWaveform | null> {
   const existing = inFlight.get(key);
-  if (existing) return existing;
+  if (existing) return existing.promise;
 
-  const pending = (async () => {
+  const request: PreviewRequest = { trackId, retired: false, promise: read() };
+  async function read(): Promise<RenderedWaveform | null> {
     await acquire();
     try {
+      if (request.retired) return null;
       const backend = await getBackend();
+      if (request.retired) return null;
       const data = await backend.trackWaveform(trackId, waveformKindOf(palette, false));
-      if (data.length === 0) return null;
+      if (request.retired || data.length === 0) return null;
       const rendered = await renderPreview(data, width, height, dpr, palette, half);
-      if (rendered) cache.set(key, rendered);
+      if (request.retired) {
+        if (rendered && "close" in rendered.bitmap) rendered.bitmap.close();
+        return null;
+      }
+      if (rendered) cache.set(key, trackId, rendered);
       return rendered;
     } catch {
       // A track without analysis simply stays blank.
       return null;
     } finally {
       release();
-      inFlight.delete(key);
+      if (inFlight.get(key) === request) inFlight.delete(key);
     }
-  })();
+  }
 
-  inFlight.set(key, pending);
-  return pending;
+  inFlight.set(key, request);
+  return request.promise;
 }
 
 export interface WaveformPreviewProps {
@@ -152,6 +181,7 @@ export const WaveformPreview = memo(function WaveformPreview({
   startupCache = false,
 }: WaveformPreviewProps) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const painted = useRef<string | null>(null);
   // View › Color › Waveform color: the row follows the deck's palette, and a
   // bitmap rendered in one palette is not the row in another. View ›
   // Full/Preview Waveform switches the row between half and full, as it does
@@ -162,8 +192,14 @@ export const WaveformPreview = memo(function WaveformPreview({
   useEffect(() => {
     let cancelled = false;
     const dpr = window.devicePixelRatio || 1;
-    const key = `${startupCache ? "startup" : "live"}:${palette}:${half ? "half" : "full"}:${WaveformCache.key(trackId, width, dpr)}`;
+    const key = `${startupCache ? "startup" : "live"}:${palette}:${half ? "half" : "full"}:${WaveformCache.key(trackId, width, height, dpr)}`;
 
+    const clear = () => {
+      const canvas = ref.current;
+      if (!canvas || cancelled || !painted.current) return;
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+      painted.current = null;
+    };
     const paint = (entry: { bitmap: CanvasImageSource }) => {
       const canvas = ref.current;
       if (!canvas || cancelled) return;
@@ -171,6 +207,7 @@ export const WaveformPreview = memo(function WaveformPreview({
       if (!ctx) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(entry.bitmap, 0, 0, canvas.width, canvas.height);
+      painted.current = key;
       // A cue without a colour of its own takes its slot's HOT CUE color
       // default, as rekordbox's row preview does.
       const badges = hotCues.map(([letter, at, colour, loop]) =>
@@ -179,23 +216,38 @@ export const WaveformPreview = memo(function WaveformPreview({
       drawPreviewCues(ctx, badges, durationSec * 1000, canvas.width, dpr);
     };
 
-    const cached = cache.get(key);
-    if (cached) {
-      paint(cached);
-      return;
-    }
-
-    // Nothing is asked for until the row has settled. A row a flick goes past
-    // is unmounted before this fires, and the request is never made.
-    const timer = window.setTimeout(() => {
-      void load(trackId, key, width, height, dpr, palette, half).then((rendered) => {
-        if (rendered) paint(rendered);
-      });
-    }, SETTLE_MS);
+    let timer: number | undefined;
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      window.clearTimeout(timer);
+      const cached = cache.get(key);
+      if (cached) {
+        paint(cached);
+        return;
+      }
+      // A row a flick goes past unmounts before making a request.
+      timer = window.setTimeout(() => {
+        void load(trackId, key, width, height, dpr, palette, half).then((rendered) => {
+          if (current !== revision) return;
+          if (rendered) paint(rendered);
+          else clear();
+        });
+      }, SETTLE_MS);
+    };
+    const listeners = visibleRows.get(trackId) ?? new Set<() => void>();
+    listeners.add(refresh);
+    visibleRows.set(trackId, listeners);
+    // The canvas survives palette/track changes. Its previous pixels must
+    // not stand in for a different format while that request is unavailable.
+    if (painted.current !== key) clear();
+    refresh();
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      listeners.delete(refresh);
+      if (listeners.size === 0) visibleRows.delete(trackId);
     };
   }, [trackId, width, height, hotCues, memoryCues, memoryCueColours, durationSec, palette, half, hotCueColor, startupCache]);
 
@@ -211,6 +263,8 @@ export const WaveformPreview = memo(function WaveformPreview({
         aria-hidden
       />
       <PreviewPlayhead trackId={trackId} width={width} />
+      <HoverTarget identity={`${trackId}:${width}:${height}`} enabled={durationSec > 0}
+        position={(x, y, w) => previewClickMs(x, y, w, durationSec * 1000, hotCues) / (durationSec * 1000)} />
     </span>
   );
 });

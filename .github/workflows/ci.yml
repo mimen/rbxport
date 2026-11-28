@@ -105,7 +105,7 @@ jobs:
         run: |
           sudo flock /var/lock/rbxport-ci-apt.lock bash -c '\
             apt-get update && \
-            apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
               librsvg2-dev patchelf libgtk-3-dev libasound2-dev'
 
       - name: Ensure rustup
@@ -133,7 +133,12 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         with:
           cache-bin: false
+          # Cargo home is per job; hash compiler options, not its random path.
+          env-vars: CARGO_BUILD CARGO_PROFILE CARGO_TARGET CARGO_INCREMENTAL CARGO_ENCODED_ CC CFLAGS CXX CMAKE RUST
           shared-key: clippy-linux
+          # Validation owns the immutable cache so it includes test dependencies.
+          # An autofix-only cache would contain check metadata but no test rlibs.
+          save-if: false
 
       # Fix only the packages the Rust lane will lint, and leave enforcement
       # (-D warnings) to that lane so Clippy gates the PR exactly once.
@@ -189,7 +194,7 @@ jobs:
     # GITHUB_TOKEN pushes do not start another workflow run. Validate the SHA
     # written by autofix here, and never execute untrusted fork code on ARC.
     if: >-
-      always() && needs.changes.result == 'success' &&
+      !cancelled() && needs.changes.result == 'success' &&
       (needs.autofix.result == 'success' || needs.autofix.result == 'skipped') &&
       (github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository)

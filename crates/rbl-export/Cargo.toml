@@ -10,6 +10,8 @@ description = "Writes rekordbox-compatible USB exports."
 workspace = true
 
 [dependencies]
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 blake3 = "1"
 fs2 = "0.4"
 unicode-normalization = "0.1"
@@ -20,12 +22,13 @@ rbl-pdb = { path = "../rbl-pdb" }
 rbl-onelibrary = { path = "../rbl-onelibrary" }
 rbl-anlz = { path = "../rbl-anlz" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
+flate2 = "1"
+tracing-subscriber = "0.3"
 tempfile = "3"
 rbl-anlz = { path = "../rbl-anlz" }
 rbl-db = { path = "../rbl-db" }

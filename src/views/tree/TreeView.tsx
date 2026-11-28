@@ -22,6 +22,7 @@ import { SourceRail } from "./SourceRail";
 import { browseListVars } from "@/lib/preferences";
 import { usePreferences } from "@/store/usePreferences";
 import type { TreeExpansion } from "@/lib/session";
+import { runCommand } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
 import { publishTreeMenuState } from "@/lib/menuBar";
 import { deviceDropPath } from "@/lib/deviceLibrary";
@@ -369,7 +370,7 @@ const Row = memo(function Row({
 
 /** The tree kinds a right-click opens a menu over. */
 const MENU_KINDS: ReadonlySet<TreeNode["kind"]> = new Set([
-  "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist",
+  "directory", "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist",
 ]);
 
 /** A stick's own playlists and folders, which its menus and renames act on. */
@@ -392,6 +393,8 @@ export interface TreeViewProps {
   exportDevices?: readonly MenuTarget[];
   /** Export a playlist to a file: an m3u8 or rekordbox's tab-separated txt. */
   onExportFile?: (node: TreeNode, format: "m3u8" | "txt") => void;
+  /** Import an Explorer folder as a named playlist under Playlists. */
+  onImportFolderPlaylist?: (node: TreeNode) => void;
   /** Create, delete and rename, which the shell owns because they write. */
   onCreatePlaylist?: (parent: TreeNode) => void;
   onCreateFolder?: (parent: TreeNode) => void;
@@ -480,7 +483,7 @@ export interface TreeViewProps {
 
 export const TreeView = memo(function TreeView({
   nodes, selectedId, side = "main", onSelect, dragging, canDropToDevicePlaylists, onDropTracks, onDropDeviceTracks,
-  onDropFiles, onExport, exportDevices, onExportFile,
+  onDropFiles, onExport, exportDevices, onExportFile, onImportFolderPlaylist,
   draggingToDevice = false, onDropTracksOnDevice,
   onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
   onExpand, showCounts = false, onOpenSync,
@@ -510,6 +513,18 @@ export const TreeView = memo(function TreeView({
     return true;
   };
   useCommands({
+    exportPlaylist: ({ target, subject }) => {
+      const node = subject === undefined ? selectedNode : nodes.find(item => item.id === subject);
+      if (!target || !onExport || !node || !["playlist", "smartPlaylist", "folder"].includes(node.kind) || !exportDevices?.some(item => item.id === target)) return false;
+      onExport(node, target);
+      return true;
+    },
+    importPlaylist: ({ subject }) => {
+      const node = subject === undefined ? selectedNode : nodes.find(item => item.id === subject);
+      if (!onDeviceImport || node?.kind !== "devicePlaylist" || readOnly || deviceBusy) return false;
+      onDeviceImport(node);
+      return true;
+    },
     createPlaylist: onSelected(onCreatePlaylist),
     createIntelligentPlaylist: onSelected(onCreateSmartPlaylist),
     createFolder: onSelected(onCreateFolder),
@@ -522,8 +537,9 @@ export const TreeView = memo(function TreeView({
     publishTreeMenuState(side, {
       kind: selectedNode?.kind ?? null,
       hasChildren: parent !== undefined && childrenOf(nodes, parent).length > 0,
+      devices: exportDevices, busy: deviceBusy,
     });
-  }, [side, selectedNode, nodes]);
+  }, [side, selectedNode, nodes, exportDevices, deviceBusy]);
   useEffect(() => () => publishTreeMenuState(side, null), [side]);
   /** The row whose name is being typed over, if any. */
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -569,7 +585,7 @@ export const TreeView = memo(function TreeView({
       // Its own subtree is not a destination, and neither is anything that is
       // not part of the playlists.
       if (carriedIds?.has(node.id) === true) return;
-      if (node.kind !== "playlist" && node.kind !== "folder") return;
+      if (node.kind !== "playlist" && node.kind !== "smartPlaylist" && node.kind !== "folder") return;
       setMoveTo((at) => (at?.node.id === node.id && at.edge === edge ? at : { node, edge }));
     },
     [carriedIds],
@@ -785,7 +801,7 @@ export const TreeView = memo(function TreeView({
                 onDeviceDelete?.(menu.node);
                 break;
               case "deviceImportPlaylist":
-                onDeviceImport?.(menu.node);
+                runCommand("importPlaylist", { scope: side, subject: menu.node.id });
                 break;
             }
           }}
@@ -796,15 +812,15 @@ export const TreeView = memo(function TreeView({
           x={menu.x}
           y={menu.y}
           rows={treeMenu(
-            menu.node.kind === "collection" ? "collection" : menu.node.kind === "folder" ? "folder" : menu.node.kind === "smartPlaylist" ? "smartPlaylist" : "playlist",
+            menu.node.kind === "directory" ? "directory" : menu.node.kind === "collection" ? "collection" : menu.node.kind === "folder" ? "folder" : menu.node.kind === "smartPlaylist" ? "smartPlaylist" : "playlist",
             exportDevices,
             childrenOf(nodes, menu.node.kind === "collection" ? TREE_ROOT : menu.node.id).length > 0,
           )}
-          label={menu.node.kind === "folder" ? "Folder" : menu.node.kind === "collection" ? "Playlists" : "Playlist"}
-          context={{ inPlaylist: true, hasFile: true, readOnly }}
+          label={menu.node.kind === "directory" || menu.node.kind === "folder" ? "Folder" : menu.node.kind === "collection" ? "Playlists" : "Playlist"}
+          context={{ inPlaylist: true, hasFile: true, readOnly: readOnly || (menu.node.kind === "directory" && !onImportFolderPlaylist) }}
           onChoose={(action) => {
             if (action.startsWith("exportTo:")) {
-              onExport?.(menu.node, action.slice("exportTo:".length));
+              runCommand("exportPlaylist", { scope: side, target: action.slice("exportTo:".length), subject: menu.node.id });
               return;
             }
             switch (action) {
@@ -813,6 +829,9 @@ export const TreeView = memo(function TreeView({
                 break;
               case "exportTxt":
                 onExportFile?.(menu.node, "txt");
+                break;
+              case "importFolderPlaylist":
+                if (!readOnly && menu.node.kind === "directory") onImportFolderPlaylist?.(menu.node);
                 break;
               case "createPlaylist":
                 onCreatePlaylist?.(menu.node);

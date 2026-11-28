@@ -1,3 +1,4 @@
+import { useTrackPlaylists } from "@/store/useTrackPlaylists";
 /**
  * The track information panel.
  *
@@ -13,7 +14,7 @@
  *   Bitrate, DJ Play Count and Location.
  * - **Info**: the editable form, laid out as captured. What the writer will
  *   take is live; what it will not — the album artist (it lives on the
- *   shared album row), BPM (it also lives in the analysis grid), Mix Name,
+ *   shared album row), Mix Name,
  *   Message and the two flags (read from columns whose spelling on write has
  *   not been seen), and the Release Date box (its three segments' order is
  *   assumed) — is drawn read-only with the reason in its tooltip.
@@ -49,8 +50,9 @@ import { RatingStar } from "@/components/RatingStar";
 import { useTranslation } from "@/i18n";
 import styles from "./InfoPanel.module.css";
 import {
-  acceptable, COLORS, commitsTyping, dateSegments, selectionView, singleView, summaryFacts, type InfoView,
+  acceptable, COLOR_CHOICES, commitsTyping, dateSegments, selectionView, singleView, summaryFacts, type InfoView,
 } from "./fields";
+import { colorNameOf, useColorNames, type ColorOwner } from "@/store/useColorNames";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
 
 export type InfoTab = "summary" | "info" | "artwork";
@@ -63,6 +65,7 @@ export interface InfoPanelProps {
    * More than one is a multiple selection, shown and edited as a whole.
    */
   selection: readonly string[];
+  selectionOwner?: ColorOwner | null | undefined;
   /** The library is open read-only, so the form is greyed and says why. */
   readOnly: boolean;
   /** Bumped after every edit; the record is read again when it changes. */
@@ -80,7 +83,6 @@ const LOCKED: Record<string, string> = {
   albumArtist:
     "The album artist is stored on the album, which every track of the album shares; " +
     "whether rekordbox edits that row or makes a new album is not known.",
-  bpm: "The BPM also lives in the analysis grid; editing one without the other is not known to be safe.",
   releaseDate: "The order of the three date boxes is assumed from their widths; the date is shown, not edited.",
   mixName: "Read from the Subtitle column, which holds mix names in the reference library; not written until a capture confirms it.",
   message: "Read from the DeliveryComment column, which is never filled in the reference library; not written.",
@@ -90,31 +92,15 @@ const LOCKED: Record<string, string> = {
 
 const READ_ONLY_REASON = "The library is read-only. Check Library Protection in Preferences, and quit rekordbox to edit";
 
+const NO_PLAYLISTS: RelatedPlaylist[] = [];
+
 export function InfoPanel({
-  track, selection, readOnly, libraryGeneration, onRate, onComment, onEdit, onOpenPlaylist,
+  track, selection, readOnly, libraryGeneration, onRate, onComment, onEdit, onOpenPlaylist, selectionOwner,
 }: InfoPanelProps) {
   const [tab, setTab] = useState<InfoTab>("summary");
   const [details, setDetails] = useState<TrackDetails | null>(null);
   const [lookups, setLookups] = useState<TrackLookups | null>(null);
-  const [relatedPlaylists, setRelatedPlaylists] = useState<RelatedPlaylist[]>([]);
-  useEffect(() => {
-    if (!track || selection.length > 1) {
-      setRelatedPlaylists([]);
-      return;
-    }
-    let live = true;
-    void getBackend()
-      .then((b) => b.trackPlaylists(track.id))
-      .then((list) => { if (live) setRelatedPlaylists(list); })
-      .catch((e) => {
-        if (!live) return;
-        setRelatedPlaylists([]);
-        const message = e instanceof Error ? e.message : "Could not read the track's playlists";
-        // A read failure is not silent: it says so where every error goes.
-        void getBackend().then((b) => b.logStatusMessage(true, message)).catch(() => {});
-      });
-    return () => { live = false; };
-  }, [track, selection.length, libraryGeneration]);
+  const relatedPlaylists = useTrackPlaylists(track && selection.length <= 1 ? track.id : null, String(libraryGeneration)) ?? NO_PLAYLISTS;
 
   const multiple = selection.length > 1;
   // rekordbox greys Summary for several tracks and moves to Info, and stays
@@ -244,6 +230,7 @@ export function InfoPanel({
             ) : null}
             <InfoForm
               key={`selection-${selectionKey}`}
+              colorOwner={selectionOwner === undefined ? selection.some(id => id.startsWith("file:")) ? null : undefined : selectionOwner}
               view={selectionView(selection, selectionRecord)}
               lookups={lookups}
               readOnly={readOnly}
@@ -266,6 +253,7 @@ export function InfoPanel({
           ) : null}
           <InfoForm
             key={track.id}
+            colorOwner={track.deviceSource ?? (track.id.startsWith("file:") ? null : undefined)}
             view={singleView(track, record)}
             lookups={lookups}
             readOnly={readOnly}
@@ -335,7 +323,7 @@ const Summary = memo(function Summary({
         {summaryFacts(track, details).map((fact) => (
           <div key={fact.label} className={styles.fact}>
             <dt className={styles.label}>{fact.label}</dt>
-            <dd className={styles.value} title={tip(fact.value)}>{fact.value}</dd>
+            <dd className={styles.value} title={tip(fact.value)} data-i18n-ignore={fact.label === "Date Created" || undefined}>{fact.value}</dd>
           </div>
         ))}
         {playlists.length > 0 ? (
@@ -366,6 +354,7 @@ const Summary = memo(function Summary({
 // --------------------------------------------------------------------- Info
 
 interface InfoFormProps {
+  colorOwner?: ColorOwner | null | undefined;
   view: InfoView;
   lookups: TrackLookups | null;
   readOnly: boolean;
@@ -375,11 +364,12 @@ interface InfoFormProps {
 }
 
 
-function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit }: InfoFormProps) {
+function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit, colorOwner }: InfoFormProps) {
   const { ids, text } = view;
   // Key Analysis > "Write the value to the ID3 tag": an edited key also goes
   // into each file, as rekordbox's `modifyTrack` writes it.
   const preferences = usePreferences();
+  const colorNames = useColorNames(colorOwner);
   const writeKeyTag = preferences.analysis.writeKeyTag;
   // Add "My Tag" to the "Comments" (#605): a toggle here rewrites the
   // track's comment as a tick in the My Tag panel does.
@@ -442,7 +432,7 @@ function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit }: InfoFo
       <div className={styles.rowThirds}>
         <Locked label="Album Artist" name="albumArtist" value={view.albumArtist} />
         {field("trackNumber", { numeric: true })}
-        <Locked label="BPM" name="bpm" value={view.bpm} />
+        {field("bpm", view.multiple ? { disabled: true, greyed: true } : undefined)}
       </div>
       <div className={styles.rowThirds}>
         {field("originalArtist")}
@@ -491,8 +481,8 @@ function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit }: InfoFo
           label="Color"
           name="color"
           value={view.color === "" ? "0" : view.color}
-          options={["0", ...COLORS.map((c) => c.id)]}
-          optionLabel={(v) => COLORS.find((c) => c.id === v)?.name ?? ""}
+          options={COLOR_CHOICES}
+          optionLabel={(v) => colorNameOf(colorNames, v)}
           disabled={readOnly}
           onChange={setColor}
         />
@@ -701,7 +691,7 @@ function Select({
   label: string;
   name: string;
   value: string;
-  options: string[];
+  options: readonly string[];
   optionLabel?: (value: string) => string;
   disabled: boolean;
   onChange: (value: string) => void;
@@ -720,7 +710,7 @@ function Select({
         >
           {!options.includes("") && !options.includes("0") ? <option value="" /> : null}
           {options.map((option) => (
-            <option key={option} value={option}>{optionLabel ? optionLabel(option) : option}</option>
+            <option key={option} value={option} data-i18n-ignore={name === "color" && option !== "0" || undefined}>{optionLabel ? optionLabel(option) : option}</option>
           ))}
         </select>
         <SpinnerIcon className={styles.spinner} aria-hidden />

@@ -197,9 +197,17 @@ pub fn remove_tree(path: &Path) -> std::io::Result<()> {
     gone(in_stored_form(path, |p| std::fs::remove_dir(p)), path)
 }
 
-/// An I/O error that says what was being done to which file.
+#[derive(Debug, thiserror::Error)]
+#[error("Could not {action} {path}: {source}")]
+struct PathIoError {
+    action: &'static str,
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+/// Name the affected file while preserving the underlying OS error.
 fn at<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
-    move |error| std::io::Error::new(error.kind(), format!("Could not {action} {}: {error}", path.display()))
+    move |source| std::io::Error::new(source.kind(), PathIoError { action, path: path.to_owned(), source })
 }
 
 pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -318,41 +326,85 @@ pub fn same_root(left: &Path, right: &Path) -> std::io::Result<bool> {
     same_file::is_same_file(left, right)
 }
 
+/// An ephemeral grouping key for an already-open file. Not a durable receipt:
+/// IDs can change or be reused after replacement. No handle is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity(u64, u64);
+
+#[cfg(unix)]
+pub fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok(FileIdentity(metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    // Same locked API as same-file and VolumeIdentity. Equal keys may be
+    // conservative on filesystems with nonunique IDs (for example ReFS).
+    let info = winapi_util::file::information(file)?;
+    Ok(FileIdentity(info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn file_identity(_file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "file identity unavailable"))
+}
+
 /// Holds the directory identity across planning and staging, including Windows.
 /// Reusing a mount path for another device must not redirect an active export.
 pub struct VolumeIdentity { handle: same_file::Handle, seen: String }
 
 impl VolumeIdentity {
     pub fn capture(root: &Path) -> std::io::Result<Self> {
-        Ok(Self { handle: same_file::Handle::from_path(root)?, seen: describe(root) })
+        Ok(Self::from_handle(same_file::Handle::from_path(root)?))
+    }
+
+    fn from_handle(handle: same_file::Handle) -> Self {
+        let seen = describe(&handle);
+        Self { handle, seen }
     }
 
     /// Fails when `root` no longer names the directory captured at the start.
-    /// The message carries the device and inode seen at each end so a report
-    /// shows which part of the identity moved (#778: reported on a freshly
-    /// formatted stick under macOS with no device change).
+    /// Both diagnostic labels come from the compared handles, so replacing
+    /// a path again cannot relabel either object (#778). Description failures
+    /// never decide whether the identities match.
     pub fn check(&self, root: &Path) -> std::io::Result<()> {
-        if self.handle != same_file::Handle::from_path(root)? {
+        self.check_handle(&same_file::Handle::from_path(root)?)
+    }
+
+    fn check_handle(&self, current: &same_file::Handle) -> std::io::Result<()> {
+        if self.handle != *current {
             return Err(std::io::Error::other(format!(
                 "The destination changed since export started (at start: {}; now: {})",
                 self.seen,
-                describe(root)
+                describe(current)
             )));
         }
         Ok(())
     }
 }
 
+// Never reopen the path for diagnostics: it may already name a third object.
 #[cfg(unix)]
-fn describe(root: &Path) -> String {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(root).map_or_else(|e| format!("unreadable: {e}"), |m| format!("dev {} ino {}", m.dev(), m.ino()))
+fn describe(handle: &same_file::Handle) -> String {
+    format!("dev {} ino {}", handle.dev(), handle.ino())
 }
 
-#[cfg(not(unix))]
-fn describe(root: &Path) -> String {
-    std::fs::metadata(root).map_or_else(|e| format!("unreadable: {e}"), |_| "directory".to_owned())
+#[cfg(windows)]
+fn describe(handle: &same_file::Handle) -> String {
+    // Same API/key as same-file; both compared handles remain open throughout.
+    windows_description(winapi_util::file::information(handle.as_file()))
 }
+
+#[cfg(windows)]
+fn windows_description(info: std::io::Result<winapi_util::file::Information>) -> String {
+    info.map_or_else(|_| "identity unavailable".to_owned(), |info|
+        format!("volume {} file index {}", info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn describe(_handle: &same_file::Handle) -> String { "directory".to_owned() }
 
 /// Durable commit intent for a set of files. Recovery rolls publication forward
 /// using retained images, so recovery itself can be interrupted repeatedly.
@@ -363,6 +415,70 @@ pub struct Publication {
     stage: tempfile::TempDir,
     _lock: std::fs::File,
     root_handle: same_file::Handle,
+}
+
+/// A validation boundary during format-owned retained restoration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryPoint {
+    Before,
+    /// The rename and both affected directory flushes have completed.
+    After,
+}
+
+/// Access to an existing journal while its volume write lock is held.
+/// Only [`Publication::recover_with`] can construct this borrowed context.
+pub struct PendingRecovery<'a> {
+    root: &'a Path,
+    journal: &'a Path,
+    root_handle: same_file::Handle,
+    journal_handle: same_file::Handle,
+}
+
+impl PendingRecovery<'_> {
+    #[must_use]
+    pub fn root(&self) -> &Path { self.root }
+
+    #[must_use]
+    pub fn journal(&self) -> &Path { self.journal }
+
+    pub fn check_root(&self) -> std::io::Result<()> {
+        if self.root_handle != same_file::Handle::from_path(self.root)? {
+            return Err(std::io::Error::other("Destination volume changed during recovery"));
+        }
+        let journal = std::fs::symlink_metadata(self.journal)?;
+        let relative = self.journal.strip_prefix(self.root).map_err(std::io::Error::other)?;
+        if !journal.is_dir() || journal.file_type().is_symlink()
+            || self.journal.canonicalize()? != self.root.canonicalize()?.join(relative)
+            || self.journal_handle != same_file::Handle::from_path(self.journal)? {
+            return Err(std::io::Error::other("Recovery journal changed while it was checked"));
+        }
+        Ok(())
+    }
+
+    /// Ensure a hashed file still occupies its checked pathname.
+    pub fn check_file(&self, file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+        self.check_root()?;
+        if same_file::Handle::from_file(file.try_clone()?)? != same_file::Handle::from_path(path)? {
+            return Err(std::io::Error::other("Recovery image changed while it was checked"));
+        }
+        Ok(())
+    }
+
+    /// Restore old entries without retiring their evidence. The format owner
+    /// rechecks each affected path immediately before the existing restoration.
+    pub fn restore_previous(&self, check: &mut impl FnMut(&Path, RecoveryPoint) -> std::io::Result<()>) -> std::io::Result<()> {
+        self.check_root()?;
+        Publication::rollback_at_with(self.root, self.journal, false, &mut |path, point| {
+            self.check_root()?;
+            check(path, point)
+        })
+    }
+
+    /// Called only after the format owner independently verifies the old state.
+    pub fn retire(&self) -> std::io::Result<()> {
+        self.check_root()?;
+        Publication::retire(self.root, self.journal)
+    }
 }
 
 impl Publication {
@@ -388,6 +504,69 @@ impl Publication {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Keep a relocation's original bytes when its source is also replaced or
+    /// deleted by this publication. Disjoint moves still require no copy.
+    /// Returns (files, bytes) copied into the stage, before durable intent.
+    pub fn prepare_overlapping_moves(&self, paths: &[PathBuf]) -> std::io::Result<(usize, u64)> {
+        self.prepare_overlapping_moves_with(paths, copy)
+    }
+
+    /// As [`Self::prepare_overlapping_moves`], using the caller's staged copy
+    /// operation (for chunked progress/cancellation). A failed copy starts no
+    /// publication. The successful image keeps its source modification time.
+    pub fn prepare_overlapping_moves_with(&self, paths: &[PathBuf], copy_file: impl FnMut(&Path, &Path) -> std::io::Result<u64>) -> std::io::Result<(usize, u64)> {
+        self.prepare_moves_with(paths, || {
+            let stats = fs2::statvfs(&self.root)?;
+            Ok((stats.available_space(), stats.allocation_granularity().max(4096)))
+        }, copy_file)
+    }
+
+    fn prepare_moves_with(&self, paths: &[PathBuf], space: impl FnOnce() -> std::io::Result<(u64, u64)>, mut copy_file: impl FnMut(&Path, &Path) -> std::io::Result<u64>) -> std::io::Result<(usize, u64)> {
+        self.check_root()?;
+        let mut moves = Self::moves(self.stage.path())?;
+        if moves.is_empty() { return Ok((0, 0)); }
+        let publication_paths = RelocationPaths::new(paths)?;
+        let mut overlapping = Vec::new();
+        let mut folders = std::collections::BTreeSet::new();
+        for (to, from) in &moves {
+            if !publication_paths.overlaps(&self.root, Some(self.stage.path()), from)? { continue; }
+            let target = self.stage.path().join(to);
+            if target.try_exists()? {
+                return Err(std::io::Error::other("Relocation also has a staged destination; publication was not started"));
+            }
+            for parent in target.ancestors().skip(1).take_while(|p| p.starts_with(self.stage.path())) {
+                if !parent.try_exists()? { folders.insert(parent.to_owned()); }
+            }
+            overlapping.push((to.clone(), from.clone(), std::fs::metadata(self.root.join(from))?.len()));
+        }
+        if overlapping.is_empty() { return Ok((0, 0)); }
+        let (available, unit) = space()?;
+        let allocated = |bytes: u64| bytes.div_ceil(unit).saturating_mul(unit);
+        // Include directories and a companion cluster per file/folder, also
+        // on hosts without AppleDouble. No published file is moved on failure.
+        let required = overlapping.iter().fold(0_u64, |sum, (_, _, size)| sum.saturating_add(allocated(*size)))
+            .saturating_add((overlapping.len() as u64).saturating_add((folders.len() as u64).saturating_mul(2)).saturating_add(2).saturating_mul(unit));
+        if required > available {
+            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "Not enough temporary space to preserve overlapping audio relocations; publication was not started"));
+        }
+        let mut bytes = 0;
+        for (to, from, size) in &overlapping {
+            let target = self.stage.path().join(to);
+            // Another relocation's spelling may alias this name only after
+            // its image was created. Never overwrite that staged original.
+            if target.try_exists()? { return Err(std::io::Error::other("Relocation destinations alias; publication was not started")); }
+            if let Some(parent) = target.parent() { create_dir_all(parent)?; }
+            let modified = std::fs::metadata(self.root.join(from))?.modified()?;
+            let copied = copy_file(&self.root.join(from), &target)?;
+            if copied != *size { return Err(std::io::Error::other("Relocation source changed while being staged; publication was not started")); }
+            std::fs::OpenOptions::new().write(true).open(&target)?.set_modified(modified)?;
+            bytes += copied;
+            moves.remove(to);
+        }
+        write(&self.stage.path().join(".moves.json"), &serde_json::to_vec(&moves)?)?;
+        Ok((overlapping.len(), bytes))
     }
     /// Publish while retaining both generations until independent validation.
     pub fn commit_retained(&self, paths: &[PathBuf]) -> std::io::Result<()> {
@@ -444,16 +623,29 @@ impl Publication {
     }
 
     fn rollback_at(root: &Path, journal: &Path) -> std::io::Result<()> {
+        Self::rollback_at_with(root, journal, true, &mut |_, _| Ok(()))
+    }
+
+    fn rollback_at_with(
+        root: &Path,
+        journal: &Path,
+        retire: bool,
+        check: &mut impl FnMut(&Path, RecoveryPoint) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let root_handle = same_file::Handle::from_path(root)?;
         let entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         validate_paths(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())?;
         for (to, from) in Self::moves(journal)? {
-            let source = root.join(from);
-            let moved = root.join(to);
+            check(&from, RecoveryPoint::Before)?;
+            check(&to, RecoveryPoint::Before)?;
+            let source = root.join(&from);
+            let moved = root.join(&to);
             if moved.try_exists()? && !source.try_exists()? {
                 if let Some(parent) = source.parent() { create_dir_all(parent)?; }
                 rename(&moved, &source)?;
                 sync_dir(source.parent().unwrap_or(root))?;
+                if !retire { sync_dir(moved.parent().unwrap_or(root))?; }
+                check(&from, RecoveryPoint::After)?;
             } else if moved.try_exists()? && source.try_exists()? {
                 return Err(std::io::Error::other("Relocated audio changed during rollback; recovery data retained"));
             }
@@ -463,6 +655,7 @@ impl Publication {
                 return Err(std::io::Error::other("Destination volume changed during rollback"));
             }
             let path = publish_as(journal, entry);
+            check(&path, RecoveryPoint::Before)?;
             let old = journal.join(".previous").join(&path);
             let target = root.join(&path);
             let rejected = journal.join(".rejected").join(&path);
@@ -471,20 +664,51 @@ impl Publication {
                     if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                     rename(&target, &rejected)?;
                     sync_dir(target.parent().unwrap_or(root))?;
+                    if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
+                    check(&path, RecoveryPoint::After)?;
                 }
                 if let Some(parent) = target.parent() { create_dir_all(parent)?; }
                 rename(&old, &target)?;
                 sync_dir(target.parent().unwrap_or(root))?;
+                if !retire { sync_dir(old.parent().unwrap_or(journal))?; }
+                check(&path, RecoveryPoint::After)?;
             } else if entry.had_target == Some(false) && target.try_exists()? && !journal.join(&path).try_exists()? && !rejected.try_exists()? {
                 if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                 rename(&target, &rejected)?;
                 sync_dir(target.parent().unwrap_or(root))?;
+                if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
+                check(&path, RecoveryPoint::After)?;
             } else if entry.had_target == Some(true) && !target.try_exists()? {
                 return Err(std::io::Error::other(format!("Previous generation is unavailable for {}; recovery data retained", path.display())));
             }
         }
-        Self::retire(root, journal)
+        if retire { Self::retire(root, journal) } else { Ok(()) }
     }
+    /// An explicit device edit bound to an already selected existing volume.
+    /// Unlike export startup, it must not recover or discard prior export state.
+    pub fn new_checked(root: &Path, name: &str, identity: &VolumeIdentity) -> std::io::Result<Self> {
+        identity.check(root)?;
+        if !std::fs::metadata(root)?.is_dir() {
+            return Err(std::io::Error::other("The destination is not a directory"));
+        }
+        let lock = lock(root)?;
+        identity.check(root)?;
+        let journal = root.join(name);
+        match std::fs::symlink_metadata(&journal) {
+            Ok(_) => return Err(std::io::Error::other("Sync this device to recover its interrupted export before changing its image.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            journal,
+            stage: tempfile::Builder::new().prefix(STAGE_PREFIX).tempdir_in(root)
+                .map_err(at("create a staging folder in", root))?,
+            _lock: lock,
+            root_handle: same_file::Handle::from_path(root)?,
+        })
+    }
+
     pub fn new(root: &Path, name: &str) -> std::io::Result<Self> {
         create_dir_all(root)?;
         let lock = lock(root)?;
@@ -524,6 +748,7 @@ impl Publication {
     pub fn commit(&self, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
         self.check_root()?;
         validate_paths(paths)?;
+        self.prepare_overlapping_moves(paths)?;
         let moves = Self::moves(self.stage.path())?;
         let mut entries = Vec::with_capacity(paths.len());
         let mut directories = std::collections::BTreeSet::new();
@@ -577,12 +802,39 @@ impl Publication {
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
+        Self::with_pending(root, name, |journal| Self::finish(root, journal, true))
+    }
+
+    /// Let a format owner repair a specifically authenticated retained state
+    /// under the same write lock as ordinary replay. Returning false preserves
+    /// the existing replay and refusal behavior.
+    pub fn recover_with(
+        root: &Path,
+        name: &str,
+        repair: impl FnOnce(&PendingRecovery<'_>) -> std::io::Result<bool>,
+    ) -> std::io::Result<()> {
+        if !root.join(name).try_exists()? { return Ok(()); }
+        // Capture before waiting for the lock: a mount-path replacement must
+        // not bind restoration to a different directory after that wait.
+        let expected_root = same_file::Handle::from_path(root)?;
+        Self::with_pending(root, name, |journal| {
+            if expected_root != same_file::Handle::from_path(root)? {
+                return Err(std::io::Error::other("Destination volume changed during recovery"));
+            }
+            let pending = PendingRecovery { root, journal, root_handle: expected_root, journal_handle: same_file::Handle::from_path(journal)? };
+            if repair(&pending)? { Ok(()) } else { Self::finish(root, journal, true) }
+        })
+    }
+
+    fn with_pending(
+        root: &Path,
+        name: &str,
+        apply: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let journal = root.join(name);
         if journal.try_exists()? {
             let _lock = lock(root)?;
-            if journal.try_exists()? {
-                Self::finish(root, &journal, true)?;
-            }
+            if journal.try_exists()? { apply(&journal)?; }
         }
         Ok(())
     }
@@ -790,7 +1042,7 @@ impl Publication {
                     }
                     if target.try_exists()? {
                         if target.is_dir() {
-                            return Err(std::io::Error::other(format!(
+                            return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, format!(
                                 "Publication target is a directory: {}",
                                 entry.path.display()
                             )));
@@ -864,7 +1116,7 @@ impl Publication {
                 if error.to_string().contains(&*entry.path.to_string_lossy()) {
                     error
                 } else {
-                    std::io::Error::new(error.kind(), format!("Could not publish {}: {error}", entry.path.display()))
+                    at("publish", &entry.path)(error)
                 }
             })?;
         }
@@ -1052,6 +1304,24 @@ pub fn read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
+/// [`read_lease`] that does not wait: `Ok(None)` for no lock file, and
+/// `ErrorKind::WouldBlock` when a writer holds the device, as an export does
+/// from its start to its end (which can be over an hour with conversion).
+pub fn try_read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = match std::fs::File::open(root.join(".rbxport-write.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the device is being written"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn lock(root: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1064,10 +1334,201 @@ fn lock(root: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// The publication names that can overlap an audio relocation source.
+/// Normalized keys only narrow candidates: aliases are confirmed on the actual
+/// filesystem, so disjoint names on case-sensitive hosts remain zero-copy.
+pub struct RelocationPaths<'a> {
+    named: std::collections::BTreeMap<std::ffi::OsString, Vec<&'a Path>>,
+}
+
+impl<'a> RelocationPaths<'a> {
+    pub fn new(paths: &'a [PathBuf]) -> std::io::Result<Self> {
+        validate_paths(paths)?;
+        let mut named: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+        for path in paths { named.entry(Self::alias_key(path)).or_default().push(path.as_path()); }
+        Ok(Self { named })
+    }
+
+    fn alias_key(path: &Path) -> std::ffi::OsString {
+        let normalized = nfc_path(path);
+        normalized.to_str().map_or_else(
+            || normalized.as_os_str().to_ascii_lowercase(),
+            |text| std::ffi::OsString::from(text.to_lowercase()),
+        )
+    }
+
+    /// Observe existing staged images when available. Before staging, the
+    /// caller supplies the complete planned publication names to `new`.
+    pub fn overlaps(&self, root: &Path, stage: Option<&Path>, from: &Path) -> std::io::Result<bool> {
+        validate_paths(&[from.to_path_buf()])?;
+        let candidates = self.named.get(&Self::alias_key(from));
+        if candidates.is_some_and(|paths| paths.contains(&from))
+            || stage.map(|stage| stage.join(from).try_exists()).transpose()?.unwrap_or(false) {
+            return Ok(true);
+        }
+        // A deletion has no staged image. Inspect only possible aliases,
+        // never every selected audio path.
+        for path in candidates.into_iter().flatten() {
+            match same_root(&root.join(from), &root.join(path)) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {},
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_non_waiting_read_lease_does_not_create_a_lock_or_bypass_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(try_read_lease(dir.path()).unwrap().is_none());
+        let lock_path = dir.path().join(".rbxport-write.lock");
+        assert!(!lock_path.exists(), "discovery must stay read-only");
+
+        let first = read_lock(dir.path()).unwrap();
+        let second = try_read_lease(dir.path()).unwrap().unwrap();
+        let writer = std::fs::OpenOptions::new().read(true).write(true).open(lock_path).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&writer).is_err());
+        drop(first);
+        assert!(fs2::FileExt::try_lock_exclusive(&writer).is_err(), "the non-waiting reader must keep its shared lease");
+        drop(second);
+        fs2::FileExt::try_lock_exclusive(&writer).unwrap();
+        assert_eq!(try_read_lease(dir.path()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(writer);
+        assert!(try_read_lease(dir.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    fn handle_description(handle: &same_file::Handle) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = handle.as_file().metadata().unwrap();
+        format!("dev {} ino {}", metadata.dev(), metadata.ino())
+    }
+
+    #[cfg(windows)]
+    fn handle_description(handle: &same_file::Handle) -> String {
+        let info = winapi_util::file::information(handle.as_file()).unwrap();
+        format!("volume {} file index {}", info.volume_serial_number(), info.file_index())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn destination_file_identity_matches_hardlinks_and_distinguishes_equal_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.bin");
+        let alias = dir.path().join("alias.bin");
+        let other = dir.path().join("other.bin");
+        std::fs::write(&first, b"same bytes").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        std::fs::write(&other, b"same bytes").unwrap();
+        let key = |path: &Path| file_identity(&std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(key(&first), key(&alias));
+        assert_ne!(key(&first), key(&other));
+    }
+
+    // Interleave replacement at the private phases, not with a timing race:
+    // the production capture/check still open exactly one handle per phase.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn destination_start_description_uses_the_opened_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("selected");
+        std::fs::create_dir(&root).unwrap();
+        write_file(&root.join("marker"), b"A");
+        let handle = same_file::Handle::from_path(&root).unwrap();
+        let expected = handle_description(&handle);
+        std::fs::rename(&root, dir.path().join("A")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        write_file(&root.join("marker"), b"B");
+        let identity = VolumeIdentity::from_handle(handle);
+        let current = same_file::Handle::from_path(&root).unwrap();
+        let now = handle_description(&current);
+        assert_ne!(expected, now);
+        let error = identity.check(&root).unwrap_err().to_string();
+        assert_eq!(error, format!("The destination changed since export started (at start: {expected}; now: {now})"));
+        assert_eq!(std::fs::read(dir.path().join("A/marker")).unwrap(), b"A");
+        assert_eq!(std::fs::read(root.join("marker")).unwrap(), b"B");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn destination_current_description_uses_the_compared_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("selected");
+        std::fs::create_dir(&root).unwrap();
+        write_file(&root.join("marker"), b"A");
+        let identity = VolumeIdentity::capture(&root).unwrap();
+        let start = handle_description(&identity.handle);
+        std::fs::rename(&root, dir.path().join("A")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        write_file(&root.join("marker"), b"B");
+        let current = same_file::Handle::from_path(&root).unwrap();
+        let expected = handle_description(&current);
+        std::fs::rename(&root, dir.path().join("B")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        write_file(&root.join("marker"), b"C");
+        let replacement = same_file::Handle::from_path(&root).unwrap();
+        assert_ne!(expected, handle_description(&replacement));
+        let error = identity.check_handle(&current).unwrap_err().to_string();
+        assert_eq!(error, format!("The destination changed since export started (at start: {start}; now: {expected})"));
+        // The current selected spelling now names C, not the object compared.
+        identity.check_handle(&identity.handle).unwrap();
+        for name in ["A", "B"] {
+            assert_eq!(std::fs::read(dir.path().join(name).join("marker")).unwrap(), name.as_bytes());
+        }
+        assert_eq!(std::fs::read(root.join("marker")).unwrap(), b"C");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_aliases_keep_identity_until_they_name_another_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        let b = dir.path().join("B");
+        let alias = dir.path().join("alias");
+        for (root, marker) in [(&a, b"A"), (&b, b"B")] {
+            std::fs::create_dir(root).unwrap();
+            write_file(&root.join("marker"), marker);
+        }
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        let identity = VolumeIdentity::capture(&alias).unwrap();
+        let expected = handle_description(&identity.handle);
+        identity.check(&a.join(".")).unwrap();
+        std::fs::create_dir(a.join("child")).unwrap();
+        identity.check(&alias.join("child/..")).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        identity.check(&alias).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&b, &alias).unwrap();
+        assert!(identity.check(&alias).is_err());
+        assert_eq!(describe(&identity.handle), expected);
+        assert_eq!(std::fs::read(a.join("marker")).unwrap(), b"A");
+        assert_eq!(std::fs::read(b.join("marker")).unwrap(), b"B");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn destination_diagnostic_failure_does_not_change_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("selected");
+        std::fs::create_dir(&root).unwrap();
+        let mut identity = VolumeIdentity::capture(&root).unwrap();
+        identity.seen = windows_description(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(identity.seen, "identity unavailable");
+        identity.check(&root).unwrap();
+        std::fs::rename(&root, dir.path().join("original")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let error = identity.check(&root).unwrap_err().to_string();
+        assert!(error.starts_with("The destination changed since export started (at start: identity unavailable; now: volume "));
+    }
 
     #[test]
     fn an_unchanged_destination_keeps_its_identity_while_files_are_written() {
@@ -1131,6 +1592,18 @@ mod tests {
         let error = flush_with(&file, |_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(5));
         flush(&file).unwrap();
+    }
+
+    #[test]
+    fn publication_context_retains_the_os_error_as_its_source() {
+        let original = std::io::Error::from_raw_os_error(5);
+        let message = format!("Could not flush device image: {original}");
+        let kind = original.kind();
+        let contextual = at("flush", Path::new("device image"))(original);
+        assert_eq!(contextual.kind(), kind);
+        assert_eq!(contextual.to_string(), message);
+        let source = std::error::Error::source(&contextual).unwrap();
+        assert_eq!(source.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(5));
     }
 
     #[cfg(target_os = "macos")]
@@ -1909,6 +2382,208 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_relocations_keep_both_images_through_replay_and_rollback() {
+        for (from, to) in [("Contents/z.mp3", "Contents/a.mp3"), ("Contents/a.mp3", "Contents/z.mp3")] {
+            for published in 0..=2 {
+                let root = tempfile::tempdir().unwrap();
+                write_file(&root.path().join(from), b"original audio");
+                let publication = Publication::new(root.path(), ".journal").unwrap();
+                publication.stage_move(Path::new(from), Path::new(to)).unwrap();
+                write_file(&publication.stage().join(from), b"replacement audio");
+                let mut paths = vec![PathBuf::from(from), PathBuf::from(to)]; paths.sort();
+                assert_eq!(publication.prepare_overlapping_moves(&paths).unwrap(), (1, 14));
+                assert_eq!(std::fs::read(publication.stage().join(to)).unwrap(), b"original audio");
+                assert_eq!(std::fs::read(publication.stage().join(from)).unwrap(), b"replacement audio");
+                assert!(Publication::moves(publication.stage()).unwrap().is_empty());
+                // Crash after durable intent and each possible publication
+                // prefix, without requiring a timing-dependent process kill.
+                let entries: Vec<_> = paths.iter().map(|path| PublicationEntry {
+                    path: path.clone(), present: true, had_target: Some(path == Path::new(from)), exact: true,
+                }).collect();
+                write_file(&publication.stage().join("publication.json"), &serde_json::to_vec(&entries).unwrap());
+                write_file(&publication.stage().join(".verification-required"), b"1");
+                std::fs::rename(publication.stage(), &publication.journal).unwrap();
+                for entry in entries.iter().take(published) {
+                    let target = root.path().join(&entry.path);
+                    if target.exists() {
+                        let old = publication.journal.join(".previous").join(&entry.path);
+                        create_dir_all(old.parent().unwrap()).unwrap();
+                        rename(&target, &old).unwrap();
+                    }
+                    rename(&publication.journal.join(&entry.path), &target).unwrap();
+                }
+                drop(publication);
+                Publication::recover(root.path(), ".journal").unwrap();
+                assert_eq!(std::fs::read(root.path().join(from)).unwrap(), b"replacement audio");
+                assert_eq!(std::fs::read(root.path().join(to)).unwrap(), b"original audio");
+                Publication::recover(root.path(), ".journal").unwrap();
+                Publication::rollback_pending(root.path(), ".journal").unwrap();
+                assert_eq!(std::fs::read(root.path().join(from)).unwrap(), b"original audio");
+                assert!(!root.path().join(to).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_space_refusal_leaves_the_previous_generation_and_stage_intact() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(&root.path().join("old"), b"old");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        publication.stage_move(Path::new("old"), Path::new("new")).unwrap();
+        write_file(&publication.stage().join("old"), b"replacement");
+        let moves = std::fs::read(publication.stage().join(".moves.json")).unwrap();
+        let error = publication.prepare_moves_with(&["old".into(), "new".into()], || Ok((8192, 4096)), copy).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!root.path().join(".journal").exists());
+        assert_eq!(std::fs::read(root.path().join("old")).unwrap(), b"old");
+        assert_eq!(std::fs::read(publication.stage().join("old")).unwrap(), b"replacement");
+        assert!(!publication.stage().join("new").exists());
+        assert_eq!(std::fs::read(publication.stage().join(".moves.json")).unwrap(), moves);
+    }
+
+    #[test]
+    fn planned_relocation_names_match_staged_overlap_classification() {
+        for (from, replacement) in [("Contents/a.mp3", "Contents/a.mp3"),
+            ("Contents/z.mp3", "Contents/z.mp3"), ("Contents/CASE.mp3", "Contents/case.mp3"),
+            ("Contents/caf\u{e9}.mp3", "Contents/cafe\u{301}.mp3")] {
+            let root = tempfile::tempdir().unwrap();
+            write_file(&root.path().join(from), b"original");
+            let stage = tempfile::tempdir_in(root.path()).unwrap();
+            let paths = [PathBuf::from(replacement), PathBuf::from("Contents/new.mp3")];
+            let planned = RelocationPaths::new(&paths).unwrap();
+            let expected = from == replacement || same_root(&root.path().join(from), &root.path().join(replacement)).unwrap_or(false);
+            assert_eq!(planned.overlaps(root.path(), None, Path::new(from)).unwrap(), expected);
+            write_file(&stage.path().join(replacement), b"replacement");
+            assert_eq!(planned.overlaps(root.path(), Some(stage.path()), Path::new(from)).unwrap(), expected);
+            let disjoint = [PathBuf::from("Contents/new.mp3")];
+            assert!(!RelocationPaths::new(&disjoint).unwrap().overlaps(root.path(), None, Path::new(from)).unwrap());
+        }
+    }
+
+    #[test]
+    fn disjoint_relocations_do_not_copy_or_require_extra_space() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(&root.path().join("old"), b"audio");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        publication.stage_move(Path::new("old"), Path::new("new")).unwrap();
+        assert_eq!(publication.prepare_moves_with(&["new".into()], || Err(std::io::Error::other("no copy needs no space query")), copy).unwrap(), (0, 0));
+        assert!(!publication.stage().join("new").exists());
+        publication.commit(&["new".into()]).unwrap();
+        assert_eq!(std::fs::read(root.path().join("new")).unwrap(), b"audio");
+        assert!(!root.path().join("old").exists());
+    }
+
+    #[test]
+    fn an_overlap_copy_error_never_starts_publication() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(&root.path().join("old"), b"original audio");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        publication.stage_move(Path::new("old"), Path::new("new")).unwrap();
+        write_file(&publication.stage().join("old"), b"replacement audio");
+        let failed = |_: &Path, target: &Path| {
+            // A partial write followed by ENOSPC must remain a stage, not an
+            // intent that could publish truncated audio during recovery.
+            write_file(target, b"partial");
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "fixture disk full"))
+        };
+        let error = publication.prepare_moves_with(&["old".into(), "new".into()], || Ok((u64::MAX, 4096)), failed).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!root.path().join(".journal").exists());
+        assert!(!publication.stage().join("publication.json").exists());
+        assert_eq!(std::fs::read(root.path().join("old")).unwrap(), b"original audio");
+        assert_eq!(std::fs::read(publication.stage().join("old")).unwrap(), b"replacement audio");
+        assert_eq!(Publication::moves(publication.stage()).unwrap().len(), 1);
+        assert!(publication.commit(&["old".into(), "new".into()]).is_err(), "an ignored copy error cannot promote its partial image");
+        assert!(!root.path().join(".journal").exists());
+        let stage = publication.stage().to_owned();
+        drop(publication);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn overlap_detection_follows_the_filesystems_actual_name_equivalence() {
+        for (from, replacement) in [("Contents/Source.mp3", "Contents/source.mp3"), ("Contents/Caf\u{e9}.mp3", "Contents/Cafe\u{301}.mp3")] {
+            let root = tempfile::tempdir().unwrap();
+            write_file(&root.path().join(from), b"original audio");
+            let aliases = root.path().join(replacement).exists();
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            publication.stage_move(Path::new(from), Path::new("Contents/new.mp3")).unwrap();
+            write_file(&publication.stage().join(replacement), b"replacement audio");
+            let mut paths = vec![PathBuf::from(replacement), PathBuf::from("Contents/new.mp3")]; paths.sort();
+            let prepared = publication.prepare_overlapping_moves(&paths).unwrap();
+            assert_eq!(prepared, if aliases { (1, 14) } else { (0, 0) });
+            publication.commit(&paths).unwrap();
+            assert_eq!(std::fs::read(root.path().join("Contents/new.mp3")).unwrap(), b"original audio");
+            assert_eq!(std::fs::read(root.path().join(replacement)).unwrap(), b"replacement audio");
+        }
+    }
+
+    #[test]
+    fn aliased_relocation_destinations_cannot_overwrite_a_staged_original() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(&root.path().join("one"), b"original one");
+        write_file(&root.path().join("two"), b"original two");
+        let aliases = root.path().join("ONE").exists();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        publication.stage_move(Path::new("one"), Path::new("DEST")).unwrap();
+        publication.stage_move(Path::new("two"), Path::new("dest")).unwrap();
+        write_file(&publication.stage().join("one"), b"replacement one");
+        write_file(&publication.stage().join("two"), b"replacement two");
+        let result = publication.prepare_overlapping_moves(&["DEST".into(), "dest".into(), "one".into(), "two".into()]);
+        if aliases {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(publication.stage().join("DEST")).unwrap(), b"original one");
+            assert!(!root.path().join(".journal").exists());
+        } else {
+            assert_eq!(result.unwrap(), (2, 24));
+            assert_eq!(std::fs::read(publication.stage().join("dest")).unwrap(), b"original two");
+        }
+        assert_eq!(std::fs::read(root.path().join("one")).unwrap(), b"original one");
+        assert_eq!(std::fs::read(root.path().join("two")).unwrap(), b"original two");
+        assert_eq!(std::fs::read(publication.stage().join("one")).unwrap(), b"replacement one");
+        assert_eq!(std::fs::read(publication.stage().join("two")).unwrap(), b"replacement two");
+    }
+
+    #[test]
+    fn a_relocation_source_also_named_for_deletion_remains_recoverable() {
+        for (from, to) in [("z", "a"), ("a", "z")] {
+            let root = tempfile::tempdir().unwrap();
+            write_file(&root.path().join(from), b"original audio");
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            publication.stage_move(Path::new(from), Path::new(to)).unwrap();
+            let mut paths = vec![from.into(), to.into()]; paths.sort();
+            publication.commit_retained(&paths).unwrap();
+            assert!(!root.path().join(from).exists());
+            assert_eq!(std::fs::read(root.path().join(to)).unwrap(), b"original audio");
+            publication.rollback().unwrap();
+            assert_eq!(std::fs::read(root.path().join(from)).unwrap(), b"original audio");
+            assert!(!root.path().join(to).exists());
+        }
+    }
+
+    #[test]
+    fn an_alias_deletion_cannot_consume_a_relocation_source() {
+        for (from, deleted) in [("Middle.mp3", "middle.mp3"), ("Middle-Caf\u{e9}.mp3", "Middle-Cafe\u{301}.mp3")] {
+            for to in ["z-destination.mp3", "0-destination.mp3"] {
+                let root = tempfile::tempdir().unwrap();
+                write_file(&root.path().join(from), b"original audio");
+                let aliases = root.path().join(deleted).exists();
+                let publication = Publication::new(root.path(), ".journal").unwrap();
+                publication.stage_move(Path::new(from), Path::new(to)).unwrap();
+                let mut paths = vec![deleted.into(), to.into()]; paths.sort();
+                publication.commit_retained(&paths).unwrap();
+                assert_eq!(std::fs::read(root.path().join(to)).unwrap(), b"original audio");
+                assert!(!root.path().join(from).exists());
+                assert_eq!(Publication::moves(&publication.journal).unwrap().is_empty(), aliases,
+                    "materialize only aliases confirmed by this filesystem");
+                publication.rollback().unwrap();
+                assert_eq!(std::fs::read(root.path().join(from)).unwrap(), b"original audio");
+                assert!(!root.path().join(to).exists());
+            }
+        }
+    }
+
+    #[test]
     fn every_retained_publication_move_boundary_can_replay_or_roll_back_twice() {
         // Every before/after rename state for a database pair and a deletion.
         // The record is written after fixture images so replay's timestamp
@@ -1942,4 +2617,90 @@ mod tests {
             }
         }
     }
+
+    fn pending_recovery_fixture(root: &Path) {
+        write_file(&root.join("track.bin"), b"old");
+        let publication = Publication::new(root, ".checked-journal").unwrap();
+        write_file(&publication.stage().join("track.bin"), b"new");
+        publication.commit_retained(&[PathBuf::from("track.bin")]).unwrap();
+        write_file(&root.join(".checked-journal/.incomplete"), b"track.bin");
+    }
+
+    fn pending_recovery_image(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn collect(root: &Path, at: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() { collect(root, &entry.path(), out); }
+                else { out.insert(entry.path().strip_prefix(root).unwrap().to_owned(), std::fs::read(entry.path()).unwrap()); }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new(); collect(root, root, &mut out); out
+    }
+
+    fn pending_recovery_restore(pending: &PendingRecovery<'_>, stop: Option<usize>) -> std::io::Result<bool> {
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(pending.root().join(".rbxport-write.lock"))?;
+        assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err(), "the entire callback retains the volume lock");
+        let marker = pending.journal().join(".format-owned-intent");
+        if !marker.exists() { write(&marker, b"1")?; }
+        let mut completed = 0;
+        pending.restore_previous(&mut |path, point| {
+            assert_eq!(path, Path::new("track.bin"));
+            let current = std::fs::read(pending.root().join(path)).ok();
+            let previous = std::fs::read(pending.journal().join(".previous").join(path)).ok();
+            let rejected = std::fs::read(pending.journal().join(".rejected").join(path)).ok();
+            let valid = matches!((current.as_deref(), previous.as_deref(), rejected.as_deref()),
+                (Some(b"new"), Some(b"old"), None) | (None, Some(b"old"), Some(b"new")) | (Some(b"old"), None, Some(b"new")));
+            if !valid { return Err(std::io::Error::other("changed generated image")); }
+            if point == RecoveryPoint::After {
+                if stop == Some(completed) { return Err(std::io::ErrorKind::Interrupted.into()); }
+                completed += 1;
+            }
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(pending.root().join("track.bin"))?, b"old");
+        assert!(!pending.journal().join(".rollback").exists());
+        pending.retire()?;
+        Ok(true)
+    }
+
+    #[test]
+    fn pending_recovery_keeps_lock_and_generic_refusal_at_each_restore_boundary() {
+        for boundary in 0..2 {
+            let root = tempfile::tempdir().unwrap(); pending_recovery_fixture(root.path());
+            let error = Publication::recover_with(root.path(), ".checked-journal", |pending| pending_recovery_restore(pending, Some(boundary))).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert!(!root.path().join(".checked-journal/.rollback").exists());
+            let before = pending_recovery_image(root.path());
+            assert!(Publication::recover(root.path(), ".checked-journal").is_err());
+            assert_eq!(pending_recovery_image(root.path()), before);
+            Publication::recover_with(root.path(), ".checked-journal", |pending| pending_recovery_restore(pending, None)).unwrap();
+            assert_eq!(std::fs::read(root.path().join("track.bin")).unwrap(), b"old");
+            assert!(!root.path().join(".checked-journal").exists());
+        }
+    }
+
+    #[test]
+    fn pending_recovery_rejects_changed_target_before_resume_or_retirement() {
+        let root = tempfile::tempdir().unwrap(); pending_recovery_fixture(root.path());
+        assert!(Publication::recover_with(root.path(), ".checked-journal", |pending| pending_recovery_restore(pending, Some(0))).is_err());
+        write_file(&root.path().join("track.bin"), b"foreign");
+        let before = pending_recovery_image(root.path());
+        assert!(Publication::recover_with(root.path(), ".checked-journal", |pending| pending_recovery_restore(pending, None)).is_err());
+        assert_eq!(pending_recovery_image(root.path()), before);
+    }
+
+    #[test]
+    fn pending_recovery_rejects_replaced_journal_directory() {
+        let root = tempfile::tempdir().unwrap(); pending_recovery_fixture(root.path());
+        let error = Publication::recover_with(root.path(), ".checked-journal", |pending| {
+            std::fs::rename(pending.journal(), root.path().join("saved-journal"))?;
+            std::fs::create_dir(pending.journal())?;
+            pending.check_root()?;
+            unreachable!("a replaced journal must not authorize restoration")
+        }).unwrap_err();
+        assert!(error.to_string().starts_with("Recovery journal changed"));
+        assert_eq!(std::fs::read(root.path().join("saved-journal/.previous/track.bin")).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.path().join("track.bin")).unwrap(), b"new");
+    }
+
 }

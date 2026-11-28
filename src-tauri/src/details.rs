@@ -50,6 +50,7 @@ pub struct TrackDetailsDto {
     pub sample_rate: u32,
     pub bit_depth: u32,
     pub date_created: String,
+    pub date_created_label: String,
     pub release_date: String,
     pub path: String,
     pub hot_cue_auto_load: bool,
@@ -148,6 +149,7 @@ fn details_dto(d: rbl_db::details::TrackDetails, has_artwork: bool) -> TrackDeta
         bitrate: d.bitrate,
         sample_rate: d.sample_rate,
         bit_depth: d.bit_depth,
+        date_created_label: crate::system_dates::stored(&d.date_created),
         date_created: d.date_created,
         release_date: d.release_date,
         path: d.path,
@@ -488,6 +490,17 @@ pub async fn rename_my_tag<R: tauri::Runtime>(
         w.rename_my_tag(&id, &name)?;
         rewrite_comments(w, comments.as_deref().unwrap_or_default())
     }).await
+}
+
+/// The eight track colours' names, 1 to 8: the library's own where it has
+/// renamed one, the stock name otherwise.
+#[tauri::command]
+pub async fn color_names(state: State<'_, Arc<AppState>>, path: Option<String>, format: Option<String>) -> AppResult<Vec<String>> {
+    match (path, format) {
+        (Some(path), Some(format)) => crate::device_library::color_names(path, format).await,
+        (None, None) => Ok(state.library()?.color_names().iter().map(|&name| name.to_owned()).collect()),
+        _ => Err(AppError::new(ErrorKind::Malformed, "A device colour source needs both its path and database format.")),
+    }
 }
 
 /// Deletes a My Tag and takes it off every track. Not undoable, and the

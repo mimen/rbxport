@@ -7,6 +7,9 @@
  * `#[serde(rename_all = "camelCase")]` on the Rust side.
  */
 
+/** A confirmed decoder load, distinct from selection and transport state. */
+export type LoadedTrack = readonly [id: string, loadId: number];
+
 /** One row of the track table. Kept flat and small: ~200 bytes of JSON. */
 export interface RowDto {
   id: string;
@@ -24,6 +27,8 @@ export interface RowDto {
   rating: number;
   /** 0 = not analysed, 1 = analysed. */
   analysed: number;
+  /** Native labels from the requested page; never replace stored dates. */
+  dateLabels?: Readonly<Record<string, string>>;
   dateAdded: string;
   releaseDate: string;
   /**
@@ -56,6 +61,8 @@ export interface RowDto {
   missing?: boolean;
   /** Extra database fields requested for visible browser columns. */
   extra?: Record<string, string | number | boolean | null>;
+  /** Selected Devices database row; Explorer and collection rows omit this. */
+  deviceSource?: DeviceTrackSource;
 }
 
 export type TrackSource =
@@ -250,7 +257,7 @@ export interface AppErrorDto {
    * changed since by something outside the history; nothing was written and
    * the entry is gone (#506).
    */
-  kind: "readOnly" | "notFound" | "malformed" | "cancelled" | "conflict" | "internal";
+  kind: "readOnly" | "notFound" | "malformed" | "cancelled" | "busy" | "conflict" | "internal";
   message: string;
   detail?: string;
 }
@@ -439,17 +446,19 @@ export interface Backend {
    * is the expensive part; `parseBeatGrid` turns these bytes into typed arrays
    * and `beatsIn` slices the window being drawn.
    */
-  trackBeats(trackId: string): Promise<Uint8Array>;
+  trackBeats(trackId: string, deviceSource?: DeviceTrackSource): Promise<Uint8Array>;
 
   /**
    * The GRID panel's view of a track's grid: its tempo, how many beats,
    * whether there is anything to undo or redo, and whether it is locked.
    * Rejects as `notFound` for a track with no grid.
    */
-  gridState(trackId: string): Promise<GridState>;
+  /** Lock metadata for selected master IDs; one read transaction, no analysis-file read. */
+  anyAnalysisLocked(ids: readonly string[]): Promise<boolean>;
+  gridState(trackId: string, deviceSource?: DeviceTrackSource): Promise<GridState>;
 
   /** A track's cue points, ordered by position. */
-  trackCues(trackId: string): Promise<Cue[]>;
+  trackCues(trackId: string, device?: { path: string; format: DeviceFormat; trackId: number }): Promise<Cue[]>;
 
   /**
    * Asks for files and adds them to the library.
@@ -560,6 +569,7 @@ export interface Backend {
     deleteUnlistedMusic?: boolean,
     /** Convert incompatible USB copies; undefined preserves the source format. */
     compatibilityFormat?: "wav" | "aiff" | "mp3",
+    xdjR1Support?: boolean,
   ): Promise<ExportReport>;
 
   /**
@@ -567,7 +577,7 @@ export interface Backend {
    * beside what the stick already holds. A later sync keeps them unless
    * deleteUnlistedMusic is enabled.
    */
-  exportTracksToDevice(tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3"): Promise<ExportReport>;
+  exportTracksToDevice(tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3", xdjR1Support?: boolean): Promise<ExportReport>;
 
   /**
    * rekordbox's reference browse categories and sort options: what a
@@ -639,7 +649,10 @@ export interface Backend {
   onMenu(listener: (id: string) => void): () => void;
 
   /** Rebuilds the native application menu with the active UI translations. */
-  setMenuLabels(labels: Readonly<Record<string, string>>): Promise<void>;
+  setMenuLabels(labels: Readonly<Record<string, string>>, performance1: boolean): Promise<void>;
+
+  /** Current playlist/device destinations for native menu submenus. */
+  setMenuTargets(targets: Readonly<Record<string, readonly { id: string; name: string }[]>>): Promise<void>;
 
   /** Greys or enables native menu items by id (the Track and Playlist menus). */
   setMenuEnabled(items: Readonly<Record<string, boolean>>): Promise<void>;
@@ -679,6 +692,8 @@ export interface Backend {
   takeLinkMasterTempo(): Promise<LinkStatus>;
   /** Called as LINK turns on or off and as the players change. */
   onLinkStatus(listener: (status: LinkStatus) => void): () => void;
+  /** Visible rows sharing a file with a confirmed loaded deck (bounded to128 rows,2 decks). */
+  loadedRows(rows: readonly string[], tracks: readonly LoadedTrack[]): Promise<string[]>;
   /**
    * The tracks the track list colours as played, by id: those the deck
    * recorded a play of, and while LINK is on those a player added to its
@@ -723,6 +738,8 @@ export interface Backend {
   /** Move loop bounds and the engine head together by grid-derived distances. */
   deckMoveLoop(deck: DeckId, inMs: number, outMs: number, headByMs: number,
     gridTimesMs: number[], beats: number): Promise<void>;
+  /** Arm a saved Kind-4 memory loop, or pass nulls to run straight through. */
+  deckSetActiveLoop(deck: DeckId, inMs: number | null, outMs: number | null): Promise<void>;
   /** RELOOP (on): back in from the in point. EXIT (off): out, the range kept. */
   deckLoopActive(deck: DeckId, on: boolean): Promise<void>;
   deckClearLoop(deck: DeckId): Promise<void>;
@@ -963,6 +980,10 @@ export interface Backend {
    * manager over itself instead.
    */
   openSyncWindow(): Promise<boolean>;
+  /** Opens the existing main-owned manager; true only after it is shown. False in a browser. */
+  openMissingFiles(): Promise<boolean>;
+  onMissingFilesRequested(listener: (id: string) => void): () => void;
+  missingFilesReady(id: string, opened: boolean): Promise<boolean>;
   openReportWindow(): Promise<boolean>;
   reportAttachment(): Promise<string>;
   openReportAttachment(attachment: string): Promise<void>;
@@ -976,6 +997,7 @@ export interface Backend {
     destinations: string[],
     deleteUnlistedMusic?: boolean,
     compatibilityFormat?: "wav" | "aiff" | "mp3",
+    xdjR1Support?: boolean,
   ): Promise<SyncEstimate[]>;
 
   /**
@@ -1000,6 +1022,7 @@ export interface Backend {
     compatibilityFormat?: "wav" | "aiff" | "mp3",
     /** Read every exported asset instead of trusting unchanged receipts. */
     verifyAll?: boolean,
+    xdjR1Support?: boolean,
   ): Promise<SyncDeviceReport[]>;
 
   /** Missing source audio in the exact playlists selected for USB export. */
@@ -1022,7 +1045,7 @@ export interface Backend {
    * back from a stick. `unchanged` counts tracks whose cues and grid already
    * match the library; they are not rewritten.
    */
-  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[] }>;
+  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[]; ambiguousHistoryOrder?: string[] }>;
 
   /**
    * An intelligent playlist's rule, for the editor; an empty "all" for a
@@ -1045,6 +1068,13 @@ export interface Backend {
   filterValues(spec: ViewSpec): Promise<FilterValues>;
 
   /**
+   * The eight track colours' names, 1 to 8 at indices 0 to 7: the library's
+   * own (`djmdColor.Commnt`) where it renamed one, the stock name otherwise.
+   * Read through `useColorNames`, which asks again on `onLibraryChanged`.
+   */
+  colorNames(source?: Pick<DeviceTrackSource, "path" | "format">): Promise<string[]>;
+
+  /**
    * What a selected device's six tabs show: the display settings a player
    * reads from `DEVSETTING.DAT`, and the name, browse categories, sort
    * options, sub-column and colour comments in `exportLibrary.db`. A stick
@@ -1060,6 +1090,7 @@ export interface Backend {
   writeDeviceDefaults(path: string, defaults: StickDefaults): Promise<DeviceSettings>;
   /** Writes them back and resolves to what the stick now holds. */
   saveDeviceSettings(path: string, settings: DeviceSettings): Promise<DeviceSettings>;
+  jogImage(path: string | null, volumeId: string | null, action: JogImageAction, source?: string): Promise<JogImageState>;
   /**
    * Gives a stick with no database the folders rekordbox creates on connect
    * (an empty database from `defaults`), and reads its settings back. A
@@ -1092,7 +1123,7 @@ export interface Backend {
    */
   devicePlaylistEdit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit): Promise<DevicePlaylistEditResult>;
   /** Analyse files already on this stick and add them to an existing device playlist in one publication. */
-  devicePlaylistAddFiles(path: string, format: DeviceFormat, playlist: string, tracks: string[]): Promise<DevicePlaylistEditResult>;
+  devicePlaylistAddFiles(path: string, format: DeviceFormat, playlist: string, tracks: string[], xdjR1Support?: boolean): Promise<DevicePlaylistEditResult>;
   /**
    * The rows of `tracks` whose track a stick playlist already holds, each
    * once: what rekordbox asks Add or Skip about before adding. Only reads.
@@ -1393,10 +1424,14 @@ export interface Device {
   volumeId: string;
   /** What is already on it, null when it holds no export. */
   export: DeviceExport | null;
+  /** An export is writing to it, so what it holds could not be read. */
+  busy?: boolean;
 }
 
 /** One of the two libraries a stick can hold: `export.pdb` or `exportLibrary.db`. */
 export type DeviceFormat = "deviceLibrary" | "oneLibrary";
+
+export interface DeviceTrackSource { path: string; format: DeviceFormat; trackId: number }
 
 /** A library on a stick, for the Devices tree. */
 export interface DeviceLibrary {
@@ -1532,8 +1567,12 @@ export interface SyncDeviceReport {
 }
 
 export interface MissingExportFile {
+  /** Collection identity; distinct tracks may have the same title and path. */
+  id: string;
   title: string;
   path: string;
+  /** Only containing playlists in the requested export, in tree order. */
+  playlists: { id: string; path: string }[];
 }
 
 /** One playlist a stick was last synced with. */
@@ -1733,7 +1772,7 @@ export interface ExportProgress {
   upToDate?: boolean;
   path: string;
   warningsCount?: number;
-  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying" | "publishing" | "finalizing" | "ejecting" | "done" | "failed" | "cancelled";
+  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying-all" | "verifying" | "publishing" | "finalizing" | "ejecting" | "done" | "failed" | "cancelled";
   done: number;
   total: number;
   title: string;
@@ -2123,8 +2162,8 @@ export interface Edits {
    * Every one resolves to the grid's state afterwards.
    */
   gridEdit(track: string, edit: GridEdit, options?: GridEditOptions): Promise<GridState>;
-  gridUndo(track: string, deck?: DeckId): Promise<GridState>;
-  gridRedo(track: string, deck?: DeckId): Promise<GridState>;
+  gridUndo(track: string, deck?: DeckId, deviceSource?: DeviceTrackSource): Promise<GridState>;
+  gridRedo(track: string, deck?: DeckId, deviceSource?: DeviceTrackSource): Promise<GridState>;
   /** Locks or unlocks the grid against editing. */
   gridLock(track: string, on: boolean): Promise<GridState>;
 }
@@ -2148,6 +2187,7 @@ export type GridEdit =
   | { kind: "align"; timeMs: number };
 
 export interface GridEditOptions {
+  deviceSource?: DeviceTrackSource;
   durationMs?: number;
   /** Apply from the beat nearest this time on; omitted, the whole grid. */
   fromMs?: number;
@@ -2170,6 +2210,11 @@ export interface GridState {
   undoLabel?: string | null;
   redoLabel?: string | null;
   locked: boolean;
+  /**
+   * Whether the GRID panel's lock can be set: false for a Devices tree
+   * track, whose grid is edited on the stick (#660). Absent means true.
+   */
+  lockable?: boolean;
 }
 
 /** One of the folders the Explorer starts from. */
@@ -2231,6 +2276,7 @@ export interface TrackDetails {
   bitDepth: number;
   /** `YYYY-MM-DD`. */
   dateCreated: string;
+  dateCreatedLabel?: string;
   releaseDate: string;
   /** The audio file's absolute path. */
   path: string;
@@ -2297,13 +2343,14 @@ export interface BpmFilter {
 
 /**
  * The track filter bar's picks: one entry per ticked column, combined with
- * AND. Keys and colours travel by name, which is what the bar shows.
+ * AND. Keys travel by name, which is what the bar shows; colours by
+ * `ColorID` (1 to 8), since the library can rename them.
  */
 export interface TrackFilter {
   bpm?: BpmFilter;
   keys?: string[];
   ratings?: number[];
-  colors?: string[];
+  colors?: number[];
   /** One entry per ticked My Tag column with tags picked. */
   tags?: TagPick[];
 }
@@ -2406,6 +2453,7 @@ export interface DeviceSettings {
   keyDisplay: KeyDisplay;
   /** The library rows were read; when false they are the reference rows and are not written. */
   hasLibrarySettings: boolean;
+  hasMenuSettings: boolean;
   deviceName: string;
   /** Background Color : OneLibrary — `property.backGroundColorType`, 0 Default, 1 Pink … 8 Purple. */
   backgroundColorType: number;
@@ -2417,3 +2465,8 @@ export interface DeviceSettings {
   subColumn: number | null;
   colors: ColorName[];
 }
+
+/** Explicit USB or app-owned Preferences jog image action. */
+export type JogImageMode = "artwork" | "custom";
+export type JogImageAction = "read" | "import" | "copy" | "delete" | JogImageMode;
+export interface JogImageState { mode: JogImageMode | null; image: string | null; imagePresent?: boolean; imageError?: string | null; }

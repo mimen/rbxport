@@ -41,6 +41,8 @@ export interface Session {
   /** Folder open/closed choices that override the library's defaults. */
   treeExpansion: TreeExpansion;
   sort: SortState;
+  /** Only the sub-browser Summary sort is restored; its ordinary sorts remain local. */
+  subSummarySort?: SortState | null;
   infoOpen: boolean;
   /** The My Tag window, which shares the information window's place. */
   myTagOpen: boolean;
@@ -66,6 +68,8 @@ export interface Session {
   /** The sub-browser's width, and its own tree's, both before clamping. */
   subWidth: number;
   subTreeWidth: number;
+  /** The Information panel's dragged width; null until it has been dragged. */
+  infoWidth: number | null;
   /** Which deck the browser's Traffic Light reads: the MASTER menu above the list. */
   trafficLight: TrafficLightSource;
   /**
@@ -128,6 +132,7 @@ export const DEFAULT_SESSION: Session = {
   layout: "one",
   subWidth: DEFAULT_SUB_WIDTH,
   subTreeWidth: DEFAULT_SUB_TREE_WIDTH,
+  infoWidth: null,
   trafficLight: "master",
   artworkMode: "partial",
   waveformZoom: { a: DETAIL_BARS, b: DETAIL_BARS },
@@ -149,11 +154,13 @@ const SORT_COLUMNS: readonly string[] = Object.keys(SORTABLE);
 
 function sortOrDefault(value: unknown): SortState {
   if (typeof value !== "object" || value === null) return DEFAULT_SORT;
-  const raw = value as { column?: unknown; descending?: unknown };
+  const raw = value as { column?: unknown; descending?: unknown; summary?: unknown };
   if (typeof raw.column !== "string" || !SORT_COLUMNS.includes(raw.column)) {
     return DEFAULT_SORT;
   }
-  return { column: raw.column as SortColumn, descending: raw.descending === true };
+  return { column: raw.column as SortColumn, descending: raw.descending === true,
+    ...(raw.summary === true && ["title", "artist", "bpm", "key"].includes(raw.column) ? { summary: true as const } : {}),
+  };
 }
 
 /** A stored pane width, or the default when it is not a usable number. */
@@ -210,18 +217,20 @@ function treeExpansionOrDefault(value: unknown): TreeExpansion {
 export function sanitiseSession(value: unknown): Session {
   if (typeof value !== "object" || value === null) return DEFAULT_SESSION;
   const raw = value as Partial<Record<keyof Session, unknown>>;
+  const subSummarySort = sortOrDefault(raw.subSummarySort);
   return {
     treeWidth: widthOrDefault(raw.treeWidth, DEFAULT_TREE_WIDTH),
     selectedNodeId: typeof raw.selectedNodeId === "string" ? raw.selectedNodeId : null,
     treeExpansion: treeExpansionOrDefault(raw.treeExpansion),
     sort: sortOrDefault(raw.sort),
+    ...(raw.subSummarySort !== undefined ? { subSummarySort: subSummarySort.summary ? subSummarySort : null } : {}),
     infoOpen: raw.infoOpen === true,
     // One of the two at most: they share a place.
     myTagOpen: raw.myTagOpen === true && raw.infoOpen !== true,
     subOpen: raw.subOpen === true,
     filterOpen: raw.filterOpen === true,
     tree: records<TreeNode>(raw.tree, SEEDED_NODES),
-    rows: records<RowDto>(raw.rows, SEEDED_ROWS),
+    rows: records<RowDto>(raw.rows, SEEDED_ROWS).map(({ dateLabels: _oldLocale, ...row }) => row),
     count:
       typeof raw.count === "number" && Number.isFinite(raw.count) && raw.count >= 0
         ? Math.round(raw.count)
@@ -229,6 +238,7 @@ export function sanitiseSession(value: unknown): Session {
     layout: asLayout(raw.layout),
     subWidth: widthOrDefault(raw.subWidth, DEFAULT_SUB_WIDTH),
     subTreeWidth: widthOrDefault(raw.subTreeWidth, DEFAULT_SUB_TREE_WIDTH),
+    infoWidth: raw.infoWidth === null ? null : widthOrDefault(raw.infoWidth, 0) || null,
     trafficLight: TRAFFIC_LIGHT_SOURCES.includes(raw.trafficLight as TrafficLightSource)
       ? (raw.trafficLight as TrafficLightSource)
       : "master",
