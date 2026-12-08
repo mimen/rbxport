@@ -46,6 +46,10 @@ cache="$HOME/Library/Caches/rbxport-fork-release"
 work="$cache/src-$sha"
 out="$cache/out-$sha"
 export CARGO_TARGET_DIR="$cache/target"
+# Published outputs live on GitHub, and a run killed before its EXIT trap leaves its src-* behind.
+mkdir -p "$cache"
+find "$cache" -mindepth 1 -maxdepth 1 \( -name 'src-*' -o -name 'out-*' \) ! -name "src-$sha" ! -name "out-$sha" -exec rm -rf {} +
+git -C "$root" worktree prune
 bundle="$CARGO_TARGET_DIR/$TARGET/release/bundle"
 # A run killed before its trap leaves the directory without a worktree in it.
 if [[ ! -e "$work/.git" ]]; then
