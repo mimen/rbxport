@@ -33,6 +33,8 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 - **Remote USB.** A stick plugged into the client takes the host's playlists and tracks through the Sync Manager, Export Playlist and Export Track. The host builds the selection and the client writes it. The client recovers the stick and sends the host its manifest, its sync record and which export root it uses. [`src-tauri/src/fork/usb.rs`](src-tauri/src/fork/usb.rs) on the host lays those out in a temporary directory, runs upstream's own selection builders on it at `POST /usb/selection`, and answers with the selection and every host file it names. The client fetches each file from `GET /usb/file`, which serves only files a selection listed, into `cache/fork-remote/<host>/<host path>` under the state directory, skipping one whose size and time match. It points the selection at the copies and runs upstream's exporter on its own stick. `device_sync_state` reads the stick here and asks `POST /usb/sync-state` for the last selection. The space estimate is not available on a client.
 - The check covers it: every name in the table dispatches through the HTTP route, every command the client sends exists on the server, and wrong tokens and other versions are refused. Before publishing, `release.sh` runs [`scripts/fork/e2e-client.sh`](scripts/fork/e2e-client.sh), which launches the built release app as a client of a stopped stub host, fails unless it logs the host unreachable, then starts the stub and fails unless the client recovers and the host sees its invoke and its events socket.
 
+**Date Created.** `set_track_field` takes `dateCreated` with a `YYYY-MM-DD` date and refuses anything else. Milad's library uses DateCreated for the date a track was discovered, while Date Added (`StockDate`) stays the import date. It goes through the same undo history and rekordbox-running refusal as every field edit. A smart rule on Date Created reads DateCreated, in the app and at export, and exports carry it in the pdb's DATE_CREATED slot and OneLibrary while players keep showing DATE ADDED from StockDate. The panel's Date Created box stays read-only; the field is for scripted and remote callers.
+
 | Path | Why |
 | ---- | --- |
 | `src-tauri/src/lib.rs` | Server mode: `mod fork;` and `.plugin(crate::fork::plugin())` |
@@ -46,3 +48,6 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src/ipc/artwork.ts` | Server mode: artwork from the host on a client |
 | `src/main.tsx` | Server mode: `import "./fork/boot"` |
 | `src/views/settings/Preferences.tsx` | Server mode: the Server pane |
+| `crates/rbl-db/src/write.rs` | Date Created: `TrackField::DateCreated` (wire name `dateCreated`, `YYYY-MM-DD` only, checked in fork-owned `fork_date_created.rs`) and `DateCreated` in `WRITABLE_COLUMNS` so undo can restore it. `StockDate` is never written |
+| `crates/rbl-db/src/lib.rs` | Date Created: `mod fork_date_created;` |
+| `crates/rbl-index/src/smart.rs` | Upstream fix carried: a Date Created smart rule read `StockDate`; it now reads `DateCreated` |

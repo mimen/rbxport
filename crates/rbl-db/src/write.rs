@@ -213,6 +213,8 @@ const WRITABLE_COLUMNS: &[&str] = &[
     // The information panel's Info tab.
     "Title", "Subtitle", "ISRC", "Lyricist", "ReleaseYear", "ReleaseDate", "TrackNo", "DiscNo", "DJPlayCount", "KeyID", "ImagePath",
     "ArtistID", "OrgArtistID", "ComposerID", "RemixerID", "AlbumID", "GenreID", "LabelID",
+    // fork: date-created
+    "DateCreated",
 ];
 
 /// Lookup tables [`intern`] may add a row to. Same reason as above.
@@ -247,6 +249,9 @@ pub enum TrackField {
     /// file is retimed to it from its first beat, so the CDJ's grid and the
     /// column agree; see [`Writer::set_bpm`].
     Bpm,
+    /// fork: date-created. `YYYY-MM-DD`; never `StockDate`, which stays the
+    /// date the track was added.
+    DateCreated,
 }
 
 impl TrackField {
@@ -269,6 +274,7 @@ impl TrackField {
             "label" => Self::Label,
             "key" => Self::Key,
             "bpm" => Self::Bpm,
+            "dateCreated" => Self::DateCreated, // fork: date-created
             _ => return None,
         })
     }
@@ -3874,6 +3880,10 @@ impl Writer {
             TrackField::Label => self.touch_reference(content, "LabelID", "djmdLabel", value),
             TrackField::Key => self.touch_key(content, value),
             TrackField::Bpm => self.set_bpm(content, value),
+            TrackField::DateCreated => {
+                crate::fork_date_created::check(value)?;
+                self.touch_content(content, "DateCreated", &Value::Text(value.to_owned()))
+            }
         }
     }
 
@@ -3946,6 +3956,12 @@ impl Writer {
         let (expression, wanted) = match field {
             TrackField::Title => text("Title"),
             TrackField::Lyricist => text("Lyricist"),
+            TrackField::DateCreated => {
+                if crate::fork_date_created::check(value).is_err() {
+                    return Ok(false);
+                }
+                text("DateCreated")
+            }
             TrackField::Year | TrackField::TrackNumber | TrackField::DiscNumber | TrackField::PlayCount => {
                 let (Some(column), Some(max)) = (field_column(field), number_max(field)) else {
                     return Ok(false);
@@ -6277,6 +6293,7 @@ fn field_column(field: TrackField) -> Option<&'static str> {
         TrackField::Genre => "GenreID",
         TrackField::Label => "LabelID",
         TrackField::Key => "KeyID",
+        TrackField::DateCreated => "DateCreated",
         TrackField::Bpm => return None,
     })
 }

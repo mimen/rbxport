@@ -723,9 +723,8 @@ impl CompiledCondition {
             Property::Year => {
                 self.number_matches(i64::from(lib.year.get(index).copied().unwrap_or(0)))
             }
-            Property::DateAdded | Property::DateCreated => {
-                self.date_matches(lib.date_added.get(index))
-            }
+            Property::DateAdded => self.date_matches(lib.date_added.get(index)),
+            Property::DateCreated => self.date_matches(lib.date_created.get(index)),
             Property::DateReleased => self.date_matches(lib.release_date.get(index)),
             Property::MyTag => self.tag_matches(lib.my_tag_keys(index)),
             Property::Unsupported => false,
