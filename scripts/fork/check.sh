@@ -8,6 +8,8 @@ cd "$(git rev-parse --show-toplevel)"
 [[ -d /opt/homebrew/opt/node@24/bin ]] && PATH="/opt/homebrew/opt/node@24/bin:$PATH"
 PATH="$HOME/.cargo/bin:$PATH"
 # mp3lame-sys runs autotools, which breaks on a space in its out dir (hub worktrees live under "Application Support").
+# The release cache holds release builds only; a test build there added 17G on 2026-12-07.
+[[ "${CARGO_TARGET_DIR:-}" == */rbxport-fork-release/* ]] && unset CARGO_TARGET_DIR
 [[ "$PWD" == *" "* ]] && export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rbxport-fork-target}"
 pnpm install --frozen-lockfile
 pnpm lint
