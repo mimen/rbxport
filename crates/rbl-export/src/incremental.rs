@@ -109,6 +109,11 @@ pub fn copy_revision_fresh(path: &Path) -> std::io::Result<Option<FileRevision>>
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Generation {
+    /// An epoch first admitted after a verified export to an empty device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::history_witness::deserialize_optional")]
+    pub history_ordinal_rewrite: Option<crate::history_witness::OrdinalRewrite>,
     /// Exact ownership/profile for Cbm databases and their dependent assets.
     #[serde(default)]
     pub r1_files: BTreeMap<String, String>,
@@ -120,6 +125,9 @@ pub struct Generation {
     pub kept_existing: usize,
     #[serde(default)]
     pub warnings: Vec<crate::ExportWarning>,
+    /// Old readers discarded the entire source when a companion was malformed.
+    #[serde(default)]
+    pub source_analysis_recovery: bool,
     pub request: String,
     pub inputs: BTreeMap<String, Option<FileRevision>>,
     pub outputs: BTreeMap<String, Option<FileRevision>>,
@@ -127,6 +135,21 @@ pub struct Generation {
     pub analysis_recipes: BTreeMap<String, String>,
     pub artwork_recipes: BTreeMap<String, String>,
     pub transform_version: u32,
+}
+
+impl Generation {
+    pub(crate) fn needs_source_analysis_recovery(&self) -> bool {
+        !self.source_analysis_recovery && self.warnings.iter().any(|warning| {
+            matches!(warning.reason.as_str(), "analysis-kept" | "analysis-unavailable")
+                && warning.detail.as_deref().is_some_and(|detail| detail.starts_with("Invalid analysis "))
+        })
+    }
+
+    pub(crate) fn has_source_analysis_warning(&self, track_id: u64) -> bool {
+        self.warnings.iter().any(|warning| warning.track_id == track_id && matches!(
+            warning.reason.as_str(), "analysis-kept" | "analysis-unavailable" | "analysis-partial"
+        ))
+    }
 }
 
 pub fn digest(value: &impl Serialize) -> Result<String> {
@@ -143,8 +166,12 @@ pub fn digest(value: &impl Serialize) -> Result<String> {
 pub fn manifest_structure(manifest: &Manifest) -> Result<String> {
     let normal = digest(&(manifest.db_id, &manifest.tracks, &manifest.playlists, &manifest.loose, &manifest.baseline,
         manifest.generation.as_ref().map(|g| &g.device_sources)))?;
-    match manifest.generation.as_ref().map(|g| &g.r1_files).filter(|files| !files.is_empty()) {
+    let normal = match manifest.generation.as_ref().map(|g| &g.r1_files).filter(|files| !files.is_empty()) {
         Some(files) => digest(&("xdj-r1-v1", normal, files)),
+        None => Ok(normal),
+    }?;
+    match manifest.generation.as_ref().and_then(|generation| generation.history_epoch.as_ref()) {
+        Some(epoch) => digest(&("usb-history-epoch-v1", normal, epoch)),
         None => Ok(normal),
     }
 }
@@ -157,13 +184,62 @@ pub fn request(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[Sou
     if options.xdj_r1_support { digest(&("xdj-r1-v3", normal)) } else { digest(&normal) }
 }
 
+pub(crate) fn request_for_sources(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>, source_revisions: &BTreeMap<String, Option<FileRevision>>) -> Result<String> {
+    let request = request(tracks, playlists, tags, options)?;
+    // Rebuild older catalog receipts when the collection size differs from
+    // the copied bytes, including earlier recopies. Audio receipts still govern file reuse.
+    let size_differs = tracks.iter().any(|track| {
+        track.file_size != 0 && !track.source_unavailable
+            && source_revisions.get(track.source_path.to_string_lossy().as_ref())
+                .and_then(Option::as_ref).is_some_and(|revision| revision.size != track.file_size)
+    });
+    if size_differs { digest(&("catalog-source-size-v2", request)) } else { Ok(request) }
+}
+
+/// Whether a collection path is a canonical Spotify track URI.
+pub fn is_spotify_track_uri(path: &str) -> bool {
+    path.strip_prefix("spotify:track:")
+        .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+/// Windows rejects a Spotify track URI stored in `FolderPath` as an invalid
+/// filesystem name. Treat that specific source as unavailable after preflight.
+pub(super) fn unavailable_spotify_audio(path: &Path, error: &std::io::Error) -> bool {
+    unavailable_spotify_audio_on(cfg!(windows), path, error)
+}
+
+/// [`unavailable_spotify_audio`] with the platform stated, so the rule can be
+/// tested on any host.
+pub(super) fn unavailable_spotify_audio_on(windows: bool, path: &Path, error: &std::io::Error) -> bool {
+    const ERROR_INVALID_NAME: i32 = 123;
+    windows
+        && error.raw_os_error() == Some(ERROR_INVALID_NAME)
+        && path.to_str().is_some_and(is_spotify_track_uri)
+}
+
 pub fn inputs(tracks: &[SourceTrack]) -> std::io::Result<BTreeMap<String, Option<FileRevision>>> {
     let mut out = BTreeMap::new();
+    // Analyse asset paths first so a missing virtual audio source cannot
+    // suppress an error on an analysis or artwork path with the same text.
     for track in tracks {
-        for path in input_paths(track) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = out.entry(path.to_string_lossy().into_owned()) {
+        for path in asset_paths(track) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                out.entry(path.to_string_lossy().into_owned())
+            {
                 entry.insert(revision(&path)?);
             }
+        }
+    }
+    for track in tracks {
+        let path = &track.source_path;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            out.entry(path.to_string_lossy().into_owned())
+        {
+            let stamp = match revision(path) {
+                Err(error) if unavailable_spotify_audio(path, &error) => None,
+                result => result?,
+            };
+            entry.insert(stamp);
         }
     }
     Ok(out)
@@ -175,8 +251,8 @@ pub(crate) fn analysis_paths(base: &Path) -> [(&'static str, PathBuf); 3] {
     [("DAT", base.to_owned()), ("EXT", base.with_extension("EXT")), ("2EX", base.with_extension("2EX"))]
 }
 
-fn input_paths(track: &SourceTrack) -> Vec<PathBuf> {
-    let mut paths = vec![track.source_path.clone()];
+fn asset_paths(track: &SourceTrack) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     if let Some(base) = &track.analysis_source {
         paths.extend(analysis_paths(base).map(|(_, path)| path));
     }
@@ -232,6 +308,89 @@ pub fn content_digest(path: &Path) -> std::io::Result<Option<String>> {
     }
     if revision_fresh(path)? != before { return Err(std::io::Error::other("File changed while it was being checked")); }
     Ok(Some(hash.finalize().to_hex().to_string()))
+}
+
+/// Predict the exact main file after SQLite checkpoints an already-observed
+/// WAL. Checkpoint only a private copy and trust neither input unless its
+/// bytes agree with the initial signatures. Failure leaves the normal
+/// conflict check in effect.
+pub fn checkpointed_digest(
+    root: &Path, database: &str, wal: &str, signatures: &BTreeMap<String, Option<String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<String> {
+    let wal_digest = signatures.get(wal)?.as_ref()?;
+    if wal_digest.as_str() == blake3::hash(&[]).to_hex().as_str() {
+        return None;
+    }
+    let temporary = tempfile::tempdir().ok()?;
+    let copy = temporary.path().join("exportLibrary.db");
+    for (source, target) in [(database, copy.clone()), (wal, copy.with_extension("db-wal"))] {
+        let expected = signatures.get(source)?.as_ref()?;
+        crate::copy_staged_observed(&root.join(source), &target, &mut |_, _| !cancelled()).ok()?;
+        if content_digest(&target).ok()?.as_ref() != Some(expected) {
+            return None;
+        }
+    }
+    rbl_onelibrary::playlists::checkpoint_copy(&copy).ok()?;
+    content_digest(&copy).ok()?
+}
+
+/// The first digest scan reads the main file before its WAL. Recheck on the
+/// live paths so a commit checkpointed between those reads cannot be
+/// mistaken for the projected checkpoint.
+pub fn checkpoint_still_matches(
+    root: &Path, database: &str, wal: &str, expected: &str, retained_wal: Option<&str>,
+) -> bool {
+    checkpoint_still_matches_with(&root.join(database), &root.join(wal), expected, retained_wal, content_digest)
+}
+
+fn checkpoint_still_matches_with(
+    database: &Path, wal: &Path, expected: &str, retained_wal: Option<&str>,
+    digest: impl Fn(&Path) -> std::io::Result<Option<String>>,
+) -> bool {
+    let Ok(Some(revision)) = revision_fresh(database) else { return false };
+    let main_matches = || digest(database).is_ok_and(|actual| actual.as_deref() == Some(expected));
+    let main_stable = || revision_fresh(database).is_ok_and(|after| after.as_ref() == Some(&revision));
+    if let Some(expected_wal) = retained_wal {
+        let Ok(Some(revision)) = revision_fresh(wal) else { return false };
+        return digest(wal).is_ok_and(|actual| actual.as_deref() == Some(expected_wal))
+            && main_matches()
+            && revision_fresh(wal).is_ok_and(|after| after.as_ref() == Some(&revision))
+            && main_stable();
+    }
+    let no_wal = || match std::fs::metadata(wal) {
+        Ok(metadata) => metadata.is_file() && metadata.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    no_wal() && main_matches() && no_wal() && main_stable()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn retained_checkpoint_rejects_either_file_changing_after_its_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("exportLibrary.db");
+        let wal = database.with_extension("db-wal");
+        for path in [&database, &wal] {
+            std::fs::write(&database, b"projected database").unwrap();
+            std::fs::write(&wal, b"initial WAL").unwrap();
+            let main_digest = content_digest(&database).unwrap().unwrap();
+            let wal_digest = content_digest(&wal).unwrap().unwrap();
+            let check = |digest| checkpoint_still_matches_with(&database, &wal, &main_digest, Some(&wal_digest), digest);
+            assert!(check(content_digest));
+            assert!(!checkpoint_still_matches_with(&database, &wal, &main_digest, Some(&wal_digest), |reading| {
+                let observed = content_digest(reading)?;
+                if reading == database {
+                    std::fs::write(path, b"changed after hashing")?;
+                }
+                Ok(observed)
+            }));
+        }
+    }
 }
 
 pub fn output_paths(tracks: &[ManifestTrack]) -> BTreeSet<String> {
@@ -292,22 +451,67 @@ pub fn load_analysis(track: &SourceTrack) -> Result<Vec<(String, Vec<u8>)>> {
     load_analysis_with(track, |path| std::fs::read(path))
 }
 
-fn load_analysis_with(track: &SourceTrack, mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Result<Vec<(String, Vec<u8>)>> {
-    let Some(base) = &track.analysis_source else { return Ok(track.analysis.clone()); };
-    let mut files = Vec::new();
+fn load_analysis_with(track: &SourceTrack, read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Result<Vec<(String, Vec<u8>)>> {
+    Ok(read_source_analysis(track, read, false)?.files)
+}
+
+#[derive(Default)]
+pub(crate) struct SourceAnalysis {
+    pub files: Vec<(String, Vec<u8>)>,
+    malformed_companions: Vec<(&'static str, String)>,
+}
+
+impl SourceAnalysis {
+    pub fn is_partial(&self) -> bool {
+        !self.malformed_companions.is_empty()
+    }
+
+    pub fn fallback_has_all_extensions(&self, fallback: &[(String, Vec<u8>)]) -> bool {
+        self.files.iter().map(|(ext, _)| ext.as_str())
+            .chain(self.malformed_companions.iter().map(|(ext, _)| *ext))
+            .all(|extension| fallback.iter().any(|(ext, _)| ext == extension))
+    }
+
+    pub fn diagnostic(&self) -> Option<String> {
+        self.is_partial().then(|| self.malformed_companions.iter()
+            .map(|(_, reason)| reason.as_str()).collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// A bad optional source companion must not hide the valid DAT or the other
+/// companion. Retained USB analysis still uses the strict reader.
+pub(crate) fn load_source_analysis(track: &SourceTrack) -> Result<SourceAnalysis> {
+    let allow_partial = !track.device.as_ref().is_some_and(|device| device.preserve);
+    read_source_analysis(track, |path| std::fs::read(path), allow_partial)
+}
+
+fn read_source_analysis(
+    track: &SourceTrack,
+    mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    allow_partial: bool,
+) -> Result<SourceAnalysis> {
+    let Some(base) = &track.analysis_source else {
+        return Ok(SourceAnalysis { files: track.analysis.clone(), ..SourceAnalysis::default() });
+    };
+    let mut analysis = SourceAnalysis::default();
     for (ext, path) in analysis_paths(base) {
         match read(&path) {
             Ok(bytes) => {
                 read_bytes(&path, bytes.len() as u64);
-                rbl_anlz::parse(&bytes).map_err(|e| std::io::Error::other(format!("Invalid analysis {}: {e}", path.display())))?;
-                files.push((ext.to_owned(), bytes));
+                match rbl_anlz::parse(&bytes) {
+                    Ok(_) => analysis.files.push((ext.to_owned(), bytes)),
+                    Err(e) if allow_partial && ext != "DAT" => {
+                        analysis.malformed_companions.push((ext, format!("Invalid {ext} analysis: {e}")));
+                    }
+                    Err(e) => return Err(std::io::Error::other(format!("Invalid analysis {}: {e}", path.display())).into()),
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && ext != "DAT" => {},
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(analysis),
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(files)
+    Ok(analysis)
 }
 
 #[cfg(test)]
@@ -316,7 +520,10 @@ mod primary_analysis_tests {
     use super::*;
 
     fn image() -> Vec<u8> {
-        rbl_anlz::AnlzBuilder::new().path("/generated.wav").waveform_preview(b"PWAV", &[9; 400]).finish()
+        rbl_anlz::AnlzBuilder::new().path("/generated.wav")
+            .waveform_preview(b"PWAV", &[9; 400])
+            .waveform_preview(b"PWV2", &[5; 100])
+            .finish()
     }
 
     #[test]
@@ -347,6 +554,45 @@ mod primary_analysis_tests {
         }).unwrap();
         assert_eq!(requested, [base.clone(), base.with_extension("EXT"), base.with_extension("2EX")]);
         assert_eq!(loaded.len(), 3);
+    }
+
+    #[test]
+    fn a_malformed_optional_file_does_not_hide_valid_blue_analysis() {
+        let base = PathBuf::from("/fixture/ANLZ0000.DAT");
+        let track = SourceTrack { analysis_source: Some(base.clone()), ..Default::default() };
+        let dat = image();
+        let ext = rbl_anlz::AnlzBuilder::new().waveform_scroll(b"PWV3", 1, &[0x65; 150]).finish();
+        let two = rbl_anlz::AnlzBuilder::new().waveform_scroll(b"PWV7", 3, &[4; 450]).finish();
+        let originals = [("DAT".to_owned(), dat), ("EXT".to_owned(), ext), ("2EX".to_owned(), two)];
+
+        for bad_extension in ["EXT", "2EX"] {
+            let read = |path: &Path| {
+                let extension = path.extension().unwrap();
+                if extension == bad_extension {
+                    Ok(Vec::new())
+                } else {
+                    Ok(originals.iter().find(|(ext, _)| extension == ext.as_str()).unwrap().1.clone())
+                }
+            };
+            assert!(load_analysis_with(&track, read).is_err(), "retained USB analysis stays strict");
+            let source = read_source_analysis(&track, read, true).unwrap();
+            assert!(source.is_partial());
+            assert!(source.diagnostic().unwrap().contains(bad_extension));
+            assert!(source.fallback_has_all_extensions(&originals));
+            assert!(!source.fallback_has_all_extensions(&originals[..1]));
+            assert_eq!(source.files, originals.iter().filter(|(ext, _)| ext != bad_extension).cloned().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_malformed_primary_or_optional_read_error_is_not_partial_analysis() {
+        let base = PathBuf::from("/fixture/ANLZ0000.DAT");
+        let track = SourceTrack { analysis_source: Some(base.clone()), ..Default::default() };
+        assert!(read_source_analysis(&track, |_| Ok(Vec::new()), true).is_err());
+        assert!(read_source_analysis(&track, |path| {
+            if path == base { Ok(image()) }
+            else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+        }, true).is_err());
     }
 
     #[test]

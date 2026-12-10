@@ -303,7 +303,22 @@ playlists or history (#304).
    destination is not a directory (`NotFound`).
 2. Captures a `VolumeIdentity`, an open handle on the mount root. Every later
    step checks it, so a different stick mounted at the same path is refused
-   rather than written.
+   rather than written. This includes the recovery that runs before an export
+   (`rbl_export::recover_bound`, `Publication::new_bound`) for Export Playlist,
+   Export Folder, Export Track and the Sync Manager, and the recovery and read
+   lock of a USB import. The check runs before and after each lock; it is not
+   atomic, because std has no descriptor-relative operations, so a swap
+   between a check and the next path operation is refused by the next check
+   rather than prevented. Entry points that hold no reservation (the settings
+   panel, `create_library`, `verify`, device-library reads and grid edits)
+   still recover by path alone with `rbl_export::recover` (#662).
+   The handle is the root's device and inode, with one exception: a FAT mount
+   root has no inode on disk, and the FAT driver in macOS 15.1.1 gives it a
+   new one after every write [OBS 2026-12-03, macOS 15.1.1 virtual machine, a
+   virtual USB stick and a disk image; macOS 15.7.7 keeps inode 2]. For that
+   root alone (`root_unchanged` in `durable.rs`) a changed inode on the same
+   device is not a change (#778); a path that names another device, or any
+   other folder, must still match exactly.
 3. Inserts an `AtomicBool` into `EXPORT_CANCEL`. A second export to the same
    path, or to another path on the same volume, is refused with "An export to
    this device is already running." If no other job is running, it clears
@@ -677,7 +692,10 @@ In loop order:
 4. **Conversion.** `compatibility` is set and the cache's probe says the
    file needs it. The file is renamed `{stem}-rbx-cdj-{export_id}.{ext}`.
    Preserved device tracks are never converted. Conversion profiles are
-   44.1 kHz stereo PCM16 for WAV/AIFF and 320 kbps MP3.
+   stereo PCM for WAV/AIFF at the source's depth and rate within a 24-bit / 48 kHz
+   ceiling (`Target::new` in `rbl-audio`; the profile name carries the depth
+   and rate, so a changed target is a different cache and manifest key) and
+   320 kbps / 44.1 kHz MP3.
 5. **Analysis directory.** `analysis_directory(audio, root)` is the CDJ
    firmware path hash ([§3](usb-export-db.md#3-audio-files),
    [collisions](usb-export-db.md#analysis-path-collisions)). On a collision
@@ -776,7 +794,7 @@ In loop order:
 
 - `estimate.copy_bytes`: source bytes for `Copy` actions, and for `Convert`
   actions the cached converted size or an estimate from duration (PCM at
-  44.1 kHz stereo 16-bit, or 40 kB/s for MP3, plus container overhead).
+  the target's rate and depth, stereo, or 40 kB/s for MP3, plus container overhead).
 - `asset_bytes`: analysis companions whose recipe changed and artwork whose
   source changed, rounded up to 4 KiB blocks.
 - `database_bytes`: the larger of the current database files and an
@@ -845,6 +863,7 @@ No code path branches on FAT32 versus exFAT. What the code does:
 | macOS FAT32/exFAT drivers list names in NFD | `staged_files` maps each listed name back to the NFC name the databases use. `durable::rename` and `remove_tree` retry with the other normalization form (`name_forms`, `in_stored_form`). [OBS 2026-10-08, from the comments in `durable.rs`] |
 | No exclusive rename (FAT32 msdosfs, exFAT on macOS 26) | `durable::persist_new` checks that the target is absent, then does a plain rename. |
 | No `F_FULLFSYNC` on exFAT | Every flush goes through `durable::flush`, which falls back to `fsync` on macOS when the filesystem rejects the full flush (#283; `tests/stick_flush.rs`). |
+| Drive rejects the cache flush (#525, hypothesis) | On macOS `durable::flush` runs `fsync` first and fails on any error from it. Only then is `F_FULLFSYNC` asked, and an EIO or ENOTTY from it is a missing drive-cache barrier, like ENOTSUP (ENOTTY: macOS 13.0 has no `F_FULLFSYNC` handler for exFAT, as bitcoin/bitcoin#26455 logged as `fcntl F_FULLFSYNC failed: 25`): the pre-FSKit `msdosfs` driver returns a rejected `DKIOCSYNCHRONIZECACHE` as EIO. The rule lives in `durable::full_sync_after_fsync`, shared with the batched staging barrier below. |
 | AppleDouble `._` files | Data-only copies; `Publication::commit` and `finish` skip `._` paths. |
 | FAT time resolution and time zone | `published_at` adds 2 s of grace. A run's own commit skips the external-change check entirely (see below). Output receipts are taken from the stick after publication, so they record the filesystem's own precision. |
 | HFS+ | `ExportRoot::for_file_system` chooses `.PIONEER` on a blank volume [OBS, as recorded in [Root selection](usb-export-db.md#root-selection)]. |
@@ -891,7 +910,11 @@ final names on the stick.
 1. `commit_retained` writes `.verification-required` into the stage, then
    `commit` checks the root's device and inode and validates the relative
    paths. It flushes every staged file, then every staged directory
-   (children before parents).
+   (children before parents). A destination the exporter found free
+   (`commit_retained_with_absent`) must still be free here, and again just
+   before intent is written. Export uses
+   `commit_retained_staged_with_absent`, which may batch these flushes on
+   macOS FAT (below).
 2. It writes `publication.json`, listing each path, whether a new image (or
    a staged move from `.moves.json`) exists, and whether a target existed.
    It renames the stage to `.rbxport-publication` (the journal) and flushes
@@ -917,6 +940,79 @@ retired, the next run completes or rolls it back. A stick pulled during the
 publication interval can hold a mixed generation until that happens. The
 format reference states the same limit under
 [Staging and publication](usb-export-db.md#staging-and-publication).
+
+#### Batched staging barriers on macOS FAT
+
+Staged audio, analysis and artwork are written without flushing. Serially,
+step 1 then issues an `F_FULLFSYNC` (a whole drive-cache flush) for every
+staged file and directory. On a stage whose `fstatfs` type is `msdos`
+(kernel or FSKit FAT driver), export instead gives each of them a blocking
+`fsync`, files then directories (children before parents, the stage last),
+followed by an `fsync` and one `F_FULLFSYNC` on the held stage directory, all before
+`publication.json` is written. Apple documents `F_FULLFSYNC` as an `fsync`
+followed by a flush of everything the drive has buffered, so the one barrier
+covers every `fsync` before it on the device.
+
+- Paths are opened one component at a time relative to the held stage, never
+  following a symlink, and each must be a file or directory on the stage's
+  device. The images synchronized are exactly the ones intent records.
+- An empty stage, any other filesystem (exFAT and APFS included), other
+  platforms, a path that cannot be admitted, an "unsupported" answer, or a
+  file or directory whose identity changes between admission and its `fsync`
+  falls back to the serial flushes in full. FAT derives inode numbers, so a
+  changed identity falls back rather than failing the export.
+- If the final `F_FULLFSYNC` answers EIO or ENOTTY right after the stage's own `fsync`
+  succeeded, the drive rejected the cache flush (#525). The batch does not
+  count that as a barrier: it falls back to the serial flushes in full, which
+  apply the same `durable::full_sync_after_fsync` rule to each file.
+- Any other `fsync` or `F_FULLFSYNC` error stops publication before intent
+  and names the path; an EIO from a per-entry `fsync` always does. Both calls
+  retry `EINTR`.
+- After batched barriers, the stage's image set and `.moves.json` must be
+  unchanged, and every expected-absent destination must still be free.
+
+Journal intent, the stage rename, every flush in `finish`, recovery,
+verification, rollback, finalize and retirement are unchanged. `commit` and
+`commit_retained` stay serial. Export logs `USB publication staging
+barriers` with `staged_synced` next to the `publication` save-phase timing.
+
+On a disposable `hdiutil` FAT32 image on macOS 26 (FSKit `msdos` driver),
+`fsync` and `F_FULLFSYNC` both succeed on files and directories, and inode
+numbers are stable across reopens, so the batch is admitted there
+(`staged_synced=true` in every batched round of the ignored
+`staged_barrier_fat_observation` test).
+
+What the serial barriers cost scales with how long one `F_FULLFSYNC` takes,
+since serial issues one per staged file and directory and the batch issues
+one in total. Two synthetic measurements, both with 300 staged files on
+disposable `hdiutil` FAT32 images, bracket it [OBS]:
+
+| Image (full-flush latency) | Serial barriers | Batched barriers |
+|---|---|---|
+| Cheap flush, about 0.1 ms | 64–76 ms warm (594 ms cold) | 127–134 ms |
+| Image on a RAID volume, about 0.5 s | 207 s and 247 s | 0.8 s and 1.9 s |
+
+With cheap flushes, the batch's extra descriptor walks cost about 60 ms more
+than they save, and the barriers were only 1–2% of a 4.5–7 s publication.
+That share belongs to that image, not to the change. Where each flush is
+slow, the serial barriers dominate and batching removes nearly all of them.
+No physical USB stick has been measured, so where a real stick's flush
+latency falls in this range, and therefore whether batching helps on real
+hardware, is [UNKNOWN].
+
+A crash check on fresh FAT32 images ran the batched sequence (310 staged
+files and 156 directories, plain `fsync`s, one `F_FULLFSYNC`). It then
+SIGKILLed the image's `diskimages-helper` and FSKit `msdos` instance with no
+further sync or unmount. After reattaching, all 310 files matched their
+recorded checksums in each of 3 rounds, and `fsck_msdos -n` found no errors
+beyond the expected dirty flag [OBS]. The check cannot tell a plain `fsync`
+apart from no sync at all: on this driver and image, data written without
+any sync, even from a still-open descriptor, was already in the image's
+backing file within a second, and it also survived the kill. It also cannot
+show what a real drive's cache keeps after power loss, because the backing
+file sits in the host's page cache. So whether FSKit's plain `fsync` reaches
+a physical device before returning remains [UNKNOWN]; correctness relies on
+POSIX `fsync` semantics plus the final `F_FULLFSYNC`.
 
 ### Recovery of an interrupted publication
 
@@ -1055,7 +1151,7 @@ as the stick, or a disposable stick named through `RBX_USB_STICK` /
 | `tests/on_stick.rs` | Library files that already live on the stick | `--test on_stick` |
 | `tests/legacy_rows.rs` | `export.pdb` row slots and folder positions that NXS-era players read (#182) | `--test legacy_rows` |
 | `tests/stick_flush.rs` | Every flush goes through `durable::flush` (#283) | `--test stick_flush` |
-| `tests/removable_media.rs` | Real FAT32, exFAT, HFS+ and journaled HFS+ disk images through `hdiutil`, each exported under the root the app chooses for it, including a sync to every volume at once. Skipped where `hdiutil` cannot attach an image. `RBX_REAL_USB=1` runs them on real sticks named `USB A` and `USB B` instead. | `--test removable_media` |
+| `tests/removable_media.rs` | Exports to mounted FAT32, exFAT, HFS+ and journaled HFS+ disk images, including a sync to every volume at once. The tests pass a captured destination identity to the export library via the same option used by the app. They cover stable identity across resyncs and refusal of an empty mount folder or a different volume at the same path (#778). `RBX_REAL_USB=1` uses disposable sticks named `USB A` and `USB B` for tests that use the shared volume list. The destination-replacement, large-cluster and dedicated HFS+ tests always use disk images. | `--test removable_media` |
 | `tests/device_library.rs` | Editing a stick's playlists | `--test device_library` |
 | `tests/pipeline.rs` | Analyse generated audio, author analysis, export, verify | `--test pipeline` |
 | `rbl-core` `durable` unit tests | Journal replay, retained generations, rollback, moves, set-aside, NFC/NFD, no exclusive rename | `RB_LITE_TEST=1 cargo test -p rbl-core` |

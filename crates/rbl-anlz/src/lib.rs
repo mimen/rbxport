@@ -18,6 +18,7 @@ pub mod cues;
 pub mod encode;
 pub mod grid;
 pub mod phrase;
+pub mod pvbr;
 pub mod vocal;
 pub mod write;
 
@@ -45,6 +46,8 @@ pub enum AnlzError {
         declared: u64,
         section_len: u64,
     },
+    #[error("unsafe analysis data path {0:?}: must stay inside the share root")]
+    UnsafePath(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -61,6 +64,9 @@ pub use write::AnlzBuilder;
 
 /// Bytes of section framing before the tag-specific header fields.
 pub const SECTION_FRAME: usize = 12;
+
+/// Where in a `PQT2` header rekordbox keeps the first bar; see [`Anlz::first_bar`].
+const FIRST_BAR: usize = 36;
 
 /// A beat in the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -728,6 +734,43 @@ impl Anlz {
         self.section(b"PQT2").is_some()
     }
 
+    /// rekordbox's Set 1st Bar: the 1-based `PQTZ` beat that starts bar 1, in
+    /// the `PQT2` header word at byte 36, or 0 when none was set. Observed on
+    /// a 2026-12 rekordbox export whose track had bar 1 moved to its 7th beat,
+    /// which a DJ controller then counted from; rekordbox keeps it even in an
+    /// otherwise empty `PQT2` [OBS].
+    #[must_use]
+    pub fn first_bar(&self) -> u32 {
+        self.section(b"PQT2")
+            .and_then(|s| s.header.get(FIRST_BAR..FIRST_BAR + 4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_be_bytes)
+    }
+
+    /// The file with [`Anlz::first_bar`] set to `beat` (0 clears it) and every
+    /// other byte as it was. A file without a `PQT2` gains an empty one before
+    /// `PWV5`, where rekordbox puts it, or at the end. `None` when nothing changes.
+    #[must_use]
+    pub fn with_first_bar(&self, beat: u32) -> Option<Vec<u8>> {
+        if self.first_bar() == beat {
+            return None;
+        }
+        let mut sections = self.sections.clone();
+        let at = if let Some(at) = sections.iter().position(|s| s.tag == FourCc::new(b"PQT2")) {
+            at
+        } else {
+            let at = sections.iter().position(|s| s.tag == FourCc::new(b"PWV5")).unwrap_or(sections.len());
+            sections.insert(at, write::extended_grid_empty_section());
+            at
+        };
+        let header = &mut sections.get_mut(at)?.header;
+        if header.len() < FIRST_BAR + 4 {
+            header.resize(FIRST_BAR + 4, 0);
+        }
+        header.get_mut(FIRST_BAR..FIRST_BAR + 4)?.copy_from_slice(&beat.to_be_bytes());
+        Some(write::render(&self.header_extra, &sections))
+    }
+
     /// The file with its `PQT2` emptied and every other section byte-for-byte
     /// as it was, or `None` when there is no filled `PQT2` to empty.
     ///
@@ -747,9 +790,14 @@ impl Anlz {
         if self.sections.get(at).is_some_and(|s| s.payload.is_empty()) {
             return None;
         }
+        let first_bar = self.first_bar();
         let mut sections = self.sections.clone();
         if let Some(slot) = sections.get_mut(at) {
             *slot = write::extended_grid_empty_section();
+            // The first bar is the user's, not derived from the grid: keep it.
+            if let Some(word) = slot.header.get_mut(FIRST_BAR..FIRST_BAR + 4) {
+                word.copy_from_slice(&first_bar.to_be_bytes());
+            }
         }
         Some(write::render(&self.header_extra, &sections))
     }
@@ -851,8 +899,27 @@ impl Anlz {
 }
 
 /// Resolves `djmdContent.AnalysisDataPath` against the share root.
-pub fn resolve(share_root: &Path, analysis_data_path: &str) -> PathBuf {
-    share_root.join(analysis_data_path.trim_start_matches('/'))
+///
+/// The stored value is untrusted (a foreign or tampered library can hold
+/// anything), so it must be a root-relative path such as
+/// `/PIONEER/USBANLZ/xx/yyyy/ANLZ0000.DAT`; the single leading slash is the
+/// device-root marker. Absolute or drive-prefixed values, UNC (`//` or `\\`)
+/// prefixes, any `..` component, NUL bytes and empty paths are rejected with
+/// [`AnlzError::UnsafePath`] so no caller reads or writes outside the root.
+pub fn resolve(share_root: &Path, analysis_data_path: &str) -> Result<PathBuf> {
+    let unsafe_path = || AnlzError::UnsafePath(analysis_data_path.to_owned());
+    let relative = analysis_data_path.strip_prefix('/').unwrap_or(analysis_data_path);
+    let bytes = relative.as_bytes();
+    let drive_prefixed = bytes.get(1) == Some(&b':') && bytes.first().is_some_and(u8::is_ascii_alphabetic);
+    if relative.is_empty()
+        || relative.contains('\0')
+        || relative.starts_with(['/', '\\'])
+        || drive_prefixed
+        || relative.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(unsafe_path());
+    }
+    Ok(share_root.join(relative))
 }
 
 /// The `.EXT` / `.2EX` sibling of a `.DAT` path.
@@ -917,5 +984,56 @@ mod path_tests {
         let named = parse(&parse(&bare.finish()).unwrap().with_path("?/a.wav")).unwrap();
         assert_eq!(named.sections[0].as_path().as_deref(), Some("?/a.wav"));
         assert!(named.beat_grid().is_some());
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const ROOT: &str = "/share";
+
+    #[test]
+    fn keeps_device_relative_forms_with_or_without_leading_slash() {
+        let expected = Path::new(ROOT).join("PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT");
+        for stored in [
+            "/PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT",
+            "PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT",
+        ] {
+            assert_eq!(resolve(Path::new(ROOT), stored).unwrap(), expected, "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_parent_traversal_in_any_position_and_separator() {
+        for stored in [
+            "/../etc/passwd",
+            "../ANLZ0000.DAT",
+            "/PIONEER/../../etc/passwd",
+            "/PIONEER/USBANLZ/..",
+            "/PIONEER\\..\\..\\x",
+        ] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_absolute_and_drive_prefixed_values() {
+        for stored in ["//etc/passwd", "C:\\Windows\\x.DAT", "c:/x.DAT", "/C:/x.DAT", "\\Windows\\x"] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_unc_empty_and_nul_values() {
+        for stored in ["\\\\server\\share\\x.DAT", "//server/share/x.DAT", "", "/", "/PIONEER/a\0b.DAT"] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_merely_contain_dots_are_fine() {
+        assert!(resolve(Path::new(ROOT), "/PIONEER/USBANLZ/a..b/ANLZ0000.DAT").is_ok());
     }
 }

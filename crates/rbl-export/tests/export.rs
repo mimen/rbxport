@@ -822,7 +822,7 @@ fn artwork_and_my_tags_go_to_the_stick_with_the_tracks() {
         SourceMyTag { id: 11, seq: 1, name: "Peak".into(), attribute: 0, parent: 1 },
         SourceMyTag { id: 12, seq: 2, name: "Warm-up".into(), attribute: 0, parent: 1 },
     ];
-    let playlists = vec![SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id: 0, name: "Set".into(), track_indices: vec![0, 1, 2], entries_changed_ms: None }];
+    let playlists = vec![SourcePlaylist { device_id: 0, history_id: 0, device_only: false, parent_id: 0, folder: false, id: 0, name: "Set".into(), track_indices: vec![0, 1, 2], entries_changed_ms: None }];
 
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let mut files: Vec<(usize, usize)> = Vec::new();
@@ -934,7 +934,7 @@ fn a_track_that_cannot_be_read_is_left_out_and_the_rest_is_published() {
     let src = tempfile::tempdir().unwrap();
     let dest = common::stick();
     let mut tracks = vec![track(src.path(), 1, "First", "Artist"), track(src.path(), 2, "Second", "Artist")];
-    let playlists = vec![SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id: 1, name: "Set".into(), track_indices: vec![0, 1], entries_changed_ms: None }];
+    let playlists = vec![SourcePlaylist { device_id: 0, history_id: 0, device_only: false, parent_id: 0, folder: false, id: 1, name: "Set".into(), track_indices: vec![0, 1], entries_changed_ms: None }];
     export(dest.path(), &tracks, &playlists).unwrap();
     // The first track stages a replacement; reading the second fails.
     std::fs::write(&tracks[0].source_path, vec![9; 4096]).unwrap();
@@ -965,11 +965,13 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
     let playlists = vec![SourcePlaylist { id: 1, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
     let mut previous_audio = None;
     let mut export_id = None;
-    for (compatibility, ext, bitrate) in [
-        (Some(CompatibilityFormat::Wav), "wav", 1411),
-        (Some(CompatibilityFormat::Aiff), "aiff", 1411),
-        (Some(CompatibilityFormat::Mp3), "mp3", 320),
-        (None, "flac", 0),
+    // The 24-bit / 96 kHz FLAC keeps 24 bits and is clamped to 48 kHz for
+    // WAV/AIFF (#824); MP3 is always 44.1 kHz.
+    for (compatibility, ext, bitrate, rate) in [
+        (Some(CompatibilityFormat::Wav), "wav", 2304, 48_000),
+        (Some(CompatibilityFormat::Aiff), "aiff", 2304, 48_000),
+        (Some(CompatibilityFormat::Mp3), "mp3", 320, 44_100),
+        (None, "flac", 0, 96_000),
     ] {
         let report = export_with_options(dest.path(), &tracks, &playlists, &[],
             &ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
@@ -992,8 +994,17 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
         assert_eq!(pdb.u2_at(raw, 0x5a), match ext { "wav" => 11, "aiff" => 12, "mp3" => 1, "flac" => 5, _ => unreachable!() },
             "the CDJ format must describe the exported audio, including conversion");
         assert_eq!(rows[0].file_path, entry.audio);
-        assert_eq!(rows[0].sample_rate, if compatibility.is_some() { 44100 } else { 96000 });
+        assert_eq!(rows[0].sample_rate, rate);
         assert_eq!(rows[0].bitrate, bitrate);
+        // The catalog and the manifest profile describe the actual target.
+        let (depth, profile) = match ext {
+            "wav" => (24, "pcm24-48000-stereo-v1"),
+            "aiff" => (24, "pcm24be-48000-stereo-v1"),
+            "mp3" => (16, "mp3-320-44100-stereo-v1"),
+            _ => (0, ""),
+        };
+        if compatibility.is_some() { assert_eq!(rows[0].sample_depth, depth); }
+        assert_eq!(entry.conversion, profile);
         assert_eq!(u64::from(rows[0].file_size), std::fs::metadata(&audio).unwrap().len());
         assert!(verify(dest.path()).unwrap().is_ok());
         let again = export_with_options(dest.path(), &tracks, &playlists, &[],
@@ -1001,13 +1012,31 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
         assert_eq!((again.reused, again.bytes_copied, again.analysis_files), (1, 0, 0));
         if compatibility.is_some() {
             let valid = std::fs::read(&audio).unwrap();
-            let mut changed = valid.clone();
-            *changed.last_mut().unwrap() ^= 1;
-            std::fs::write(&audio, changed).unwrap();
+            let original_audio = rbl_audio::decode_mono(&audio, None).unwrap();
+            let mut changed = valid;
+            let tail = changed.len() - 64;
+            changed[tail..].fill(0xa5);
+            std::fs::write(&audio, &changed).unwrap();
             let repaired = export_with_options(dest.path(), &tracks, &playlists, &[],
                 &ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
             assert_eq!(repaired.reused, 0, "edited USB audio must not be reused");
-            assert_eq!(std::fs::read(&audio).unwrap(), valid);
+            let repaired_manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+            let repaired_entry = &repaired_manifest.tracks[0];
+            assert_eq!(repaired_entry.export_id, entry.export_id);
+            assert_eq!(repaired_entry.conversion, profile);
+            let repaired_path = dest.path().join(repaired_entry.audio.trim_start_matches('/'));
+            assert!(std::fs::read(&repaired_path).unwrap() != changed, "repair must publish fresh audio");
+            assert!(verify(dest.path()).unwrap().is_ok());
+            let repaired_audio = rbl_audio::decode_mono(&repaired_path, None).unwrap();
+            assert_eq!(repaired_audio.sample_rate, original_audio.sample_rate);
+            assert_eq!(repaired_audio.source_channels, original_audio.source_channels);
+            assert_eq!(repaired_audio.samples.len(), original_audio.samples.len());
+            // Floating-point resampling can change the lowest PCM bits between runs.
+            let max_error = repaired_audio.samples.iter().zip(&original_audio.samples)
+                .map(|(new, old)| (new - old).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_error < 0.000_01, "{ext} repair changed samples by {max_error}");
+            previous_audio = Some(repaired_path);
         }
         assert_eq!(std::fs::read(&source).unwrap(), original);
     }
@@ -1038,6 +1067,92 @@ fn compatibility_does_not_reencode_already_compatible_audio() {
     assert!(manifest.tracks[0].conversion.is_empty());
     assert!(manifest.tracks[0].audio.ends_with(".wav"));
     assert_eq!(std::fs::read(dest.path().join(manifest.tracks[0].audio.trim_start_matches('/'))).unwrap(), original);
+}
+
+/// Disposable one-second 1 kHz tone as an MP3 at the given rate and bitrate.
+fn tone_mp3(path: &std::path::Path, rate: u32, brate: mp3lame_encoder::Bitrate) {
+    use mp3lame_encoder::{Builder, FlushNoGap, MonoPcm, Quality, VbrMode};
+    let mut b = Builder::new().unwrap();
+    b.set_num_channels(1).unwrap();
+    b.set_sample_rate(rate).unwrap();
+    b.set_brate(brate).unwrap();
+    b.set_vbr_mode(VbrMode::Off).unwrap();
+    b.set_quality(Quality::Good).unwrap();
+    let mut enc = b.build().unwrap();
+    let tone: Vec<f32> = (0..rate).map(|n| (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5).collect();
+    let mut out = Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(tone.len()));
+    enc.encode_to_vec(MonoPcm(&tone), &mut out).unwrap();
+    enc.flush_to_vec::<FlushNoGap>(&mut out).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+/// Disposable one-second 16-bit mono PCM WAV at the given rate.
+fn tone_wav(path: &std::path::Path, rate: u32) {
+    let pcm: Vec<u8> = (0..rate)
+        .flat_map(|n| (((std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5 * 32767.0) as i16).to_le_bytes())
+        .collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    for v in [2u16, 16] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pcm);
+    std::fs::write(path, out).unwrap();
+}
+
+/// Issue #217: Maximum CDJ Compatibility copies MP3 and WAV inputs byte for
+/// byte whatever their sample rate or bitrate (on and off alike), and still
+/// converts other formats.
+#[test]
+fn compatibility_copies_mp3_and_wav_bytes_unchanged_at_any_rate_or_bitrate() {
+    use mp3lame_encoder::Bitrate;
+    use rbl_export::CompatibilityFormat;
+    let flac = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
+    for compatibility in [None, Some(CompatibilityFormat::Mp3), Some(CompatibilityFormat::Wav)] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        let mut tracks = Vec::new();
+        let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+        for (name, rate, brate) in [
+            ("mp3-32k-16khz", 16_000_u32, Bitrate::Kbps32),
+            ("mp3-64k-24khz", 24_000, Bitrate::Kbps64),
+            ("mp3-64k-44khz", 44_100, Bitrate::Kbps64),
+        ] {
+            let path = src.path().join(format!("{name}.mp3"));
+            tone_mp3(&path, rate, brate);
+            inputs.push((name.into(), path));
+        }
+        for rate in [8_000_u32, 16_000, 24_000, 44_100] {
+            let path = src.path().join(format!("wav-{rate}.wav"));
+            tone_wav(&path, rate);
+            inputs.push((format!("wav-{rate}"), path));
+        }
+        for (id, (name, path)) in inputs.iter().enumerate() {
+            tracks.push(SourceTrack { id: id as u64 + 1, source_path: path.clone(), title: name.clone(), ..Default::default() });
+        }
+        let flac_id = tracks.len() as u64 + 1;
+        tracks.push(SourceTrack { id: flac_id, source_path: flac.clone(), title: "flac".into(), ..Default::default() });
+        rbl_export::export_with_options(dest.path(), &tracks, &[], &[],
+            &rbl_export::ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
+        let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+        assert_eq!(manifest.tracks.len(), tracks.len());
+        for (id, (name, path)) in inputs.iter().enumerate() {
+            let entry = manifest.tracks.iter().find(|t| t.library_id == id as u64 + 1).unwrap();
+            assert!(entry.conversion.is_empty(), "{name} ({compatibility:?}) must not be converted");
+            assert_eq!(entry.audio.rsplit('.').next(), path.extension().and_then(|e| e.to_str()), "{name} keeps its container");
+            let exported = std::fs::read(dest.path().join(entry.audio.trim_start_matches('/'))).unwrap();
+            assert_eq!(exported, std::fs::read(path).unwrap(), "{name} ({compatibility:?}) exported bytes differ from source");
+        }
+        let flac_entry = manifest.tracks.iter().find(|t| t.library_id == flac_id).unwrap();
+        assert_eq!(!flac_entry.conversion.is_empty(), compatibility.is_some(), "FLAC converts only when compatibility is on");
+        let check = verify(dest.path()).unwrap();
+        assert!(check.is_ok(), "{:?}", check.errors);
+    }
 }
 
 #[test]
@@ -1373,4 +1488,44 @@ fn the_my_tag_master_id_is_not_rekordbox_6s() {
     let ext = rbl_pdb::Pdb::parse(&bytes).unwrap();
     let master = ext.rows(ext.table(rbl_pdb::PageType::PlaylistTree).expect("type 7, the master row"))[0];
     assert_eq!(ext.u4_at(master, 0x18), 6_230_575);
+}
+
+/// #824: exportLibrary.db describes the converted file's real rate and depth,
+/// the same as the pdb row and the manifest profile.
+#[test]
+fn converted_tracks_carry_the_written_rate_and_depth_in_export_library_db() {
+    use rbl_export::{CompatibilityFormat, ExportOptions, export_with_options};
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures");
+    // (fixture, format, extension, rate, depth)
+    for (fixture, format, ext, rate, depth) in [
+        ("stereo-96k.flac", CompatibilityFormat::Wav, "wav", 48_000_i64, 24_i64),
+        ("stereo-96k.flac", CompatibilityFormat::Aiff, "aiff", 48_000, 24),
+        ("stereo-96k.flac", CompatibilityFormat::Mp3, "mp3", 44_100, 16),
+        ("clicks-22k-alac.m4a", CompatibilityFormat::Wav, "wav", 44_100, 16),
+    ] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        let source = src.path().join(fixture);
+        std::fs::copy(fixtures.join(fixture), &source).unwrap();
+        let tracks = vec![SourceTrack { id: 5, source_path: source, title: "T".into(), artist: "A".into(), ..Default::default() }];
+        export_with_options(dest.path(), &tracks, &[], &[],
+            &ExportOptions { compatibility: Some(format), ..Default::default() }, &mut |_| {}).unwrap();
+        let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+        let audio = dest.path().join(manifest.tracks[0].audio.trim_start_matches('/'));
+        assert_eq!(audio.extension().unwrap(), ext);
+        let one = rbl_onelibrary::ExportLibrary::open_read_only(&dest.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let (db_rate, db_depth): (i64, i64) = one.connection()
+            .query_row("SELECT samplingRate, bitDepth FROM content", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((db_rate, db_depth), (rate, depth), "{fixture} -> {ext}");
+        let pdb_bytes = std::fs::read(dest.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&pdb_bytes).unwrap();
+        let rows = pdb.track_rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap());
+        assert_eq!((i64::from(rows[0].sample_rate), i64::from(rows[0].sample_depth)), (db_rate, db_depth));
+        if ext == "wav" {
+            // The header of the file actually written.
+            let bytes = std::fs::read(&audio).unwrap();
+            assert_eq!(i64::from(u32::from_le_bytes(bytes[24..28].try_into().unwrap())), rate);
+            assert_eq!(i64::from(u16::from_le_bytes(bytes[34..36].try_into().unwrap())), depth);
+        }
+    }
 }

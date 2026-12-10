@@ -285,6 +285,12 @@ impl Source for StateSource {
         self.0.upgrade()?.analysis_file_for_snapshot(library, row as usize)
     }
 
+    fn preview_target(
+        &self, track: u32,
+    ) -> Option<(Arc<rbl_index::Library>, rbl_index::Row, std::path::PathBuf)> {
+        self.0.upgrade()?.link_preview_target(track)
+    }
+
     fn share_root(&self) -> std::path::PathBuf {
         self.0.upgrade().map(|state| state.share_root()).unwrap_or_default()
     }
@@ -302,6 +308,10 @@ impl Source for StateSource {
     fn hot_cue_bank_cues(&self, bank: u32) -> Vec<rbl_db::details::HotCueBankCue> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         state.read_db(|db| rbl_db::details::hot_cue_bank_cues(db.connection(), bank)).unwrap_or_default()
+    }
+
+    fn legacy_track_cues(&self, track: u32) -> Option<Vec<rbl_db::details::LegacyTrackCue>> {
+        self.0.upgrade()?.read_db(|db| rbl_db::details::legacy_track_cues(db.connection(), track)).ok()
     }
 
     fn hot_cue_bank_track_ids(&self, bank: u32) -> Vec<u32> {
@@ -405,8 +415,8 @@ fn save_grid_offset(state: &AppState, track: &str, offset_ms: i16) -> crate::err
     let _edit_guard = state.edit_gate.lock();
     let _files = state.analysis_write.lock();
     let location = state.location()?;
-    if let Some(reason) = rbl_db::write_refusal_reason(location.is_real_install,
-        rbl_db::test_mode(), rbl_db::is_rekordbox_running()) {
+    if let Some(reason) = rbl_db::write_refusal_reason_lazy(location.is_real_install,
+        rbl_db::test_mode(), rbl_db::is_rekordbox_running) {
         return Err(AppError::new(ErrorKind::ReadOnly, reason));
     }
     crate::file_journal::recover(state.backup_dir(), &location)?;
@@ -414,7 +424,7 @@ fn save_grid_offset(state: &AppState, track: &str, offset_ms: i16) -> crate::err
     let row = library.row_of(track).ok_or_else(|| AppError::new(ErrorKind::NotFound, "Track not found"))?;
     let relative = state.analysis_path_of(&library, row as usize, track);
     if relative.is_empty() { return Err(AppError::new(ErrorKind::NotFound, "Track has no analysis")); }
-    let dat = rbl_anlz::resolve(&location.share_root, &relative);
+    let dat = rbl_anlz::resolve(&location.share_root, &relative).map_err(|e| crate::analysis::unsafe_analysis_path(&e))?;
     let analysis = rbl_anlz::Anlz::read(&dat).map_err(|e| AppError::internal(e.to_string()))?;
     let bytes = analysis.with_grid_offset(offset_ms)
         .ok_or_else(|| AppError::new(ErrorKind::Malformed, "Track has no complete beat-grid header"))?;
@@ -597,6 +607,12 @@ impl Session {
         match self.export.as_ref()?.link_state() {
             rbl_link::LinkState::Down(why) => Some(why),
             _ => None,
+        }
+    }
+
+    pub fn refresh_file_exports(&self, library: &rbl_index::Library) {
+        if let Some(export) = &self.export {
+            export.refresh_file_exports(library);
         }
     }
 
@@ -1117,7 +1133,7 @@ mod grid_offset_tests {
         let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
         let relative = "/PIONEER/USBANLZ/test/ANLZ0000.DAT";
         rbl_db::fixture::set_analysis_path(&location, 1, relative).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let beats = vec![rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 500 }];
         let mut builder = rbl_anlz::AnlzBuilder::new();
@@ -1213,6 +1229,90 @@ mod history_tests {
     }
 
     #[test]
+    fn a_metadata_refresh_does_not_hide_a_valid_link_preview() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        // Publish an ordinary metadata edit immediately after each version's
+        // initial source acquisition, before the request can read the file.
+        struct RefreshOnFirstRequest {
+            source: StateSource,
+            track: u32,
+            pending: AtomicBool,
+        }
+        impl RefreshOnFirstRequest {
+            fn publish_rating(&self) {
+                if self.pending.swap(false, Ordering::Relaxed) {
+                    assert!(self.source.edit(&rbl_link::Edit::Rating { track: self.track, stars: 4 }));
+                }
+            }
+        }
+        impl Source for RefreshOnFirstRequest {
+            fn library(&self) -> Option<Arc<rbl_index::Library>> {
+                let library = self.source.library()?;
+                self.publish_rating();
+                Some(library)
+            }
+            fn analysis_file(&self, library: &Arc<rbl_index::Library>, row: rbl_index::Row) -> Option<std::path::PathBuf> {
+                self.source.analysis_file(library, row)
+            }
+            fn preview_target(
+                &self, track: u32,
+            ) -> Option<(Arc<rbl_index::Library>, rbl_index::Row, std::path::PathBuf)> {
+                let target = self.source.preview_target(track)?;
+                self.publish_rating();
+                Some(target)
+            }
+            fn share_root(&self) -> std::path::PathBuf { self.source.share_root() }
+            fn details(&self, id: &str) -> Option<rbl_db::details::TrackDetails> { self.source.details(id) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let track = rbl_db::fixture::track_id(0);
+        let relative = "/preview/ANLZ0000.DAT";
+        rbl_db::fixture::set_analysis_path(&location, 0, relative).unwrap();
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
+        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+        let mut builder = rbl_anlz::AnlzBuilder::new();
+        builder.waveform_scroll(b"PWV4", 6, &[9; 7200]);
+        std::fs::write(rbl_anlz::sibling(&dat, "EXT"), builder.finish()).unwrap();
+
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        drop(db);
+        crate::backups::create(&state).unwrap();
+        let before = state.library().unwrap();
+        let numeric = track.parse().unwrap();
+        let source = RefreshOnFirstRequest {
+            source: StateSource(Arc::downgrade(&state), Arc::new(|_, _| {}),
+                rbl_prolink::DeviceSettings::default(), rbl_link::KeyOrder::Musical),
+            track: numeric,
+            pending: AtomicBool::new(true),
+        };
+        let catalog = rbl_link::IndexCatalog::new(Arc::new(source), rbl_link::Played::default());
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(catalog)).open();
+        session.handle(&setup_request(1));
+        let mut request = |transaction| {
+            let arguments = [0x0101_0301, numeric, u32::from_le_bytes(*b"PWV4"), u32::from_le_bytes(*b"EXT\0")];
+            let message = Message::new(transaction, kind::ANLZ_TAG, arguments.into_iter().map(Argument::Number).collect());
+            session.handle(&message).pop().unwrap()
+        };
+        let first = request(2);
+        let second = request(3);
+        let current = state.library().unwrap();
+        assert!(!Arc::ptr_eq(&before, &current));
+        assert_eq!(current.rating[current.row_of(&track).unwrap() as usize], 4);
+        assert_eq!(first.kind, kind::ANLZ_TAG_REPLY);
+        assert_eq!(second.kind, kind::ANLZ_TAG_REPLY);
+        assert_eq!(second.arguments[1], Argument::Number(0));
+        assert!(matches!(&second.arguments[3], Argument::Blob(bytes) if !bytes.is_empty()));
+        assert_eq!(first.arguments, second.arguments);
+    }
+
+    #[test]
     fn newly_saved_analysis_is_available_to_link_before_the_queue_reload() {
         use rbl_dbserver::catalog::{Analysis, Catalog};
         let dir = tempfile::tempdir().unwrap();
@@ -1236,7 +1336,7 @@ mod history_tests {
         let numeric = track.parse().unwrap();
         for what in &wanted { assert!(catalog.analysis(numeric, what).is_none()); }
         let relative = state.write(|writer| writer.analysis_data_path_for(&track)).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, &relative);
+        let dat = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let mut blue = rbl_anlz::AnlzBuilder::new();
         blue.waveform_preview(b"PWAV", &[0x29; 400]).waveform_preview(b"PWV2", &[9; 100]);
@@ -1280,7 +1380,7 @@ mod history_tests {
         rbl_db::fixture::set_analysis_path(&location, 0, relative).unwrap();
         // Two ordinary master rows may share the same published analysis.
         rbl_db::fixture::set_analysis_path(&location, 1, relative).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let publish = |value: u8| {
             let mut blue = rbl_anlz::AnlzBuilder::new();

@@ -93,6 +93,12 @@ export interface MenuEntry<A> {
   importsLoose?: boolean;
   /** In a submenu of choices, the one in force: drawn with a tick. */
   checked?: boolean;
+  /**
+   * Already translated, around text the library owns (a colour's name): the
+   * page's translation leaves it as it is, and it is keyed by its action,
+   * since two such names can be spelled alike.
+   */
+  literal?: boolean;
 }
 
 /** A separator between groups. */
@@ -262,7 +268,11 @@ export function treeMenu(
     ? { label, action: null, submenu: true, items: devices.map((d) => ({ label: d.name, action: `exportTo:${d.id}` as const })) }
     : { label, action: null, submenu: true };
   if (kind === "collection") {
+    // Export Playlist on the heading writes what is under it, folder by
+    // folder, so it is offered only while something is [OBS static, rekordbox
+    // 7.2.19 `TreeViewer::isActiveCommand` @0x10155c434, 0x5100-0x54ff].
     return [
+      ...(hasChildren ? [exportRow("Export Playlist"), SEPARATOR] : []),
       { label: "Create New Playlist", action: "createPlaylist" },
       { label: "Create New Intelligent Playlist", action: "createSmartPlaylist" },
       { label: "Create New Folder", action: "createFolder" },

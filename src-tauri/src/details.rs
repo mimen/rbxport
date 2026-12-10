@@ -184,31 +184,67 @@ pub async fn track_playlists(
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That track is no longer in the library.").with_detail(format!("track {track}")))?;
         let indices = library.playlists_containing(row);
         let playlists = library.playlists();
-        let mut out: Vec<RelatedPlaylistDto> = indices
-            // An index the id column no longer reaches is no playlist: a
-            // stale row lists nothing rather than a playlist "0".
-            .into_iter()
-            .filter_map(|index| {
-                let id = playlists.ids.get(index).copied()?;
-                let name = playlists.name(index).to_owned();
-                let mut parts = Vec::new();
-                let mut parent = playlists.parent.get(index).copied().unwrap_or(rbl_index::NO_ID);
-                while parent != rbl_index::NO_ID {
-                    let parent_index = parent as usize;
-                    if parent_index >= playlists.len() {
-                        break;
-                    }
-                    parts.push(playlists.name(parent_index).to_owned());
-                    parent = playlists.parent.get(parent_index).copied().unwrap_or(rbl_index::NO_ID);
-                }
-                parts.reverse();
-                Some(RelatedPlaylistDto { id: id.to_string(), name, path: parts.join(" / ") })
-            })
-            .collect();
+        let mut out = related_lists(&playlists, indices, false);
         out.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
         Ok(out)
     })
     .await
+}
+
+/// The history sessions that played a track, for the browser header's path
+/// list (rekordbox's "histories" path family). Kept apart from
+/// `track_playlists` so the information panel's Playlists row is unchanged.
+/// Ordered by path (year, month), then session name.
+#[tauri::command]
+pub async fn track_histories(
+    state: State<'_, Arc<AppState>>,
+    track: String,
+) -> AppResult<Vec<RelatedPlaylistDto>> {
+    let state = Arc::clone(&state);
+    blocking("track_histories", move || {
+        let library = state.library()?;
+        let row = library
+            .row_of(&track)
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That track is no longer in the library.").with_detail(format!("track {track}")))?;
+        let histories = library.histories();
+        let mut out = related_lists(&histories, library.histories_containing(row), true);
+        out.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
+        Ok(out)
+    })
+    .await
+}
+
+/// Each listed index as an id, name and folder path. A month folder of a
+/// history is stored as its number and shown by its name, as the tree does.
+fn related_lists(lists: &rbl_index::Playlists, indices: Vec<usize>, calendar: bool) -> Vec<RelatedPlaylistDto> {
+    indices
+        .into_iter()
+        // An index the id column no longer reaches is no list: a stale row
+        // lists nothing rather than a playlist "0".
+        .filter_map(|index| {
+            let id = lists.ids.get(index).copied()?;
+            let name = lists.name(index).to_owned();
+            let mut parts = Vec::new();
+            let mut parent = lists.parent.get(index).copied().unwrap_or(rbl_index::NO_ID);
+            while parent != rbl_index::NO_ID {
+                let parent_index = parent as usize;
+                if parent_index >= lists.len() || parts.len() > lists.len() {
+                    break;
+                }
+                parts.push(lists.name(parent_index).to_owned());
+                parent = lists.parent.get(parent_index).copied().unwrap_or(rbl_index::NO_ID);
+            }
+            parts.reverse();
+            if calendar {
+                if let Some(month) = parts.get_mut(1) {
+                    if let Some(named) = crate::commands::month_name(month) {
+                        *month = named.to_owned();
+                    }
+                }
+            }
+            Some(RelatedPlaylistDto { id: id.to_string(), name, path: parts.join(" / ") })
+        })
+        .collect()
 }
 
 /// Several tracks as the information panel shows them: the first one's
@@ -503,6 +539,22 @@ pub async fn color_names(state: State<'_, Arc<AppState>>, path: Option<String>, 
     }
 }
 
+/// Renames track colour `id` (1 to 8); an empty name puts the stock one
+/// back. Every list naming a colour reads the library again, as for a My
+/// Tag rename, and like one it is not recorded: it can be typed back.
+#[tauri::command]
+pub async fn set_color_name<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    id: u8,
+    name: String,
+) -> AppResult<u32> {
+    edit(app, state, "set_color_name", Touched::Tracks, move |w| {
+        w.set_color_name(id, &name)?;
+        Ok(())
+    }).await
+}
+
 /// Deletes a My Tag and takes it off every track. Not undoable, and the
 /// history before it goes: an older tick could name the tag it removes.
 /// `comments` as for [`rename_my_tag`]: the selected tracks' comments lose
@@ -519,6 +571,26 @@ pub async fn delete_my_tag<R: tauri::Runtime>(
         rewrite_comments(w, comments.as_deref().unwrap_or_default())
     })
     .await
+}
+
+/// Drags a My Tag to `index` of `category` (its own or another): the
+/// order and the category change in one recorded step, so Undo puts the tag
+/// back where it was. rekordbox's `BrowseMyTagView::itemDroppedMyTag` ->
+/// `moveMyTag(id, parent, seq)`. Memberships follow the tag's id and the
+/// comments Add "My Tag" to the "Comments" writes name tags, not categories,
+/// so neither is rewritten.
+#[tauri::command]
+pub async fn move_my_tag<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    tag: String,
+    category: String,
+    index: u32,
+) -> AppResult<crate::dto::EditHistoryDto> {
+    recorded_edit(app, state, "move_my_tag", Touched::Tracks, "Move My Tag", move |w| {
+        let (_, edit) = w.move_my_tag_with_undo(&tag, &category, index as usize)?;
+        Ok(LibraryEdit::MyTagMove(edit))
+    }).await
 }
 
 /// The comment rewrite after a rename or a delete, which no history entry
@@ -603,6 +675,7 @@ pub async fn set_track_field<R: tauri::Runtime>(
     field: String,
     value: String,
     write_key_tag: Option<bool>,
+    write_metadata_tags: Option<bool>,
 ) -> AppResult<crate::dto::EditHistoryDto> {
     let Some(which) = rbl_db::write::TrackField::parse(&field) else {
         return Err(AppError::new(ErrorKind::ReadOnly, format!("{field} cannot be edited here.")));
@@ -636,6 +709,7 @@ pub async fn set_track_field<R: tauri::Runtime>(
                 can_redo: !history.redo.is_empty(),
                 undo_label: history.undo.last().map(|entry| entry.label.to_owned()),
                 redo_label: history.redo.last().map(|entry| entry.label.to_owned()),
+                tag_write: None,
             }
         };
         let _ = tauri::Emitter::emit(&app, "edit-history:changed", dto.clone());
@@ -654,24 +728,48 @@ pub async fn set_track_field<R: tauri::Runtime>(
     // and the history entry keeps each one written with the key its tag
     // held, so Undo and Redo put the file back with the library (#507).
     let key_tag = which == rbl_db::write::TrackField::Key && write_key_tag == Some(true);
-    let library = if key_tag { Some(state.library()?) } else { None };
+    // "Write metadata edits to the audio file's tags" (#1238), off unless the
+    // frontend says it is on. It covers the key too, so a key edit is written
+    // once, by the one path.
+    let tag_files = write_metadata_tags == Some(true);
+    let library = if key_tag || tag_files { Some(state.library()?) } else { None };
     let key = value.trim().to_owned();
-    recorded_edit(app, state, "set_track_field", Touched::Tracks, crate::commands::TRACK_EDIT, move |w| {
+    let report = Arc::new(parking_lot::Mutex::new(None));
+    let reported = Arc::clone(&report);
+    let mut dto = recorded_edit(app, state, "set_track_field", Touched::Tracks, crate::commands::TRACK_EDIT, move |w| {
         let edit = each_track(w, &tracks, |w, track| w.set_field_with_undo(track, which, &value))?;
-        let (Some(library), LibraryEdit::Track(steps)) = (library, &edit) else { return Ok(edit) };
+        let LibraryEdit::Track(steps) = edit else { return Ok(edit) };
+        let Some(library) = library else { return Ok(LibraryEdit::Track(steps)) };
+        let path_of = |track: &str| {
+            let row = library.row_of(track)?;
+            Some(library.folder_path.get(row as usize).to_owned())
+        };
+        if tag_files {
+            // The library is written; now the files, all or nothing. A file
+            // that cannot be written puts the library's rows back too.
+            let targets: Vec<(String, String)> =
+                steps.iter().map(|step| (step.content().to_owned(), path_of(step.content()).unwrap_or_default())).collect();
+            return match crate::tag_write::write_edit(&targets, which, &value) {
+                Ok((files, tag_report)) => {
+                    *reported.lock() = Some(tag_report);
+                    Ok(if files.is_empty() { LibraryEdit::Track(steps) } else { LibraryEdit::TagEdit { tracks: steps, files } })
+                }
+                Err(error) => Err(crate::commands::roll_back(w, &steps, error)),
+            };
+        }
         let files: Vec<_> = steps
             .iter()
             .filter_map(|step| {
                 let track = step.content();
-                let row = library.row_of(track)?;
-                crate::key_tag::write_recorded(track, library.folder_path.get(row as usize), &key)
+                crate::key_tag::write_recorded(track, &path_of(track)?, &key)
             })
             .collect();
         if files.is_empty() {
-            return Ok(edit);
+            return Ok(LibraryEdit::Track(steps));
         }
-        let LibraryEdit::Track(tracks) = edit else { return Ok(edit) };
-        Ok(LibraryEdit::KeyEdit { tracks, files })
+        Ok(LibraryEdit::KeyEdit { tracks: steps, files })
     })
-    .await
+    .await?;
+    dto.tag_write = report.lock().take();
+    Ok(dto)
 }

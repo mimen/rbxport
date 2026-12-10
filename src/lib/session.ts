@@ -16,6 +16,7 @@
  * between runs, a stored width can come from a wider screen, and a hand-edited
  * value can be anything at all; none of those may produce a broken window.
  */
+import { DEFAULT_PALETTE, sanitisePalette, type PaletteState } from "@/lib/palette";
 import { asLayout, type PlayerLayout } from "./layout";
 import { DETAIL_BARS, JUMP_SIZE_ID, JUMP_SIZES, ZOOM_STEPS } from "./player";
 import type { RowDto, SortColumn, TreeNode } from "@/ipc/types";
@@ -47,6 +48,11 @@ export interface Session {
   /** The My Tag window, which shares the information window's place. */
   myTagOpen: boolean;
   subOpen: boolean;
+  /** The Playlist Palette: whether it shows, its bank, and what each bank's slots hold. */
+  paletteOpen: boolean;
+  palette: PaletteState;
+  /** Where the sub-browser sits: beside the main browser, or below it (rekordbox's Horizontal Sub Browser). */
+  subLayout: SubLayout;
   /** Whether the track filter bar was showing. Its picks are not kept: a
    * library that opens already narrowed reads as a broken one. */
   filterOpen: boolean;
@@ -68,6 +74,8 @@ export interface Session {
   /** The sub-browser's width, and its own tree's, both before clamping. */
   subWidth: number;
   subTreeWidth: number;
+  /** The sub-browser's height when it sits below the main browser, before clamping. */
+  subHeight: number;
   /** The Information panel's dragged width; null until it has been dragged. */
   infoWidth: number | null;
   /** Which deck the browser's Traffic Light reads: the MASTER menu above the list. */
@@ -112,10 +120,14 @@ const TRAFFIC_LIGHT_SOURCES: readonly TrafficLightSource[] = ["master", "a", "b"
  */
 export type ArtworkMode = "partial" | "full";
 
+/** `side` is the original arrangement; `below` is the Horizontal Sub-Browser. */
+export type SubLayout = "side" | "below";
+
 export const DEFAULT_TREE_WIDTH = 305;
 /** Measured from the 2026-09-09 capture: --s-sub-browse-w and --s-sub-tree-w. */
 export const DEFAULT_SUB_WIDTH = 878;
 export const DEFAULT_SUB_TREE_WIDTH = 298;
+export const DEFAULT_SUB_HEIGHT = 320;
 
 export const DEFAULT_SESSION: Session = {
   treeWidth: DEFAULT_TREE_WIDTH,
@@ -125,6 +137,9 @@ export const DEFAULT_SESSION: Session = {
   infoOpen: false,
   myTagOpen: false,
   subOpen: false,
+  paletteOpen: false,
+  palette: DEFAULT_PALETTE,
+  subLayout: "side",
   filterOpen: false,
   tree: [],
   rows: [],
@@ -132,6 +147,7 @@ export const DEFAULT_SESSION: Session = {
   layout: "one",
   subWidth: DEFAULT_SUB_WIDTH,
   subTreeWidth: DEFAULT_SUB_TREE_WIDTH,
+  subHeight: DEFAULT_SUB_HEIGHT,
   infoWidth: null,
   trafficLight: "master",
   artworkMode: "partial",
@@ -228,6 +244,9 @@ export function sanitiseSession(value: unknown): Session {
     // One of the two at most: they share a place.
     myTagOpen: raw.myTagOpen === true && raw.infoOpen !== true,
     subOpen: raw.subOpen === true,
+    paletteOpen: raw.paletteOpen === true,
+    palette: sanitisePalette(raw.palette),
+    subLayout: raw.subLayout === "below" ? "below" : "side",
     filterOpen: raw.filterOpen === true,
     tree: records<TreeNode>(raw.tree, SEEDED_NODES),
     rows: records<RowDto>(raw.rows, SEEDED_ROWS).map(({ dateLabels: _oldLocale, ...row }) => row),
@@ -238,6 +257,7 @@ export function sanitiseSession(value: unknown): Session {
     layout: asLayout(raw.layout),
     subWidth: widthOrDefault(raw.subWidth, DEFAULT_SUB_WIDTH),
     subTreeWidth: widthOrDefault(raw.subTreeWidth, DEFAULT_SUB_TREE_WIDTH),
+    subHeight: widthOrDefault(raw.subHeight, DEFAULT_SUB_HEIGHT),
     infoWidth: raw.infoWidth === null ? null : widthOrDefault(raw.infoWidth, 0) || null,
     trafficLight: TRAFFIC_LIGHT_SOURCES.includes(raw.trafficLight as TrafficLightSource)
       ? (raw.trafficLight as TrafficLightSource)

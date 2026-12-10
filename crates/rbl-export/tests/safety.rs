@@ -729,6 +729,67 @@ fn legacy_db_version_with_the_known_schema_is_accepted_and_rewritten() {
     assert_eq!(version, "10000");
 }
 
+/// rekordbox 7.3.0 (build 0379) writes `appName` and `appVersion` into
+/// `property` with dbVersion "1000" (#1316). A sync rebuilds the database, so
+/// the columns, their values or NULLs and the version must come back.
+#[test]
+fn rekordbox_7_3_property_metadata_survives_sync() {
+    for (name, version) in [(Some("rekordbox"), Some("7.3.0")), (None, None), (Some("rekordbox"), None)] {
+        let src = tempfile::tempdir().unwrap();
+        let usb = common::stick();
+        let first = track(src.path(), 1);
+        sync(usb.path(), std::slice::from_ref(&first), &[]).unwrap();
+        let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+        let fresh = rbl_onelibrary::ExportLibrary::open_read_only(&path).unwrap();
+        assert_eq!(fresh.property_layout().unwrap(), rbl_onelibrary::PropertyLayout::Canonical);
+        drop(fresh);
+        edit(
+            usb.path(),
+            "ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion varchar;
+             UPDATE property SET dbVersion='1000'",
+        );
+        let set = |column: &str, value: Option<&str>| {
+            let literal = value.map_or("NULL".to_owned(), |v| format!("'{v}'"));
+            edit(usb.path(), &format!("UPDATE property SET {column}={literal}"));
+        };
+        set("appName", name);
+        set("appVersion", version);
+
+        // A real content change: a second track.
+        let second = track(src.path(), 2);
+        sync(usb.path(), &[first, second], &[]).unwrap();
+
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&path).unwrap();
+        assert_eq!(db.property_layout().unwrap(), rbl_onelibrary::PropertyLayout::Extended);
+        assert!(db.schema_differences().unwrap().is_empty());
+        let (db_version, app_name, app_version, contents): (String, Option<String>, Option<String>, i64) = db
+            .connection()
+            .query_row("SELECT dbVersion, appName, appVersion, numberOfContents FROM property", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(db_version, "1000");
+        assert_eq!((app_name.as_deref(), app_version.as_deref()), (name, version));
+        assert_eq!(contents, 2);
+        assert_eq!(db.count("content").unwrap(), 2);
+        assert!(verify(usb.path()).unwrap().is_ok());
+    }
+}
+
+#[test]
+fn a_partial_rekordbox_7_3_property_layout_is_rejected_unchanged() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let t = track(src.path(), 1);
+    sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
+    edit(usb.path(), "UPDATE property SET dbVersion='1000'; ALTER TABLE property ADD COLUMN appName varchar");
+    let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let bytes = std::fs::read(&path).unwrap();
+    let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
+    assert!(err.contains("table property") && err.contains("appName"), "{err}");
+    assert_eq!(bytes, std::fs::read(path).unwrap());
+}
+
 #[test]
 fn integer_typed_db_version_is_read_not_a_sql_error() {
     let src = tempfile::tempdir().unwrap();
@@ -777,6 +838,23 @@ fn unknown_db_version_names_expected_and_found() {
     edit(usb.path(), "UPDATE property SET dbVersion='9999'");
     let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
     assert!(err.contains("\"9999\"") && err.contains("expected \"10000\""), "{err}");
+    assert!(err.contains("left unchanged") && err.contains("exportLibrary.db") && err.contains("read-only copy"), "{err}");
+}
+
+#[test]
+fn matching_layout_at_the_current_version_is_read_and_a_layout_mismatch_names_the_difference() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let t = track(src.path(), 1);
+    sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
+    let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let snapshot = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap();
+    assert_eq!(snapshot.one.as_ref().map(|l| l.tracks.len()), Some(1));
+    edit(usb.path(), "ALTER TABLE content ADD COLUMN futureField integer");
+    let bytes = std::fs::read(&path).unwrap();
+    let err = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap_err().to_string();
+    assert!(err.contains("layout differs") && err.contains("futureField") && err.contains("read-only copy"), "{err}");
+    assert_eq!(bytes, std::fs::read(path).unwrap());
 }
 
 #[test]
@@ -791,4 +869,93 @@ fn legacy_version_with_an_unknown_layout_is_rejected_unchanged() {
     let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
     assert!(err.contains("futureField"), "{err}");
     assert_eq!(bytes, std::fs::read(path).unwrap());
+}
+
+/// A History session: a plain playlist with no library id, told apart by
+/// the history it came from and never by its name (#513).
+fn session(history_id: u64, name: &str, indices: &[usize]) -> SourcePlaylist {
+    SourcePlaylist { history_id, name: name.into(), track_indices: indices.to_vec(), ..Default::default() }
+}
+
+fn sync_sessions(root: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], keep_unlisted: bool) -> rbl_export::Result<rbl_export::ExportReport> {
+    let sync = SyncSource {
+        db_id: 123,
+        tree: playlists.iter().filter(|p| p.id != 0).map(|p| rbl_export::SyncNode { id: p.id, parent: p.parent_id, attribute: u8::from(p.folder) }).collect(),
+        automatic: false,
+        cloud_db_id: 0,
+    };
+    rbl_export::export_cancellable(
+        root, tracks, playlists, &[],
+        &rbl_export::ExportOptions { sync: Some(&sync), keep_unlisted, ..Default::default() },
+        &mut |_| {}, &|| false,
+    )
+}
+
+/// The stick's playlist names and their entry counts, in the Device Library
+/// and in OneLibrary.
+type CatalogTracks = Vec<(String, usize)>;
+
+fn both_catalogs(root: &Path) -> (CatalogTracks, CatalogTracks) {
+    let s = rbl_export::snapshot::Snapshot::read(root).unwrap();
+    let read = |library: &Option<rbl_export::snapshot::Library>| {
+        let mut rows: Vec<(String, usize)> = library.as_ref().unwrap().playlists.iter().filter(|p| !p.folder).map(|p| (p.name.clone(), p.tracks.len())).collect();
+        rows.sort();
+        rows
+    };
+    (read(&s.legacy), read(&s.one))
+}
+
+#[test]
+fn history_sessions_keep_their_own_row_whatever_their_name_shares() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = [track(src.path(), 1), track(src.path(), 2), track(src.path(), 3)];
+    let mut library = playlist(10, &[2]);
+    library.name = "SAME".into();
+    let first = session(11, "SAME", &[0]);
+    let second = session(12, "SAME", &[0, 1]);
+
+    // Two sessions and a library playlist with one name: three playlists.
+    sync_sessions(usb.path(), &tracks, &[library.clone(), first.clone(), second.clone()], false).unwrap();
+    let manifest = Manifest::load(usb.path()).unwrap();
+    let row = |history: u64| manifest.playlists.iter().find(|p| p.history_id == history && history != 0).unwrap().export_id;
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("SAME".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 2)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert_ne!(row(11), row(12));
+    assert!(manifest.playlists.iter().any(|p| p.library_id == 10 && p.history_id == 0));
+    assert!(verify(usb.path()).unwrap().is_ok());
+
+    // A rename and a new order change neither session's row, and a device-only
+    // playlist of the same name is neither taken over nor taken off.
+    edit(usb.path(), "INSERT INTO playlist VALUES(99,1,'SAME',NULL,0,0); INSERT INTO playlist_content VALUES(99,1,1)");
+    let mut renamed = first.clone();
+    renamed.name = "Renamed".into();
+    sync_sessions(usb.path(), &tracks, &[second.clone(), renamed, library.clone()], false).unwrap();
+    let after = Manifest::load(usb.path()).unwrap();
+    let again = |history: u64| after.playlists.iter().find(|p| p.history_id == history).unwrap().export_id;
+    assert_eq!((again(11), again(12)), (row(11), row(12)));
+    assert_eq!(after.playlists.iter().filter(|p| p.device_only).count(), 1);
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("Renamed".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 2)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert!(verify(usb.path()).unwrap().is_ok());
+}
+
+#[test]
+fn an_unnamed_or_same_named_session_is_not_taken_for_a_playlist_of_the_stick() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = [track(src.path(), 1), track(src.path(), 2)];
+    sync_sessions(usb.path(), &tracks, &[session(21, "History 21", &[0])], false).unwrap();
+    // A ordinary playlist with no library id, as one made on the player
+    // would be carried, and named as a session is: it keeps its own row.
+    edit(usb.path(), "INSERT INTO playlist VALUES(99,1,'Mine',NULL,0,0); INSERT INTO playlist_content VALUES(99,1,1)");
+    sync_sessions(usb.path(), &tracks, &[session(21, "History 21", &[0]), session(22, "Mine", &[1])], true).unwrap();
+    let manifest = Manifest::load(usb.path()).unwrap();
+    assert_eq!(manifest.playlists.iter().filter(|p| p.history_id != 0).count(), 2);
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("History 21".to_owned(), 1), ("Mine".to_owned(), 1), ("Mine".to_owned(), 1)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert!(verify(usb.path()).unwrap().is_ok());
 }

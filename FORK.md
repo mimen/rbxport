@@ -43,6 +43,7 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src-tauri/src/commands.rs` | Remote USB: `pub(crate)` on the selection builders, `reserve_export`, `ExportReservation` and the fields and check it uses, `write_export_registered`, `set_export_stage`, `set_export_failure` |
 | `crates/rbl-export/src/estimate.rs` | Upstream fix carried: a track carried from the stick whose file is still at its own path counts as kept, not copied, as the export already treats it (`retained_audio`). Without it the first sync of a stick rekordbox exported asks for space for every track already on it |
 | `crates/rbl-export/tests/rekordbox_stick.rs` | The test for that fix |
+| `crates/rbl-export/src/plan.rs` | That fix, in upstream's legacy-owner test: it checked `reuse_bytes == 0` to mean track 42's old copy is not adopted, which the stick's own catalog track now adds to; the test checks track 42's action instead |
 | `src/ipc/invoke.ts` | Server mode: `tauriInvoke` wraps its function in `withRemote` |
 | `src/ipc/client.ts` | Server mode: `subscribe` takes host events, `getBackend` wraps the backend, native drag-out off on a client |
 | `src/ipc/artwork.ts` | Server mode: artwork from the host on a client |

@@ -22,6 +22,10 @@ pub struct RowDto {
     pub duration_sec: u32,
     pub rating: u8,
     pub analysed: u8,
+    /// Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon
+    /// in the status column. Left out when false, which is nearly every row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_locked: bool,
     pub date_added: String,
     pub release_date: String,
     /// Native OS short-date labels for requested columns; raw dates stay intact.
@@ -80,6 +84,13 @@ pub struct TreeNodeDto {
     pub child_count: Option<u32>,
 }
 
+/// Playlist rows and the opaque session of their loaded master.
+#[derive(Debug, Serialize)]
+pub struct PlaylistTreeSnapshotDto {
+    pub nodes: Vec<TreeNodeDto>,
+    pub context: Option<String>,
+}
+
 /// Library edit history after a reversible edit, undo, or redo.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +100,18 @@ pub struct EditHistoryDto {
     pub can_redo: bool,
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    /// What an edit made with "Write metadata edits to the audio file's
+    /// tags" on did with the files (#1238); absent for every other result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_write: Option<crate::tag_write::TagWriteReport>,
+}
+
+/// Exact row identity from an ordinary playlist creation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedPlaylistDto {
+    pub id: String,
+    pub generation: u32,
 }
 
 /// One output the audio could go to.
@@ -415,6 +438,7 @@ pub struct ImportedTrackDto {
 /// A volume an export could be written to.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools, reason = "independent device capabilities and status flags cross IPC")]
 pub struct DeviceDto {
     pub name: String,
     /// Where it is mounted; this is what an export is written to.
@@ -429,6 +453,12 @@ pub struct DeviceDto {
     pub export: Option<DeviceExportDto>,
     /// An export is writing to it, so what it holds could not be read.
     pub busy: bool,
+    /// The operating system refuses this app the drive's contents (on macOS,
+    /// the Removable Volumes permission), so it only looks empty (#803).
+    pub access_denied: bool,
+    /// Reading the drive failed for a reason other than a refusal, so whether
+    /// it holds an export is unknown rather than "none".
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

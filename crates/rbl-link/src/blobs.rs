@@ -1,7 +1,7 @@
 //! The per-track blobs a player asks a database server for, built from the
 //! analysis files and the cue table in the layouts rekordbox 7.2.11 sends
 //! (measured against a CDJ-3000 where captured fixtures are available).
-//! The VBR compatibility placeholder is retained behavior, not a vendor oracle.
+//! Missing VBR analysis retains the existing zero-filled compatibility reply.
 
 use rbl_anlz::cues::export_cue_colour;
 use rbl_anlz::{Anlz, Beat, Section};
@@ -153,15 +153,39 @@ pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
 /// [OBS] V6 `GetVbrInf` returns 400 32-bit words and a trailing scalar.
 const VBR_BLOB_LEN: usize = 1604;
 
-/// The existing zero-filled `2504` / `4502` compatibility placeholder.
-///
-/// [OBS] This request carries VBR analysis, separately from cue reads.
-/// [ASSUME] Retain the existing bytes until the unavailable-data/client
-/// contract is established. These zeros do not establish that a track is
-/// CBR or lacks VBR data. [UNKNOWN] Track-specific contents, unavailable reply
-/// delivery and load/seek effects remain issue 13's evidence tasks.
+/// The existing zero-filled `2504` / `4502` reply for unavailable analysis.
 pub fn vbr_compatibility_blob() -> Vec<u8> {
     vec![0_u8; VBR_BLOB_LEN]
+}
+
+/// [OBS] rekordbox's DAT reader follows the path and VBR section with the
+/// grid, two waveform headers and two cue headers. The `4502` reply uses
+/// little-endian words for both the table and the trailing sample count.
+pub(crate) fn vbr_blob(dat: &Anlz) -> Option<Vec<u8>> {
+    let [path, vbr, grid, wave_a, wave_b, cue_a, cue_b, ..] = dat.sections.as_slice() else {
+        return None;
+    };
+    if path.tag.0 != *b"PPTH" || vbr.tag.0 != *b"PVBR" || vbr.len_header() != 16
+        || grid.tag.0 != *b"PQTZ" || grid.len_header() < 24
+        || [wave_a, wave_b].iter().any(|wave| {
+            !matches!(&wave.tag.0, b"PWAV" | b"PWV2") || wave.len_header() < 20
+        })
+        || [cue_a, cue_b].iter().any(|cue| cue.tag.0 != *b"PCOB" || cue.len_header() < 24)
+    {
+        return None;
+    }
+
+    let offset = match vbr.payload.len() {
+        VBR_BLOB_LEN => 0,
+        4 => VBR_BLOB_LEN - 4, // The compact section carries only the sample count.
+        _ => return None,
+    };
+    let mut reply = vbr_compatibility_blob();
+    for (output, recorded) in reply[offset..].chunks_exact_mut(4).zip(vbr.payload.chunks_exact(4)) {
+        output.copy_from_slice(recorded);
+        output.reverse();
+    }
+    Some(reply)
 }
 
 /// The last code in the device palette (65 entries).
@@ -234,6 +258,26 @@ fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16
     e
 }
 
+/// The colour overview readers start the columns immediately after the
+/// fixed header and require a nonzero count of complete columns.
+pub(crate) fn complete_colour_preview(section: &Section) -> bool {
+    let (stride, header_size) = match &section.tag.0 {
+        b"PWV4" => (6, 12),
+        b"PWV6" => (3, 8),
+        _ => return false,
+    };
+    if section.header.len() != header_size || section.waveform_stride() != Some(stride) {
+        return false;
+    }
+    let Ok(count) = section.header[4..8].try_into().map(u32::from_be_bytes) else {
+        return false;
+    };
+    usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(stride as usize))
+        .is_some_and(|required| required != 0 && required <= section.payload.len())
+}
+
 /// The sections a track's blobs are built from, read once per file.
 pub struct Analysis<'a> {
     pub dat: Option<&'a Anlz>,
@@ -250,6 +294,9 @@ impl Analysis<'_> {
     pub fn waveform_preview(&self) -> Option<Vec<u8>> {
         let dat = self.dat?;
         let (_, pwav) = dat.waveform(b"PWAV")?;
+        if pwav.is_empty() {
+            return None;
+        }
         let pwv2 = dat.waveform(b"PWV2").map_or(&[][..], |(_, bytes)| bytes);
         Some(waveform_preview_blob(pwav, pwv2))
     }
@@ -267,6 +314,12 @@ impl Analysis<'_> {
             b"DAT" => self.dat?,
             _ => return None,
         };
-        Some(tag_blob(file.section(fourcc)?))
+        let section = file.section(fourcc)?;
+        if matches!((fourcc, extension), (b"PWV4", b"EXT") | (b"PWV6", b"2EX"))
+            && !complete_colour_preview(section)
+        {
+            return None;
+        }
+        Some(tag_blob(section))
     }
 }

@@ -162,6 +162,13 @@ export const GridMarkIcon = (props: IconProps) => (
   </svg>
 );
 
+/** Set 1st Bar: the mark's line with a flag where the bar count starts. */
+export const GridFirstBarIcon = (props: IconProps) => (
+  <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
+    <rect x="22.4" y="10.3" width="3.2" height="25.55" fill="currentColor"/> <rect x="25.6" y="10.3" width="9" height="7" fill="currentColor"/>
+  </svg>
+);
+
 export const GridMetronomeIcon = (props: IconProps) => (
   <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
     <rect x="15" y="18.2" width="3.1" height="7.9" fill="currentColor"/> <rect x="21.6" y="15" width="3.2" height="14.3" fill="currentColor"/> <rect x="28" y="11.9" width="3.4" height="22.2" fill="currentColor"/>
@@ -400,6 +407,19 @@ export const StarLitIcon = (props: IconProps) => (
 export const SubBrowseIcon = (props: IconProps) => (
   <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
     <rect x="3" y="4" width="6" height="10" fill="currentColor"/> <rect x="3.5" y="4.5" width="11" height="9" fill="none" stroke="currentColor" strokeWidth="1"/>
+  </svg>
+);
+
+/** The Sub-Browser button's counterpart for the below-main orientation. */
+export const SubBrowseBelowIcon = (props: IconProps) => (
+  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
+    <rect x="3.5" y="3.5" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1"/> <rect x="3" y="9" width="12" height="5.5" fill="currentColor"/>
+  </svg>
+);
+
+export const PaletteIcon = (props: IconProps) => (
+  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
+    <rect x="3.5" y="3.5" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1"/> <rect x="3" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="6.5" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="10" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="13.5" y="9" width="1.5" height="5.5" fill="currentColor"/>
   </svg>
 );
 

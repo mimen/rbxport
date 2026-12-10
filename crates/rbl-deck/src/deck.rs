@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use rtrb::Producer;
 
-use crate::block::{Block, BLOCK_FRAMES, RING_BLOCKS};
-use crate::clock::DeckClock;
+use crate::block::{Block, BLOCK_FRAMES, RING_BLOCKS, RING_SLOTS, SEEK_HEADROOM_BLOCKS};
+use crate::clock::{DeckClock, SeekRequest};
 use crate::decode::Streamer;
 use crate::scrub::{PcmWindow, Scrubber, WINDOW_REACH};
 use crate::stretch::{Stretcher, Varispeed, Wsola};
@@ -29,7 +29,7 @@ pub enum Command {
     /// Both play and pause are already in the clock when this arrives; the
     /// command exists to wake the thread from its blocking wait.
     Wake,
-    Seek(u64),
+    Seek { frame: u64, request: SeekRequest },
     /// A drag has started. The deck decodes a window around the playhead and
     /// starts producing from it at whatever rate the drag asks for.
     ScrubBegin,
@@ -130,6 +130,9 @@ struct Worker {
     events: EventSink,
     streamer: Option<Streamer>,
     generation: u32,
+    seek_request: Option<SeekRequest>,
+    #[cfg(test)]
+    before_seek_publication: Option<Box<dyn FnOnce() -> Option<DeckError> + Send>>,
     /// The read head, present only while a drag is running.
     scrubber: Option<Scrubber>,
     /// When the pointer last reported, so the next one can be timed.
@@ -186,6 +189,11 @@ struct Worker {
     /// stretcher hears the loop as one continuous signal. The head goes round
     /// when the output reaches the same point, and this is what tells it to.
     wraps: VecDeque<(u64, u64)>,
+    /// Blocks queued since the last seek, up to `SEEK_HEADROOM_BLOCKS`. Until
+    /// they are, the ring may hold that many beyond its usual fill, so that
+    /// the audio after a seek can wait behind what the callback has yet to
+    /// discard.
+    since_seek: usize,
 }
 
 impl Worker {
@@ -204,6 +212,9 @@ impl Worker {
             events,
             streamer: None,
             generation: 0,
+            seek_request: None,
+            #[cfg(test)]
+            before_seek_publication: None,
             scrubber: None,
             last_report: None,
             window: PcmWindow::empty(),
@@ -219,6 +230,7 @@ impl Worker {
             loop_audio_range: None,
             from_loop_audio: None,
             wraps: VecDeque::with_capacity(64),
+            since_seek: SEEK_HEADROOM_BLOCKS,
         }
     }
 
@@ -268,7 +280,7 @@ impl Worker {
     fn handle(&mut self, command: Command) -> bool {
         match command {
             Command::Load { request, path } => self.load(request, &path),
-            Command::Seek(frame) => self.seek(frame),
+            Command::Seek { frame, request } => self.seek(frame, request),
             Command::ScrubBegin => self.scrub_begin(),
             Command::ScrubTo(frame, pre_roll, at) => self.scrub_to(frame, pre_roll, at),
             Command::ScrubEnd => self.scrub_end(),
@@ -310,6 +322,7 @@ impl Worker {
         self.clock.set_loop(None);
         self.clock.set_playing(false);
         self.streamer = None;
+        self.seek_request = None;
         self.forget_loop_audio();
         self.clock.set_loaded(false);
         self.clock.set_end_of_stream(false);
@@ -335,6 +348,7 @@ impl Worker {
                     self.streamer = None;
                     return;
                 }
+                self.seek_request = self.clock.current_seek();
                 (self.events)(DeckEvent::Loaded {
                     deck: self.deck,
                     load_id: request,
@@ -376,7 +390,7 @@ impl Worker {
         let Some(streamer) = self.streamer.as_mut() else { return };
         match streamer.seek(frame) {
             Ok(landed) => {
-                self.clock.set_end_of_stream(false);
+                self.end_stream(false);
                 self.head = landed as f64;
                 self.restart_stretch();
             }
@@ -386,11 +400,18 @@ impl Worker {
 
     /// Tells the interface that the file could not be read.
     fn report(&self, e: &DeckError) {
-        (self.events)(DeckEvent::Error {
-            deck: self.deck,
-            load_id: self.clock.load_id(),
-            message: e.to_string(),
-        });
+        let Some(request) = self.seek_request else { return };
+        if self.clock.with_current_audio(request, || {}) {
+            (self.events)(DeckEvent::Error {
+                deck: self.deck, load_id: request.load(), message: e.to_string(),
+            });
+        }
+    }
+
+    fn end_stream(&self, ended: bool) {
+        if let Some(request) = self.seek_request {
+            self.clock.with_current_audio(request, || self.clock.set_end_of_stream(ended));
+        }
     }
 
     /// The input is about to come from the streamer at wherever it is sent
@@ -458,7 +479,7 @@ impl Worker {
             self.from_loop_audio = None;
             let Some(streamer) = self.streamer.as_mut() else { return false };
             if let Err(e) = streamer.seek(from) {
-                self.clock.set_end_of_stream(true);
+                self.end_stream(true);
                 self.report(&e);
                 return false;
             }
@@ -466,7 +487,7 @@ impl Worker {
         if stretching {
             self.wraps.push_back((from, to));
         }
-        self.clock.set_end_of_stream(false);
+        self.end_stream(false);
         true
     }
 
@@ -491,7 +512,7 @@ impl Worker {
         }
         if let Some(e) = failed {
             self.loop_audio.clear();
-            self.clock.set_end_of_stream(true);
+            self.end_stream(true);
             self.report(&e);
             return false;
         }
@@ -537,7 +558,7 @@ impl Worker {
             Err(e) => {
                 // A decode that fails mid-track stops the deck rather than
                 // playing whatever was left in the buffer.
-                self.clock.set_end_of_stream(true);
+                self.end_stream(true);
                 self.report(&e);
                 None
             }
@@ -550,25 +571,44 @@ impl Worker {
         self.from_loop_audio.is_none() && self.streamer.as_ref().is_some_and(Streamer::finished)
     }
 
-    fn seek(&mut self, frame: u64) {
+    fn seek(&mut self, frame: u64, request: SeekRequest) {
+        // Cheaply skip already retired commands. The guarded completion below
+        // also checks after an arbitrarily slow demuxer seek.
+        if !self.clock.seek_current(request) { return; }
+        self.seek_request = None;
         self.forget_input();
+        self.since_seek = 0;
         let Some(streamer) = self.streamer.as_mut() else { return };
-        match streamer.seek(frame) {
+        let result = streamer.seek(frame);
+        #[cfg(test)]
+        let result = match self.before_seek_publication.take() {
+            Some(before) => before().map_or(result, Err),
+            None => result,
+        };
+        // Resetting a native stretcher may do work; keep it outside the
+        // short request/publication gate just like the demuxer seek itself.
+        if result.is_ok() { self.restart_stretch(); }
+        let clock = Arc::clone(&self.clock);
+        let mut failure = None;
+        let published = clock.complete_seek(request, || match result {
             Ok(landed) => {
-                self.clock.set_end_of_stream(false);
-                // The position first, then the generation: the callback reads
-                // them in that order, and must never take a new generation's
-                // blocks while still believing the old position.
-                self.clock.set_position(landed);
                 self.head = landed as f64;
-                self.restart_stretch();
-                // Adopted, not bumped: `seek_frames` already moved the counter
-                // when it moved the position, so that the callback stopped
-                // trusting the ring at the same instant. Bumping again here
-                // would start a second changeover for one seek.
-                self.generation = self.clock.generation();
+                // The request remains valid across legitimate internal bumps.
+                self.generation = clock.generation();
+                self.seek_request = Some(request);
+                clock.set_position(landed);
+                clock.set_end_of_stream(false);
             }
-            Err(e) => self.report(&e),
+            Err(error) => {
+                // No old-source PCM can masquerade as the failed new target.
+                clock.set_end_of_stream(true);
+                failure = Some(error);
+            }
+        });
+        if published {
+            if let Some(error) = failure {
+                (self.events)(DeckEvent::Error { deck: self.deck, load_id: request.load(), message: error.to_string() });
+            }
         }
     }
 
@@ -622,6 +662,7 @@ impl Worker {
         self.clock.set_loop(None);
         self.clock.set_playing(false);
         self.streamer = None;
+        self.seek_request = None;
         self.forget_loop_audio();
         self.generation = self.clock.bump_generation();
         self.clock.set_loaded(false);
@@ -685,7 +726,7 @@ impl Worker {
             scrubber.target()
         };
         self.clock.bump_generation();
-        self.seek(at);
+        if let Some(request) = self.clock.current_seek() { self.seek(at, request); }
         self.clock.set_scrubbing(false);
     }
 
@@ -727,7 +768,7 @@ impl Worker {
         // has to play out before the drag's next move is heard, and 186 ms of
         // that is a drag that answers the pointer a fifth of a second late and
         // keeps sounding that long after it stops.
-        if RING_BLOCKS - self.producer.slots() >= SCRUB_BLOCKS {
+        if RING_SLOTS - self.producer.slots() >= SCRUB_BLOCKS {
             return false;
         }
         let generation = self.generation;
@@ -754,10 +795,11 @@ impl Worker {
 
     /// Decodes one block into the ring. False when there is nothing to add.
     fn produce(&mut self) -> bool {
+        if !self.seek_request.is_some_and(|request| self.clock.audio_current(request)) { return false; }
         if self.scrubber.is_some() {
             return self.produce_scrub();
         }
-        if self.producer.is_full() {
+        if !self.has_room() {
             return false;
         }
         let generation = self.generation;
@@ -784,7 +826,7 @@ impl Worker {
             return false;
         }
         if self.input_finished() {
-            self.clock.set_end_of_stream(true);
+            self.end_stream(true);
             return false;
         }
 
@@ -800,14 +842,30 @@ impl Worker {
         let Some((start, frames)) = self.read_input(&mut block.samples) else { return false };
         if frames == 0 {
             if self.input_finished() {
-                self.clock.set_end_of_stream(true);
+                self.end_stream(true);
             }
             return false;
         }
         block.position = start;
         self.head = (start + frames as u64) as f64;
         block.frames = u16::try_from(frames.min(BLOCK_FRAMES)).unwrap_or(0);
-        self.producer.push(block).is_ok()
+        self.queue(block)
+    }
+
+    /// Whether there is a slot for another block: the usual `RING_BLOCKS`, or
+    /// the headroom while the first blocks after a seek are still going in.
+    fn has_room(&self) -> bool {
+        let queued = RING_SLOTS - self.producer.slots();
+        queued < RING_BLOCKS || (self.since_seek < SEEK_HEADROOM_BLOCKS && queued < RING_SLOTS)
+    }
+
+    #[allow(clippy::large_types_passed_by_value, reason = "the ring producer takes ownership of the audio block")]
+    fn queue(&mut self, block: Block) -> bool {
+        let pushed = self.producer.push(block).is_ok();
+        if pushed {
+            self.since_seek = (self.since_seek + 1).min(SEEK_HEADROOM_BLOCKS);
+        }
+        pushed
     }
 
     /// Whether the audio goes through a stretcher rather than straight: the
@@ -852,7 +910,7 @@ impl Worker {
         }
         self.head += frames as f64 * tempo;
         block.frames = u16::try_from(frames.min(BLOCK_FRAMES)).unwrap_or(0);
-        let pushed = self.producer.push(block).is_ok();
+        let pushed = self.queue(block);
         self.wrap_head();
         pushed
     }
@@ -919,7 +977,7 @@ impl Worker {
                 let Some((_, frames)) = read else { return false };
                 if frames == 0 {
                     if self.input_finished() {
-                        self.clock.set_end_of_stream(true);
+                        self.end_stream(true);
                     }
                     break;
                 }
@@ -1031,7 +1089,7 @@ mod tests {
         worker: Worker,
         clock: Arc<DeckClock>,
         ring: rtrb::Consumer<Block>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl Rig {
@@ -1044,7 +1102,7 @@ mod tests {
             let path = dir.path().join("staircase.wav");
             staircase(&path, total);
             let clock = Arc::new(DeckClock::default());
-            let (producer, ring) = rtrb::RingBuffer::<Block>::new(RING_BLOCKS);
+            let (producer, ring) = rtrb::RingBuffer::<Block>::new(RING_SLOTS);
             let events: EventSink = Arc::new(|event| {
                 assert!(!matches!(event, DeckEvent::Error { .. }), "the deck reported {event:?}");
             });
@@ -1054,15 +1112,22 @@ mod tests {
             assert!(clock.loaded(), "the fixture did not load");
             worker.handle(Command::SetTempo(tempo));
             worker.handle(Command::SetMasterTempo(master_tempo));
-            Self { worker, clock, ring, _dir: dir }
+            Self { worker, clock, ring, dir }
         }
 
         /// Sets a loop and sends the head to its in point, as the engine does.
         fn set_loop(&mut self, from: u64, to: u64) {
             self.clock.set_loop(Some((from, to)));
             self.clock.set_looping(true);
-            self.clock.bump_generation();
-            self.worker.handle(Command::Seek(from));
+            let request = self.clock.request_seek(from, 0).unwrap();
+            self.worker.handle(Command::Seek { frame: from, request });
+        }
+
+        /// Publish a control-side seek before its worker command is handled,
+        /// matching `Engine::seek_with_pre_roll` without timing a real thread.
+        fn request_seek(&self, frame: u64) -> Command {
+            let request = self.clock.request_seek(frame, 0).unwrap();
+            Command::Seek { frame, request }
         }
 
         /// Everything the decode thread queues, until at least `frames`.
@@ -1084,6 +1149,236 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_first_blocks_after_a_seek_are_queued_behind_a_full_ring_of_older_audio() {
+        let mut rig = Rig::new(1.0, false);
+        // Playing: the callback has not drained anything, so the ring is full.
+        while rig.worker.produce() {}
+        assert_eq!(rig.ring.slots(), RING_BLOCKS, "the ring fills to its usual depth");
+        let old = rig.clock.generation();
+        rig.clock.bump_generation();
+        { let c = rig.request_seek(8_192); rig.worker.handle(c); }
+        while rig.worker.produce() {}
+        let mut fresh = 0;
+        while let Ok(block) = rig.ring.pop() {
+            if block.generation > old {
+                fresh += 1;
+                assert!(block.position >= 8_192, "{}", block.position);
+            }
+        }
+        assert!(fresh >= 1, "no block of the seek was ready behind the old ones");
+    }
+
+    #[test]
+    fn queued_seeks_do_not_relabel_intermediate_audio_as_the_latest_target() {
+        let mut rig = Rig::new(1.0, false);
+        let first = rig.request_seek(8_192);
+        let latest = rig.request_seek(24_576);
+        let generation = rig.clock.generation();
+        rig.worker.handle(first);
+        let after_first = rig.clock.position();
+        // Worker::run produces up to a ring after each command, even when
+        // another command is already waiting in its channel.
+        for _ in 0..RING_BLOCKS { rig.worker.produce(); }
+        rig.worker.handle(latest);
+        assert_eq!(rig.clock.position(), 24_576);
+        let mut stale = Vec::new();
+        while let Ok(block) = rig.ring.pop() {
+            // DeckReader accepts this generation as current. Include actual
+            // generated PCM identity, not merely the block's position label.
+            if block.generation >= generation && block.position < 24_576 {
+                stale.push((block.position, block.generation, source(block.samples[0]) as u64));
+            }
+        }
+        let final_audio = rig.render(BLOCK_FRAMES);
+        assert_eq!(final_audio.blocks[0].0, 24_576);
+        assert!((final_audio.frames[0] - 24_576.0).abs() < 1.0);
+        assert_eq!((after_first, stale), (24_576, Vec::new()),
+            "an older seek completion must not replace the latest clock or lend its generation to intermediate PCM");
+    }
+
+    #[test]
+    fn a_single_seek_publishes_matching_clock_buffer_and_generated_pcm() {
+        let mut rig = Rig::new(1.0, false);
+        let request = rig.request_seek(8_192);
+        let generation = rig.clock.generation();
+        rig.worker.handle(request);
+        assert_eq!(rig.clock.position(), 8_192);
+        assert!(rig.worker.produce());
+        let block = rig.ring.pop().unwrap();
+        assert_eq!((block.position, block.generation), (8_192, generation));
+        assert!((source(block.samples[0]) - 8_192.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_later_seek_retires_audio_prepared_before_its_clock_publication() {
+        let mut rig = Rig::new(1.0, false);
+        let first = rig.request_seek(8_192);
+        rig.worker.handle(first);
+        assert!(rig.worker.produce());
+        let latest = rig.request_seek(24_576);
+        let generation = rig.clock.generation();
+        rig.worker.handle(latest);
+        let old = rig.ring.pop().unwrap();
+        assert!(old.generation < generation);
+        let final_audio = rig.render(BLOCK_FRAMES);
+        assert_eq!(final_audio.blocks[0].0, 24_576);
+        assert!((final_audio.frames[0] - 24_576.0).abs() < 1.0);
+        assert_eq!(rig.clock.position(), 24_576);
+    }
+
+    #[test]
+    fn latest_explicit_seek_survives_an_earlier_scrub_end_generation_change() {
+        let mut rig = Rig::new(1.0, false);
+        rig.worker.handle(Command::ScrubBegin);
+        let latest = rig.request_seek(24_576);
+        let requested_generation = rig.clock.generation();
+        // SCRUB END was already queued when the new explicit seek arrived.
+        // Its internal restart legitimately advances the general generation.
+        rig.worker.handle(Command::ScrubEnd);
+        assert!(rig.clock.generation() > requested_generation);
+        rig.worker.handle(latest);
+        assert_eq!(rig.clock.position(), 24_576);
+        let final_audio = rig.render(BLOCK_FRAMES);
+        assert_eq!(final_audio.blocks[0].0, 24_576);
+        assert!((final_audio.frames[0] - 24_576.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_seek_started_before_a_new_request_cannot_publish_over_it() {
+        let mut rig = Rig::new(1.0, false);
+        let first = rig.request_seek(8_192);
+        let pending = Arc::new(std::sync::Mutex::new(None));
+        let clock = Arc::clone(&rig.clock);
+        let requested = Arc::clone(&pending);
+        rig.worker.before_seek_publication = Some(Box::new(move || {
+            // The real Streamer seek already returned; its old completion
+            // has not published. This is a deterministic blocking-I/O window.
+            let request = clock.request_seek(24_576, 0).unwrap();
+            *requested.lock().unwrap() = Some(Command::Seek { frame: 24_576, request });
+            None
+        }));
+        rig.worker.handle(first);
+        let published = rig.clock.position();
+        let produced = rig.worker.produce();
+        let accepted = produced && rig.ring.pop().unwrap().generation >= rig.clock.generation();
+        let latest = pending.lock().unwrap().take().unwrap();
+        rig.worker.handle(latest);
+        let final_audio = rig.render(BLOCK_FRAMES);
+        assert_eq!(final_audio.blocks[0].0, 24_576);
+        assert!((final_audio.frames[0] - 24_576.0).abs() < 1.0);
+        assert_eq!((published, accepted), (24_576, false),
+            "request received during demux seek must retire the old completion and PCM");
+    }
+
+    #[test]
+    fn seek_completion_retains_the_latest_pre_roll_and_scheduled_start() {
+        for wait in [0, 2_205] {
+            let mut rig = Rig::new(1.0, false);
+            let first = rig.request_seek(8_192);
+            let latest = rig.request_seek(0);
+            rig.clock.set_pre_roll(4_410);
+            // play_after installs its wait after an explicit/EOF seek is sent.
+            rig.clock.set_start_in(wait);
+            rig.worker.handle(first);
+            rig.worker.handle(latest);
+            assert_eq!((rig.clock.position(), rig.clock.pre_roll(), rig.clock.start_in()),
+                (0, 4_410, wait));
+        }
+    }
+
+    #[test]
+    fn seek_errors_belong_to_the_request_that_failed_and_do_not_block_a_later_seek() {
+        for retired in [false, true] {
+            let mut rig = Rig::new(1.0, false);
+            let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = Arc::clone(&errors);
+            rig.worker.events = Arc::new(move |event| {
+                if let DeckEvent::Error { message, .. } = event {
+                    received.lock().unwrap().push(message);
+                }
+            });
+            let first = rig.request_seek(8_192);
+            let pending = Arc::new(std::sync::Mutex::new(None));
+            let clock = Arc::clone(&rig.clock);
+            let requested = Arc::clone(&pending);
+            rig.worker.before_seek_publication = Some(Box::new(move || {
+                if retired {
+                    let request = clock.request_seek(24_576, 0).unwrap();
+                    *requested.lock().unwrap() = Some(Command::Seek { frame: 24_576, request });
+                }
+                // Fault injection at completion, after the actual generated
+                // source seek, models an old I/O error without changing media.
+                Some(DeckError::Decode("generated seek failure".into()))
+            }));
+            rig.worker.handle(first);
+            let latest = if retired { pending.lock().unwrap().take().unwrap() }
+                else { rig.request_seek(24_576) };
+            rig.worker.handle(latest);
+            let final_audio = rig.render(BLOCK_FRAMES);
+            assert_eq!(rig.clock.position(), 24_576);
+            assert_eq!(final_audio.blocks[0].0, 24_576);
+            assert!((final_audio.frames[0] - 24_576.0).abs() < 1.0);
+            assert_eq!(errors.lock().unwrap().len(), usize::from(!retired),
+                "only the current failure may be reported; retired={retired}");
+        }
+    }
+
+    #[test]
+    fn a_new_load_retires_in_progress_seek_audio_and_error_completion() {
+        for failed in [false, true] {
+            let mut rig = Rig::new(1.0, false);
+            let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = Arc::clone(&errors);
+            rig.worker.events = Arc::new(move |event| {
+                if let DeckEvent::Error { message, .. } = event {
+                    received.lock().unwrap().push(message);
+                }
+            });
+            let first = rig.request_seek(8_192);
+            let clock = Arc::clone(&rig.clock);
+            rig.worker.before_seek_publication = Some(Box::new(move || {
+                clock.request_load(2);
+                failed.then(|| DeckError::Decode("retired source failure".into()))
+            }));
+            rig.worker.handle(first);
+            assert!(!rig.clock.loaded());
+            assert!(!rig.worker.produce());
+            rig.worker.load(2, &rig.dir.path().join("staircase.wav"));
+            assert_eq!(rig.clock.load_id(), 2);
+            assert_eq!(rig.clock.position(), 0);
+            assert!(!rig.clock.end_of_stream());
+            let new_audio = rig.render(BLOCK_FRAMES);
+            assert_eq!(new_audio.blocks[0].0, 0);
+            assert!(new_audio.frames[0].abs() < 1.0);
+            assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_retired_producer_cannot_end_the_new_target_or_report_its_read_error() {
+        let mut rig = Rig::new(1.0, false);
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::clone(&errors);
+        rig.worker.events = Arc::new(move |event| {
+            if let DeckEvent::Error { message, .. } = event {
+                received.lock().unwrap().push(message);
+            }
+        });
+        let latest = rig.request_seek(24_576);
+        // A prior fill/loop read finishes after the request changed. These
+        // are the production completion helpers, without any timing guess.
+        rig.worker.end_stream(true);
+        rig.worker.report(&DeckError::Decode("retired fill failure".into()));
+        assert!(!rig.clock.end_of_stream());
+        assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+        assert!(!rig.worker.produce());
+        rig.worker.handle(latest);
+        let final_audio = rig.render(BLOCK_FRAMES);
+        assert_eq!(final_audio.blocks[0].0, 24_576);
+        assert!(!rig.clock.end_of_stream());
+    }
+
     /// Output frames between successive returns to the in point.
     ///
     /// Inside a pass the source frame only rises. A return is where it starts
@@ -1097,6 +1392,25 @@ mod tests {
             .map(|(at, _)| at + 2)
             .collect();
         seams.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// #843: a seek past the end of the file ends the track, as playing to
+    /// the end does; it is not a file the deck cannot read. Before this the
+    /// demuxer's refusal went out as a deck error, which the interface takes
+    /// as the load having failed, and the deck could no longer be played.
+    /// The rig's event sink fails the test on any deck error.
+    #[test]
+    fn a_seek_past_the_end_ends_the_track_rather_than_failing_the_load() {
+        let mut rig = Rig::new(1.0, false);
+        { let c = rig.request_seek(TOTAL + 44_100); rig.worker.handle(c); }
+        assert_eq!(rig.clock.position(), TOTAL, "the head is at the end");
+        assert!(!rig.worker.produce(), "nothing to play past the end");
+        assert!(rig.clock.end_of_stream());
+        // PLAY on a deck that has ended seeks to 0, and it plays again.
+        { let c = rig.request_seek(0); rig.worker.handle(c); }
+        assert!(!rig.clock.end_of_stream());
+        let render = rig.render(BLOCK_FRAMES);
+        assert!(render.frames.first().is_some_and(|&frame| frame.abs() < 0.01), "plays from the top: {:?}", render.frames.first());
     }
 
     #[test]

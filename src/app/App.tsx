@@ -4,15 +4,17 @@ import { ImportSkipsDialog } from "@/components/ImportSkipsDialog";
 import { ConfirmHost } from "@/components/ConfirmDialog";
 import type { ColorOwner } from "@/store/useColorNames";
 import type { DuplicateAnswer } from "@/components/DuplicateTracksDialog";
-import type { FolderClashAnswer } from "@/lib/folderDrop";
+import { dropFolders, type FolderClashAnswer } from "@/lib/folderDrop";
+import { importCollection } from "@/lib/xmlImport";
 import { JobQueue, slices, type JobView } from "@/lib/jobQueue";
 import { importInSlices, removeInSlices } from "@/lib/bulkJobs";
-import { INITIAL_SYNC, deckStartedPlaying, isFollowing, pressMaster, toggleBeatSync, type SyncState } from "@/lib/syncMaster";
+import { INITIAL_SYNC, deckStartedPlaying, isFollowing, masterOutputOnAir, pressMaster, selectSyncMaster, toggleBeatSync, type MasterPlayback, type SyncState } from "@/lib/syncMaster";
 import { skippedTail } from "@/lib/importSkips";
 import { useBackupProgress } from "@/store/useBackupProgress";
 import { useExportProgress } from "@/store/useExportProgress";
 import { isExportActive } from "@/lib/exportProgress";
 import { reportStartupPaint } from "@/lib/startup";
+import { tagWriteNotice, tagWriteOptions } from "@/lib/tagWrite";
 import { useShowWindowWhenReady } from "@/lib/windowReady";
 import { waveformKindOf } from "@/canvas";
 import { useAutoJoinLink } from "@/store/useAutoJoinLink";
@@ -29,7 +31,7 @@ import { useReportWindow } from "@/store/useReportWindow";
 import type { TrackSearchField } from "@/lib/search";
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { droppedFilePaths, getBackend, subscribeNativeFileDrops } from "@/ipc/client";
+import { droppedFilePaths, getBackend, rememberDroppedFileLocations, subscribeNativeFileDrops } from "@/ipc/client";
 import type {
   Backend, DeckId, DeckTick, Device, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TrackField, TreeNode, ViewSpec,
 } from "@/ipc/types";
@@ -43,7 +45,7 @@ import { StatusBar } from "@/views/statusbar/StatusBar";
 import { LinkDeckStrip } from "@/views/statusbar/LinkDeckStrip";
 import styles from "./App.module.css";
 import { locateLoadedTrack } from "@/lib/locateLoaded";
-import { keyMap } from "@/lib/keyPresets";
+import { keyMap, releasedMenuIds } from "@/lib/keyPresets";
 import { detectPlatform, dispatch, isTyping, menuAccelerator, type Action } from "@/lib/shortcuts";
 import { hasCommand, runCommand } from "@/lib/commands";
 import { useMissingFilesManager } from "@/views/library/useMissingFilesManager";
@@ -59,9 +61,10 @@ import { deviceId, devicePath, renamedDevice } from "@/lib/devices";
 import { DEVICE_ASKS, deviceNodeId, deviceParentFor, devicePlaylistsOf, isDeviceLibraryKind, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import { useDeviceLibraries } from "@/store/useDeviceLibraries";
 import { refusal, resolveMenu } from "@/lib/menu";
+import { assignSlot, clearSlot, setBank, toggleSlotList } from "@/lib/palette";
 import { nextSort, specForNode, type SortState } from "@/lib/viewSpec";
 import {
-  DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
+  DEFAULT_SUB_HEIGHT, DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
   type TrafficLightSource,
   type ArtworkMode,
 } from "@/lib/session";
@@ -73,16 +76,18 @@ import { onPreviewError, stopPreview } from "@/store/usePreview";
 import { useUpdater } from "@/store/useUpdater";
 import { UpdateReadyNotice } from "@/views/update/UpdateReadyNotice";
 import { MasterOutputProvider, MasterOutputConnection, useMasterControls, useMasterDisplay } from "@/store/MasterOutput";
-import { asLayout, deckCount, isFullDeck, type PlayerLayout } from "@/lib/layout";
+import { asLayout, deckCount, hidesSecondDeck, isFullDeck, type PlayerLayout } from "@/lib/layout";
+import { errorMessage } from "@/lib/errorMessage";
 import { FIELD_LABEL } from "@/views/info/fieldLabel";
 import { SubBrowser } from "@/views/subbrowser/SubBrowser";
+import { PlaylistPalette } from "@/views/palette/PlaylistPalette";
 import { RightRail } from "@/views/browser/RightRail";
 import { InfoSlot } from "@/views/info/InfoSlot";
 import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
 import { explorerPath, hasLooseId, importLoose, isLooseId } from "@/lib/explorer";
-import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
+import { childrenOf, containerOf, createdNode, HISTORY_EXPORT_PREFIX, insertionFor, isHistorySession, subtreeIds, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
 import type { Deck as SyncDeck } from "@/lib/sync";
 import { LayoutDualIcon } from "@/components/icons";
@@ -101,16 +106,23 @@ import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter";
-import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
+import type { AnalysisResult, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTooltip } from "@/store/usePreferences";
 import { useTranslation } from "@/i18n";
 import { useNativeMenu } from "@/store/useNativeMenu";
 
+interface PlaylistTree {
+  nodes: readonly TreeNode[];
+  context: string | null;
+  epoch: number;
+}
+
 /** The commands the shell itself registers, and so the keys it runs. */
 const SHELL_COMMANDS: ReadonlySet<Action> = new Set<Action>([
-  "volumeUp", "volumeDown", "mute", "focusSearch", "clearSearch", "sortItems",
+  "volumeUp", "volumeDown", "mute", "focusSearch", "clearSearch",
+  "zoomIn", "zoomOut", "zoomReset",
 ]);
 
 /**
@@ -137,6 +149,7 @@ const SyncManager = lazy(() => import("@/views/sync/SyncManager").then(m => ({ d
 const SmartPlaylistEditor = lazy(() => import("@/views/tree/SmartPlaylistEditor").then(m => ({ default: m.SmartPlaylistEditor })));
 const prepareMissingFiles = () => import("@/views/library/MissingFileManager").then(m => ({ default: m.MissingFileManager }));
 const MissingFileManager = lazy(prepareMissingFiles);
+const DuplicatedFileManager = lazy(() => import("@/views/library/DuplicatedFileManager").then(m => ({ default: m.DuplicatedFileManager })));
 
 const SHOW_MAIN_SUPPORT = true;
 
@@ -177,14 +190,16 @@ export function App() {
 function AppBody() {
   const t = useTranslation();
   const prefs = usePreferencesStore();
-  const performance1 = prefs.preferences.keyboard.preset === "performance1";
-  const menuReady = useNativeMenu(t, performance1);
+  const releasedMenus = useMemo(() => releasedMenuIds(prefs.preferences.keyboard), [prefs.preferences.keyboard]);
+  const releasedMenusKey = releasedMenus.join(",");
+  const menuReady = useNativeMenu(t, releasedMenusKey);
   useShowWindowWhenReady(menuReady);
   useEffect(() => { reportStartupPaint("shell-painted"); }, []);
   useEffect(() => {
     // Native file drags can land anywhere, including outside a drop target.
     // Cancel WebKit's file navigation without stopping playlist/deck handlers.
     const preventFileNavigation = (event: DragEvent) => {
+      if (event.type === "drop") rememberDroppedFileLocations(event.dataTransfer);
       if (event.dataTransfer?.types.includes("Files") || event.dataTransfer?.files.length) {
         event.preventDefault();
       }
@@ -202,7 +217,18 @@ function AppBody() {
   // window closed with rather than the default that then jumps.
   const [restored] = useState(loadSession);
 
-  const [tree, setTree] = useState<readonly TreeNode[]>(restored.tree);
+  // Startup/replacement ownership, independent of ordinary edit generations.
+  const libraryReadyEpoch = useRef(0);
+  const [playlistTree, setPlaylistTree] = useState<PlaylistTree>({ nodes: restored.tree, context: null, epoch: -1 });
+  const tree = playlistTree.nodes;
+  const refreshPlaylistTree = useCallback(async (backend: Backend) => {
+    const epoch = libraryReadyEpoch.current;
+    const { nodes, context } = await backend.playlistTreeSnapshot();
+    if (libraryReadyEpoch.current !== epoch) return null;
+    const snapshot = { nodes: withSources(nodes), context, epoch };
+    setPlaylistTree(snapshot);
+    return snapshot;
+  }, []);
   const [treeExpansion, setTreeExpansion] = useState(restored.treeExpansion);
   const [editHistory, setEditHistory] = useState({
     canUndo: false, canRedo: false, undoLabel: null as string | null, redoLabel: null as string | null,
@@ -226,6 +252,24 @@ function AppBody() {
   // window by the panel itself, so these are what was asked for.
   const [subWidth, setSubWidth] = useState(restored.subWidth);
   const [subTreeWidth, setSubTreeWidth] = useState(restored.subTreeWidth);
+  const [subLayout, setSubLayout] = useState(restored.subLayout);
+  const [subHeight, setSubHeight] = useState(restored.subHeight);
+  const subBelow = subLayout === "below";
+  // The Playlist Palette: its slots hold playlist ids only, kept in the session.
+  const [paletteOpen, setPaletteOpen] = useState(restored.paletteOpen);
+  const [palette, setPalette] = useState(restored.palette);
+  const paletteRow = subOpen && subBelow ? 3 : 2;
+  const spanRows = paletteOpen || (subOpen && subBelow);
+  const assignPalette = useCallback((slot: number, id: string) => setPalette((p) => assignSlot(p, p.bank, slot, id)), []);
+  const clearPalette = useCallback((slot: number) => setPalette((p) => clearSlot(p, p.bank, slot)), []);
+  const togglePaletteList = useCallback((slot: number) => setPalette((p) => toggleSlotList(p, p.bank, slot)), []);
+  const switchPaletteBank = useCallback((bank: number) => setPalette((p) => setBank(p, bank)), []);
+  // Choosing the below-main orientation also shows the sub-browser, as a
+  // toggle for a panel that is not there would otherwise do nothing visible.
+  const toggleSubBelow = useCallback(() => {
+    if (!subOpen) { setSubLayout("below"); setSubOpen(true); return; }
+    setSubLayout((layout) => (layout === "below" ? "side" : "below"));
+  }, [subOpen]);
   // The Information panel's width once dragged; null leaves it at its measured default.
   const [infoWidth, setInfoWidth] = useState<number | null>(restored.infoWidth);
   // The Track Filter bar. Its open state is kept across runs, its picks are
@@ -240,6 +284,8 @@ function AppBody() {
   // configured on a drive that is not connected.
   const [missingLibrary, setMissingLibrary] = useState<LibraryQuestion | null>(null);
   /** File › Display All Missing Files: the Missing File Manager is open. */
+  /** File › Display All Duplicated Files: the Duplicated File Manager is open. */
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const { open: missingFilesOpen, show: showMissingFiles, close: closeMissingFiles, ready: missingFilesReady } = useMissingFilesManager(prepareMissingFiles);
   const [summary, setSummary] = useState<LibrarySummary | null>(null);
   // Do not write the empty bootstrap selection over the session while the
@@ -302,10 +348,9 @@ function AppBody() {
   /**
    * Which deck the other syncs to, and each deck's BEAT SYNC.
    *
-   * No deck is the master until one plays; the first to play takes it, as
-   * rekordbox's EXPORT mode does. BEAT SYNC is each deck's own toggle, the
-   * master's included; a lit deck follows only while the other deck is the
-   * master. See `@/lib/syncMaster` for the evidence.
+   * Two-deck selection follows playback and On Air eligibility. BEAT SYNC
+   * is each deck's own toggle, including the master's. A lit deck follows
+   * only while the other deck is master.
    */
   const [sync, setSync] = useState<SyncState>(INITIAL_SYNC);
   const syncMaster = sync.master;
@@ -317,13 +362,14 @@ function AppBody() {
     }),
     [],
   );
-  const startedPlaying = useMemo(
-    () => ({
-      a: () => setSync((s) => deckStartedPlaying(s, "a")),
-      b: () => setSync((s) => deckStartedPlaying(s, "b")),
-    }),
-    [],
-  );
+  const startedPlayingA = useCallback(() => setSync((s) => deckStartedPlaying(s, "a")), []);
+  const [masterPlaybackA, setMasterPlaybackA] = useState<MasterPlayback | null>(null);
+  const [masterPlaybackB, setMasterPlaybackB] = useState<MasterPlayback | null>(null);
+  const [trimMuted, setTrimMuted] = useState({ a: false, b: false });
+  const reportTrimMute = useCallback((deck: DeckId, muted: boolean) => {
+    setTrimMuted(current => current[deck] === muted ? current : { ...current, [deck]: muted });
+  }, []);
+  const [offAir, setOffAir] = useState<DeckId | null>(null);
   /**
    * What each deck is playing at — its file's BPM times its tempo — so the
    * synced deck can be handed the master's and re-match when it moves.
@@ -619,6 +665,14 @@ function AppBody() {
   const trafficTrack = trafficDeck === "b" ? playerTrackB : playerTrack;
   const trafficKey = trafficTrack ? transposeKey(trafficTrack.key, keyShift[trafficDeck]) : null;
   const master = useMasterControls();
+  const outputOnAir = masterOutputOnAir(master.level);
+  useEffect(() => {
+    if (!twoDecks) return;
+    setSync(state => selectSyncMaster(state, { a: masterPlaybackA, b: masterPlaybackB }, {
+      a: outputOnAir && !trimMuted.a && offAir !== "a",
+      b: outputOnAir && !trimMuted.b && offAir !== "b",
+    }));
+  }, [twoDecks, masterPlaybackA, masterPlaybackB, offAir, outputOnAir, trimMuted]);
   // Read at start so the remembered setting reaches the engine before the
   // first thing plays, not when Settings is next opened.
   const limiter = useLimiter();
@@ -703,6 +757,14 @@ function AppBody() {
   const [playerError, setPlayerError] = useState<string | null>(null);
   const report = useCallback((text: string) => setNote({ text, failed: false }), []);
   const refuse = useCallback((text: string) => setNote({ text, failed: true }), []);
+  const changeLayout = useCallback((next: PlayerLayout) => {
+    if (hidesSecondDeck(layout, next)) {
+      // Pausing in the engine retains deck B's track and position while its
+      // view is hidden. See docs/reference/layout-hidden-decks.md.
+      void getBackend().then(backend => backend.deckPause("b")).catch(error => refuse(errorMessage(error)));
+    }
+    setLayout(next);
+  }, [layout, refuse]);
   const deviceLibraryError = useEventCallback((text: string) => refuse(t(text)));
   const deviceLibraries = useDeviceLibraries(devices, deviceLibraryError);
   const stopJob = useCallback((id: number) => jobs.stop(id), [jobs]);
@@ -739,6 +801,13 @@ function AppBody() {
   // Bumped whenever the library changes underneath us, which drops cached
   // pages. Without it an edit's effect never reached the table.
   const [libraryGeneration, setLibraryGeneration] = useState(0);
+  const observeLibraryGeneration = useCallback((generation: number) => {
+    // A command reply can arrive before its event, or before Tauri finishes
+    // attaching the event listener. Both carry the same backend counter.
+    // Compare it as a wrapping u32 so a late event cannot move the view back.
+    setLibraryGeneration(current =>
+      current === 0 || ((generation - current) >>> 0) < 0x80000000 ? generation : current);
+  }, []);
   // Tag List edits keep the generation, so the filter bar over the Tag List
   // follows this instead.
   const [tagListRevision, setTagListRevision] = useState(0);
@@ -754,24 +823,29 @@ function AppBody() {
 
   useEffect(() => {
     let cancelled = false;
-    let stopReady: (() => void) | undefined;
-    let stopProblem: (() => void) | undefined;
+    let stopReady: ReturnType<Backend["onLibraryReady"]> | undefined;
+    let stopProblem: ReturnType<Backend["onLibraryProblem"]> | undefined;
     let stopWaveforms: (() => void) | undefined;
     let revision = 0;
+    let latestNativeRevision = 0;
+    let loadedRevision: number | undefined;
+    let pendingSnapshot: { revision: number; result: Promise<boolean> } | undefined;
 
     /** One attempt at the first load. False means the library is not up yet. */
-    const attempt = async (backend: Backend, current = revision) => {
+    const readSnapshot = async (backend: Backend, current: number) => {
       try {
         // Devices are deliberately not in here. A stick that cannot be read
         // must not stop the collection from appearing, and it used to: this
         // was one `Promise.all`, so any of the three failing left the window
         // on "Loading…" with nothing said.
-        const [nodes, info] = await Promise.all([
-          backend.playlistTree(),
+        const epoch = libraryReadyEpoch.current;
+        const [{ nodes, context }, info] = await Promise.all([
+          backend.playlistTreeSnapshot(),
           backend.librarySummary(),
         ]);
         if (cancelled || current !== revision) return true;
-        setTree(withSources(nodes));
+        loadedRevision = current;
+        setPlaylistTree({ nodes: withSources(nodes), context, epoch });
         setSummary(info);
         setLoadError(null);
         setMissingLibrary(null);
@@ -796,20 +870,32 @@ function AppBody() {
       }
     };
 
+    const attempt = (backend: Backend) => {
+      const current = revision;
+      if (pendingSnapshot?.revision === current) return pendingSnapshot.result;
+      const result = readSnapshot(backend, current);
+      pendingSnapshot = { revision: current, result };
+      void result.then(() => {
+        if (pendingSnapshot?.result === result) pendingSnapshot = undefined;
+      });
+      return result;
+    };
+
     void (async () => {
       const backend = await getBackend();
       if (cancelled) return;
       stopWaveforms = watchDetailWaveforms(backend);
-      // Subscribed before the first attempt, not after. The library can become
-      // ready in the gap between a failed attempt and a later subscription,
-      // and that gap is exactly where the window used to get stuck.
       stopReady = backend.onLibraryReady(() => {
         revision += 1;
+        latestNativeRevision = revision;
+        libraryReadyEpoch.current++;
         void attempt(backend);
       });
-      const applyProblem = (problem: LibraryProblem | null) => {
+      const applyProblem = (problem: LibraryProblem | null, nativeEvent = false) => {
         if (cancelled || problem === null) return;
         revision += 1;
+        if (nativeEvent) latestNativeRevision = revision;
+        libraryReadyEpoch.current++;
         if (problem.kind === "failed") {
           // A library that is there and would not open is reported, not asked about.
           setMissingLibrary(null);
@@ -818,14 +904,32 @@ function AppBody() {
           setMissingLibrary(problem);
         }
       };
-      stopProblem = backend.onLibraryProblem(applyProblem);
-      // Asked as well: with no library at all the backend gives up before
-      // this window has subscribed, and the event is gone.
-      const initial = revision;
-      if (!(await attempt(backend)) && initial === revision) {
-        const problem = await backend.libraryProblem().catch(() => null);
-        // A ready/problem event outranks an older startup snapshot.
-        if (initial === revision) applyProblem(problem);
+      stopProblem = backend.onLibraryProblem((problem) => applyProblem(problem, true));
+      const registered = stopReady.ready || stopProblem.ready
+        ? Promise.allSettled([stopReady.ready, stopProblem.ready])
+        : undefined;
+      const readCurrentState = async () => {
+        const current = revision;
+        if (!(await attempt(backend)) && current === revision) {
+          const problem = await backend.libraryProblem().catch(() => null);
+          // A ready/problem event outranks an older startup snapshot.
+          if (current === revision) applyProblem(problem);
+        }
+      };
+      // Load an already readable library without waiting on the transport.
+      const initialRevision = revision;
+      const initialRead = readCurrentState();
+      if (registered === undefined) {
+        await initialRead;
+        return;
+      }
+      await registered;
+      const registeredNativeRevision = latestNativeRevision;
+      if (revision === initialRevision) await initialRead;
+      // An event delivered after registration outranks recovery. The initial
+      // read's own problem snapshot can be stale if a ready event was missed.
+      if (!cancelled && registeredNativeRevision === latestNativeRevision && loadedRevision !== revision) {
+        await readCurrentState();
       }
     })();
 
@@ -995,12 +1099,12 @@ function AppBody() {
       if (!live) return;
       stopTagList = backend.onTagListChanged(() => setTagListRevision((n) => n + 1));
       stop = backend.onLibraryChanged((generation) => {
-        setLibraryGeneration(generation);
+        observeLibraryGeneration(generation);
         // The reload carries the edits, so the overlay has done its job.
         setPendingEdits(new Map());
         // The tree can change too — a playlist gained tracks, or one was
         // deleted — so it is re-read rather than assumed still right.
-        void backend.playlistTree().then((nodes) => setTree(withSources(nodes)));
+        void refreshPlaylistTree(backend);
       });
     })();
     return () => {
@@ -1008,7 +1112,7 @@ function AppBody() {
       stop?.();
       stopTagList?.();
     };
-  }, []);
+  }, [observeLibraryGeneration, refreshPlaylistTree]);
 
   const bounds = useCallback(
     () => ({ ...TREE_BOUNDS, available: bodyRef.current?.clientWidth ?? 0 }),
@@ -1017,7 +1121,7 @@ function AppBody() {
 
   // What was dragged is what was asked for; what is drawn is what the window
   // allows, so a window that shrinks and grows again gives the width back.
-  const infoBoundsNow = infoBounds(bodyWidth, treeWidth, subOpen);
+  const infoBoundsNow = infoBounds(bodyWidth, treeWidth, subOpen && !subBelow);
   const infoShown = infoWidth === null || bodyWidth <= 0 ? null : clampWidth(infoWidth, infoBoundsNow);
 
   // Re-clamp when the window changes: a width that fitted a wide window can
@@ -1072,13 +1176,16 @@ function AppBody() {
       }
       const backend = await getBackend();
       try {
-        await edit(backend);
-        report(what);
+        const result = await edit(backend);
+        // An edit the files could not all take says so, rather than "saved".
+        const unwritten = tagWriteNotice(result, t);
+        if (unwritten) refuse(`${t(what)}${unwritten}`);
+        else report(what);
       } catch (e) {
         refuse(e instanceof Error ? e.message : "That could not be saved.");
       }
     },
-    [report, refuse, advancedPrefs.protectLibrary],
+    [report, refuse, advancedPrefs.protectLibrary, t],
   );
 
   /** Shows an edit at once, so the interface does not wait on the reload. */
@@ -1122,6 +1229,7 @@ function AppBody() {
   );
   const commentTrack = useCallback((id: string, comment: string) => commentTracks([id], comment), [commentTracks]);
 
+  const renameColors = useCallback(() => openPreferences("colorNames"), [openPreferences]);
   const editTrackColor = useCallback((id: string, color: string) => {
     if (refuseLoose(id)) return;
     // Let the library-changed event update the table and Info panel only after
@@ -1137,10 +1245,10 @@ function AppBody() {
       // belong to the information panel and arrive with the re-read.
       if (ROW_FIELDS.has(field)) showPending(id, { [field]: value });
       void runEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField([id], field, value, { writeKeyTag: field === "key" && analysisPrefs.writeKeyTag }),
+        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, analysis: analysisPrefs }, field)),
       );
     },
-    [runEdit, showPending, refuseLoose, analysisPrefs.writeKeyTag],
+    [runEdit, showPending, refuseLoose, analysisPrefs, advancedPrefs],
   );
 
   // Tracks a playlist already holds: left out, added again, or asked about
@@ -1222,12 +1330,13 @@ function AppBody() {
             for (const slice of slices(trackIds, ADD_SLICE)) {
               if (signal.aborted) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);
+              observeLibraryGeneration(result.generation);
               added += result.added;
               processed += slice.length;
               update({ done: processed, pendingRows: trackIds.length - processed });
             }
           } finally {
-            if (processed > 0) setTree(withSources(await backend.playlistTree()));
+            if (processed > 0) await refreshPlaylistTree(backend);
           }
           const noun = (n: number) => `${n} track${n === 1 ? "" : "s"}`;
           report(processed < trackIds.length
@@ -1238,7 +1347,7 @@ function AppBody() {
         },
       });
     },
-    [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates, noteSkips],
+    [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates, noteSkips, observeLibraryGeneration, refreshPlaylistTree],
   );
 
   const addDraggedTo = useCallback(
@@ -1294,8 +1403,7 @@ function AppBody() {
           total: paths.length,
           stoppable: paths.length > 1,
           run: async ({ signal, update }) => {
-            const { dropFolders } = await import("@/lib/folderDrop");
-            await dropFolders(playlistId, paths, t, report, refuse, setTree, analysisPrefs.auto ? analysis.add : undefined,
+            await dropFolders(playlistId, paths, t, report, refuse, refreshPlaylistTree, analysisPrefs.auto ? analysis.add : undefined,
               { mode: advancedPrefs.folderDropClash, ask: askFolderClash }, signal, (done) => update({ done }));
           },
         });
@@ -1351,11 +1459,12 @@ function AppBody() {
             for (const slice of slices(toAdd, ADD_SLICE)) {
               if (signal.aborted || allowDuplicates === null) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);
+              observeLibraryGeneration(result.generation);
               added += result.added;
               processed += slice.length;
               update({ done: total + processed, pendingRows: toAdd.length - processed });
             }
-            setTree(await backend.playlistTree());
+            await refreshPlaylistTree(backend);
             const already = existing > 0 ? `; ${existing} already in the library` : "";
             const left = skippedTail(skipped);
             noteSkips(skipped);
@@ -1375,7 +1484,7 @@ function AppBody() {
       });
     },
     [tree, report, refuse, advancedPrefs.protectLibrary, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates,
-      advancedPrefs.folderDropClash, askFolderClash, noteSkips, requireImportReady],
+      advancedPrefs.folderDropClash, askFolderClash, noteSkips, observeLibraryGeneration, requireImportReady, refreshPlaylistTree],
   );
 
   const importExplorerFolder = useCallback((node: TreeNode) => {
@@ -1445,14 +1554,15 @@ function AppBody() {
   }), [importDroppedPaths, refuse, t, requireImportReady]);
 
   /**
-   * Files dropped into the open All Tracks or playlist list follow the same
-   * route as their tree rows. Empty lists accept files; other sources do not.
+   * The Playlists heading also displays the Collection. A drop into that
+   * open list imports into the Collection, as it does in All Tracks. A null
+   * selection displays the Collection too, for example after deleting a playlist.
    */
   const importDroppedFilesIntoOpen = useMemo(
     () =>
-      !canDropCollectionFiles || (selectedNode?.kind !== "playlist" && selectedNode?.kind !== "allTracks")
+      !canDropCollectionFiles || (selectedNode !== null && selectedNode.kind !== "playlist" && selectedNode.kind !== "allTracks" && selectedNode.kind !== "collection")
         ? undefined
-        : (files: File[]) => importDroppedFilesTo(selectedNode.id, files),
+        : (files: File[]) => importDroppedFilesTo(selectedNode?.kind === "playlist" ? selectedNode.id : "all", files),
     [canDropCollectionFiles, selectedNode, importDroppedFilesTo],
   );
 
@@ -1673,19 +1783,21 @@ function AppBody() {
       // could land on the number the backend announces for the next edit,
       // and a generation that does not change is a page that is not
       // refetched — a rating lit for a moment and went out.
-      setTree(withSources(await backend.playlistTree()));
+      const snapshot = await refreshPlaylistTree(backend);
       report(said);
+      return snapshot;
     },
-    [report],
+    [report, refreshPlaylistTree],
   );
 
   // A write, awaited: true once it is saved and reported, false if refused.
   const writeNow = useCallback(
-    async (run: (backend: Backend) => Promise<string>): Promise<boolean> => {
+    async (run: (backend: Backend) => Promise<string>, saved?: (snapshot: PlaylistTree) => void): Promise<boolean> => {
       const backend = await getBackend();
       try {
         const said = await run(backend);
-        await afterWrite(said);
+        const snapshot = await afterWrite(said);
+        if (snapshot) saved?.(snapshot);
         return true;
       } catch (e) {
         refuse(e instanceof Error ? e.message : "That could not be saved.");
@@ -1712,36 +1824,70 @@ function AppBody() {
     const backend = await getBackend();
     return backend.confirm(message, { yes: t("OK"), no: t("Cancel") });
   }, [t]);
+  // rekordbox's undoable removals end their question with "Press Command +
+  // Delete to remove immediately" (`strAlertMessageRemoveImmediately`,
+  // #1054); the modifier held with Delete skips the question. The Windows
+  // modifier is Ctrl [ASSUME].
+  const confirmListRemoval = useCallback(
+    (message: string, immediate: boolean): Promise<boolean> =>
+      immediate
+        ? Promise.resolve(true)
+        : confirmRemoval(`${message}\n${platform.mac
+          ? t("Press Command + Delete to remove immediately")
+          : t("Press Ctrl + Delete to remove immediately")}`),
+    [confirmRemoval, platform.mac, t],
+  );
 
   const createPlaylistIn = useCallback(
-    (node: TreeNode) => {
-      // rekordbox's own default name, from german.lang. It goes where the menu
-      // was opened: first inside a folder, directly below a playlist.
-      const parent = parentFor(tree, node);
-      const index =
-        node.kind === "folder" ? 0 : childrenOf(tree, parent).findIndex((n) => n.id === node.id) + 1;
-      write(async (backend) => {
-        await backend.edits.createPlaylist("New playlist", parent, index);
+    (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
+      const { context, epoch } = playlistTree;
+      const changed = t("The library changed. Try this edit again.");
+      if (context === null || epoch !== libraryReadyEpoch.current || !tree.includes(node)) { refuse(changed); return; }
+      // Last inside a folder or the Playlists heading, directly below a playlist.
+      const { parent, index } = insertionFor(tree, node);
+      let createdId: string | undefined;
+      void writeNow(async (backend) => {
+        if (epoch !== libraryReadyEpoch.current) throw new Error(changed);
+        const made = await backend.edits.createPlaylistWithResult("New playlist", parent, index, context);
+        createdId = made.id;
         return "Created New playlist.";
+      }, (snapshot) => {
+        if (snapshot.context !== context || epoch !== libraryReadyEpoch.current) return;
+        const made = snapshot.nodes.find((item) => item.id === createdId);
+        if (made) onCreated?.(made);
       });
     },
-    [write, tree],
+    [writeNow, tree, playlistTree, t, refuse],
   );
 
   const createFolderIn = useCallback(
-    (node: TreeNode) => {
-      write(async (backend) => {
-        await backend.edits.createFolder("New folder", parentFor(tree, node));
+    (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
+      const { context, epoch } = playlistTree;
+      const { parent, index } = insertionFor(tree, node);
+      const before = tree;
+      void writeNow(async (backend) => {
+        await backend.edits.createFolder("New folder", parent, index);
         return "Created New folder.";
+      }, (snapshot) => {
+        // Same stale-owner rule as a new playlist: a library or epoch change
+        // since the request leaves the selection where it is.
+        if (context === null || snapshot.context !== context || epoch !== libraryReadyEpoch.current) return;
+        const made = createdNode(before, snapshot.nodes, "folder");
+        if (made) onCreated?.(made);
       });
     },
-    [write, tree],
+    [writeNow, tree, playlistTree],
   );
 
   // The intelligent playlist editor: over a new rule under a node, or over
   // an existing playlist's, read from the backend first.
   const [smartEditor, setSmartEditor] = useState<
-    { mode: "create"; parent: string; name: string; rule: SmartRule } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
+    {
+      mode: "create"; parent: string; index: number | undefined; name: string; rule: SmartRule;
+      // Who asked, and in which library: a confirmed save selects the made
+      // node there, never in a library that has since been replaced.
+      onCreated: ((created: TreeNode) => void) | undefined; context: string | null; epoch: number;
+    } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
   >(null);
   // The My Tags a rule can name, read each time the editor opens so a tag
   // made since is there to pick.
@@ -1761,15 +1907,18 @@ function AppBody() {
     };
   }, [smartEditorOpen]);
   const createSmartPlaylistIn = useCallback(
-    (node: TreeNode) => {
+    (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
       setSmartEditor({
         mode: "create",
-        parent: parentFor(tree, node),
+        ...insertionFor(tree, node),
         name: "Untitled Intelligent List",
         rule: { logic: "all", conditions: [] },
+        onCreated,
+        context: playlistTree.context,
+        epoch: libraryReadyEpoch.current,
       });
     },
-    [tree],
+    [tree, playlistTree.context],
   );
   const editSmartPlaylist = useCallback(
     (node: TreeNode) => {
@@ -1790,17 +1939,31 @@ function AppBody() {
       const editing = smartEditor;
       setSmartEditor(null);
       if (editing === null) return;
-      write(async (backend) => {
-        if (editing.mode === "create") {
-          await backend.edits.createSmartPlaylist(name, editing.parent, rule);
+      if (editing.mode === "create") {
+        const before = tree;
+        const { context, epoch, onCreated } = editing;
+        // Confirmed in the editor, so the new node is selected in the tree
+        // that asked [OBS static, rekordbox 7.2.19 arm64:
+        // `CriteriaCallback::willHideWindow` @0x101588b54 ->
+        // `TreeViewer::setSelectItem` @0x10155d2b4]; no rename, no focus.
+        // The one node that was not there before, never a name match.
+        void writeNow(async (backend) => {
+          await backend.edits.createSmartPlaylist(name, editing.parent, rule, editing.index);
           return `Created ${name}.`;
-        }
+        }, (snapshot) => {
+          if (context === null || snapshot.context !== context || epoch !== libraryReadyEpoch.current) return;
+          const made = createdNode(before, snapshot.nodes, "smartPlaylist");
+          if (made) onCreated?.(made);
+        });
+        return;
+      }
+      write(async (backend) => {
         await backend.edits.setSmartRule(editing.id, rule);
         if (name !== editing.name) await backend.edits.renamePlaylist(editing.id, name);
         return `Saved ${name}.`;
       });
     },
-    [smartEditor, write],
+    [smartEditor, write, writeNow, tree],
   );
 
   // Add Artwork on a playlist: pick a picture, file it with the playlist.
@@ -1847,23 +2010,6 @@ function AppBody() {
     },
     [tree, write, refuse, t, viewPrefs.locale, readOnly, explainEditLock],
   );
-  // Playlist › Sort Items (0x500d) from a key or the menu bar: the folder
-  // selected in the tree, as rekordbox's command acts on the tree's
-  // selection.
-  // rekordbox runs the menu-bar and key command through the same handler as
-  // the tree's menu (`TreeViewer::performCommand` @0x10157f264 ->
-  // `treeMessageSortItem`), so it refuses over a searched tree as well.
-  const treeSearching = useRef(false);
-  const setTreeSearching = useCallback((searching: boolean) => { treeSearching.current = searching; }, []);
-  useCommands({
-    sortItems: () => {
-      const node = selectedNode;
-      if (node?.kind !== "folder" && node?.kind !== "collection") return false;
-      sortItems(node, treeSearching.current);
-      return true;
-    },
-  });
-
   // Add To Shortcut: the rail takes the playlist as a button of its own.
   // rekordbox 7.2.11 takes the same playlist twice; a second button that
   // opens the same thing is nothing to a user, so this keeps one.
@@ -1898,8 +2044,45 @@ function AppBody() {
     [tree],
   );
 
+  const headingDeletionRefusal = useEventCallback(() => readOnly ? refusal(advancedPrefs.protectLibrary) : null);
   const deleteNode = useCallback(
     (node: TreeNode) => {
+      if (node.kind === "collection") {
+        if (readOnly) { explainEditLock(); return; }
+        const { context, epoch } = playlistTree;
+        const changed = t("The library changed. Try this edit again.");
+        if (context === null || epoch !== libraryReadyEpoch.current || !tree.includes(node)) { refuse(changed); return; }
+        const roots = childrenOf(tree, TREE_ROOT);
+        if (roots.length === 0) return;
+        const requireOwner = () => {
+          if (epoch !== libraryReadyEpoch.current) throw new Error(changed);
+        };
+        const expected = roots.flatMap(root => [...subtreeIds(tree, root)]);
+        void (async () => {
+          const backend = await getBackend();
+          requireOwner();
+          if (await backend.edits.playlistDeletionContext() !== context) throw new Error(changed);
+          requireOwner();
+          return confirmRemoval(t("Delete all local playlists and folders? Tracks and their files will remain in the Collection."));
+        })().then((confirmed) => {
+            if (!confirmed) return;
+            requireOwner();
+            const blocked = headingDeletionRefusal();
+            if (blocked) { refuse(blocked); return; }
+            write(async backend => {
+              requireOwner();
+              const blocked = headingDeletionRefusal();
+              if (blocked) throw new Error(blocked);
+              const history = await backend.edits.deletePlaylistChildren(roots.map(root => root.id), expected, context);
+              if (epoch === libraryReadyEpoch.current) {
+                setEditHistory(history);
+                setLibraryEditHistory(history.undoLabel, history.redoLabel);
+              }
+              return t("Deleted local playlists and folders.");
+            });
+          }).catch(error => refuse(error instanceof Error ? error.message : "That could not be saved."));
+        return;
+      }
       write(async (backend) => {
         const history = await backend.edits.deletePlaylist(node.id);
         setEditHistory(history);
@@ -1908,7 +2091,7 @@ function AppBody() {
         return `Deleted ${node.name}.`;
       });
     },
-    [write, selectedNode],
+    [write, selectedNode, tree, playlistTree, readOnly, explainEditLock, confirmRemoval, t, refuse, headingDeletionRefusal],
   );
 
   const runLibraryHistory = useCallback(
@@ -1981,20 +2164,20 @@ function AppBody() {
   // Asked first, as rekordbox asks (its history wording). One Undo entry
   // for the whole selection; play counts stay as they are (#508).
   const removeTracksFromHistory = useCallback(
-    async (history: string, ids: readonly string[]): Promise<boolean> => {
+    async (history: string, ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      if (!(await confirmRemoval(t("Are you sure you want to remove the selected tracks?")))) return false;
+      if (!(await confirmListRemoval(t("Are you sure you want to remove the selected tracks?"), immediate))) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeFromHistory(history, [...ids]);
         return `Removed ${ids.length} play${ids.length === 1 ? "" : "s"} from the history.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
   const removeFromHistory = useCallback(
-    (ids: readonly string[]): Promise<boolean> => {
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> => {
       if (spec.source.kind !== "history") return Promise.resolve(false);
-      return removeTracksFromHistory(spec.source.id, ids);
+      return removeTracksFromHistory(spec.source.id, ids, immediate);
     },
     [removeTracksFromHistory, spec.source],
   );
@@ -2053,7 +2236,7 @@ function AppBody() {
               update({ done: count });
             });
           } finally {
-            if (removed > 0) setTree(withSources(await backend.playlistTree()));
+            if (removed > 0) await refreshPlaylistTree(backend);
           }
           const noun = `${removed} track${removed === 1 ? "" : "s"}`;
           report(removed < ids.length ? `Stopped: removed ${noun} from the collection.` : `Removed ${noun} from the collection.`);
@@ -2061,7 +2244,7 @@ function AppBody() {
       });
       return true;
     },
-    [jobs, report, t],
+    [jobs, report, t, refreshPlaylistTree],
   );
 
   // A missing track's menu [OBS rekordbox 7.2.14, issue #201]. Auto
@@ -2209,18 +2392,18 @@ function AppBody() {
   // Asked first, as rekordbox asks. One Undo entry for the whole selection
   // (#508).
   const removeFromTagList = useCallback(
-    async (ids: readonly string[]): Promise<boolean> => {
+    async (ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      const sure = await confirmRemoval(t(
+      const sure = await confirmListRemoval(t(
         "Are you sure you want to remove the selected track(s) from the Tag List?\nTrack(s) will be removed from the Tag Lists of all synced devices.",
-      ));
+      ), immediate);
       if (!sure) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeFromTagList([...ids]);
         return `Removed ${ids.length} track${ids.length === 1 ? "" : "s"} from the Tag List.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
 
   // Export Track: onto a connected stick, in no playlist.
@@ -2296,23 +2479,23 @@ function AppBody() {
 
   // Asked first, as rekordbox asks, though Edit › Undo can bring them back.
   const removeTracksFromPlaylist = useCallback(
-    async (playlist: string, ids: readonly string[]): Promise<boolean> => {
+    async (playlist: string, ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      const sure = await confirmRemoval(t(
+      const sure = await confirmListRemoval(t(
         "Are you sure you want to remove the selected track(s) from the playlist?\nTrack(s) will be removed from the playlists of all synced devices.",
-      ));
+      ), immediate);
       if (!sure) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeTracksFromPlaylist(playlist, [...ids]);
         return `Removed ${ids.length} track${ids.length === 1 ? "" : "s"}.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
   const removeFromPlaylist = useCallback(
-    (ids: readonly string[]): Promise<boolean> => {
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> => {
       if (spec.source.kind !== "playlist") return Promise.resolve(false);
-      return removeTracksFromPlaylist(spec.source.id, ids);
+      return removeTracksFromPlaylist(spec.source.id, ids, immediate);
     },
     [removeTracksFromPlaylist, spec.source],
   );
@@ -2427,7 +2610,7 @@ function AppBody() {
         const already = imported.existing.length > 0 ? `; ${imported.existing.length} already in the library` : "";
         noteSkips(imported.skipped);
         report(`Imported ${imported.imported} of ${total} files${skippedTail(imported.skipped)}${already}.`);
-        setTree(await backend.playlistTree());
+        await refreshPlaylistTree(backend);
         // Auto Analysis in Preferences: what just landed goes straight into
         // the queue, as rekordbox does unless told not to.
         if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
@@ -2435,7 +2618,7 @@ function AppBody() {
         refuse(e instanceof Error ? e.message : "Those files could not be imported.");
       }
     },
-    [report, refuse, analysisPrefs.auto, analysis, noteSkips],
+    [report, refuse, analysisPrefs.auto, analysis, noteSkips, refreshPlaylistTree],
   );
 
   const importFromMenu = useCallback(
@@ -2448,15 +2631,14 @@ function AppBody() {
     [runImport],
   );
 
-  // File > Import rekordbox xml / iTunes Library, loaded on demand to keep
-  // the first paint small.
+  // File > Import rekordbox xml / iTunes Library. The small import helpers
+  // share the already lazy main window chunk to avoid separate wrappers.
   const importXmlFromMenu = useCallback(async (source: "rekordbox" | "itunes" = "rekordbox") => {
-    const { importCollection } = await import("@/lib/xmlImport");
     await importCollection(source, t, setNote, async (backend, imported) => {
-      setTree(await backend.playlistTree());
+      await refreshPlaylistTree(backend);
       if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
     });
-  }, [t, analysisPrefs.auto, analysis]);
+  }, [t, analysisPrefs.auto, analysis, refreshPlaylistTree]);
 
   const exportXmlFromMenu = useCallback(async () => {
     report("Choosing where to write the XML…");
@@ -2532,12 +2714,11 @@ function AppBody() {
     }
     if (outcome.action === "bar-command" && outcome.item) {
       // Track and Playlist items use the same command as their other entry
-      // points. Sort Items is owned by App and has no browser-side scope.
+      // points, scoped to the tree or list on the focused browser side.
       const analyze = outcome.item.action === "analyseSelection";
       if (analyze && analysisDialogOpen()) return;
       if ((analyze || outcome.item.browserSide !== undefined) && !menuBarEnabled({ ...menuState, has: hasCommand })[outcome.item.id]) return;
-      runCommand(outcome.item.action, outcome.item.scope === "global"
-        ? undefined : { scope: outcome.item.browserSide ?? menuBarSide(menuState.focus), ...(outcome.item.target === undefined ? {} : { target: outcome.item.target }) });
+      runCommand(outcome.item.action, { scope: outcome.item.browserSide ?? menuBarSide(menuState.focus), ...(outcome.item.target === undefined ? {} : { target: outcome.item.target }) });
       return;
     }
     if (outcome.action === "sub") {
@@ -2554,18 +2735,22 @@ function AppBody() {
       return;
     }
     if (outcome.action.startsWith("layout-")) {
-      setLayout(asLayout(outcome.action.slice("layout-".length)));
+      changeLayout(asLayout(outcome.action.slice("layout-".length)));
       return;
     }
     if (outcome.action === "missing") {
       void showMissingFiles().catch(() => {});
       return;
     }
+    if (outcome.action === "duplicates") {
+      setDuplicatesOpen(true);
+      return;
+    }
     openPreferences("view");
   }, [
     readOnly, advancedPrefs.protectLibrary, importFromMenu, importFolderFromMenu, importXmlFromMenu, exportXmlFromMenu, refuse,
     openPreferences, checkForUpdates, prefs, viewPrefs.tempoSlider, openReport,
-    editHistory, runLibraryHistory, showMissingFiles, analysisDialogOpen,
+    editHistory, runLibraryHistory, showMissingFiles, analysisDialogOpen, changeLayout,
   ]);
 
   // The Track and Playlist menus' greyed items, worked out from the focus
@@ -2611,15 +2796,22 @@ function AppBody() {
     };
   }, []);
 
-  // Native menu clicks.
+  // Native menu clicks. Subscribe once with a stable callback: re-subscribing
+  // whenever runMenu changed (every edit-history update) left a gap between
+  // unsubscribing and the async resubscribe in which a click was dropped.
+  const onMenuItem = useEventCallback(runMenu);
   useEffect(() => {
     let stop: (() => void) | undefined;
+    let cancelled = false;
     void (async () => {
       const backend = await getBackend();
-      stop = backend.onMenu(runMenu);
+      if (!cancelled) stop = backend.onMenu(onMenuItem);
     })();
-    return () => stop?.();
-  }, [runMenu]);
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, [onMenuItem]);
 
   // The keyboard: the shell's own shortcuts, and the menu accelerators the
   // webview keeps from the native menu on Windows.
@@ -2650,6 +2842,11 @@ function AppBody() {
       if (changed) master.setLevel(next.gain);
       return true;
     },
+    // The zoom cluster's buttons, for every deck on screen: none when the
+    // layout is the full browser, which has no waveform to zoom.
+    zoomIn: () => { if (deckCount(layout) === 0) return false; zoomBoth(-1); return true; },
+    zoomOut: () => { if (deckCount(layout) === 0) return false; zoomBoth(1); return true; },
+    zoomReset: () => { if (deckCount(layout) === 0) return false; resetZoom(); return true; },
     focusSearch: () => {
       searchRef.current?.focus();
       searchRef.current?.select();
@@ -2667,7 +2864,7 @@ function AppBody() {
     const onKeyDown = (event: KeyboardEvent) => {
       // The native menu's accelerators, on the platforms where a keystroke
       // in the webview never reaches them (see `menuAccelerator`).
-      const item = menuAccelerator(event, platform, performance1);
+      const item = menuAccelerator(event, platform, releasedMenus);
       if (item !== null) {
         // Let the webview keep its own text history for keyboard commands.
         if ((item === "undo" || item === "redo") && isTyping(event.target as HTMLElement | null)) return;
@@ -2698,7 +2895,7 @@ function AppBody() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [platform, runMenu, keyOverrides, performance1]);
+  }, [platform, runMenu, keyOverrides, releasedMenus]);
 
   // The Preferences window asking for what only this window holds.
   useEffect(() => {
@@ -2713,6 +2910,7 @@ function AppBody() {
           setTreeWidth(clampWidth(305, bounds()));
           setSubWidth(DEFAULT_SUB_WIDTH);
           setSubTreeWidth(DEFAULT_SUB_TREE_WIDTH);
+          setSubHeight(DEFAULT_SUB_HEIGHT);
           setInfoWidth(null);
         }
       });
@@ -2837,7 +3035,7 @@ function AppBody() {
   // A lazy row was opened: a stick reads its libraries, a folder on disk
   // its subfolders.
   const expandNode = useCallback(
-    (node: TreeNode) => (node.kind === "device" ? deviceLibraries.expand(node) : explorer.expand(node)),
+    (node: TreeNode, openedByUser?: boolean) => (node.kind === "device" ? deviceLibraries.expand(node, openedByUser) : explorer.expand(node)),
     [deviceLibraries, explorer],
   );
 
@@ -2862,7 +3060,7 @@ function AppBody() {
     },
     [deviceLibraries, deviceBusy, report, refuse, t],
   );
-  const addDraggedToDevice = useCallback((node: TreeNode) => {
+  const addDraggedToDevice = useEventCallback((node: TreeNode) => {
     const drag = draggedTracks;
     setDraggedTracks(null);
     const ref = parseDeviceNodeId(node.id);
@@ -2876,7 +3074,7 @@ function AppBody() {
       try {
         const backend = await getBackend();
         if (drag.sourceKind === "folder" && drag.ids.some((id) => id.startsWith("file:"))) {
-          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, [...drag.ids], xdjR1Support);
+          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, drag.ids, { xdjR1Support, keyDisplay: viewPrefs.keyDisplay });
           if (result.changed > 0) report(t("Added to {name}.", { name: node.name }));
           await deviceLibraries.refresh(ref.path);
           setDevices(await backend.listDevices());
@@ -2906,7 +3104,7 @@ function AppBody() {
         setSyncing(false);
       }
     })();
-  }, [draggedTracks, deviceBusy, stickDefaults, compatibilityFormat, xdjR1Support, askDuplicates, deviceLibraries, report, refuse, t]);
+  });
   const createOnDevice = useCallback(
     (parent: TreeNode, folder: boolean) => {
       const at = deviceParentFor(parent);
@@ -2963,27 +3161,38 @@ function AppBody() {
   // buttonClicked` @0x1001d802c]: the plan is asked again for that folder's
   // free space, and OK copies there.
   const [copyPrompt, setCopyPrompt] = useState<{
+    id: number;
     plan: DevicePlaylistImportPlan;
-    /** The folder picked with Change…, or null for the default. */
-    chosen: string | null;
-    ref: { path: string; format: DeviceFormat; id: string };
+    choose: (signal: AbortSignal) => Promise<{ plan: DevicePlaylistImportPlan; destination: string } | null>;
     settle: (destination: string | null | false) => void;
   } | null>(null);
+  const askImportActive = useRef(false);
+  const copyPromptId = useRef(0);
   const importFromDevice = useCallback(
     (node: TreeNode) => {
       const ref = parseDeviceNodeId(node.id);
       if (!ref) return;
+      const preference = advancedPrefs.deviceImportMissing;
+      const ask = preference === "ask";
+      // The first plan can be pending before a dialog blocks another click.
+      if (ask && askImportActive.current) return;
+      if (ask) askImportActive.current = true;
       void (async () => {
-        const backend = await getBackend();
         try {
-          const preference = advancedPrefs.deviceImportMissing;
-          const missing: DeviceImportMissing = preference === "ask" ? "copy" : preference;
+          const backend = await getBackend();
+          const missing: DeviceImportMissing = ask ? "copy" : preference;
           let destination: string | null = null;
-          if (preference === "ask") {
+          if (ask) {
             const plan = await backend.devicePlaylistImportPlan(ref.path, ref.format, ref.id);
             if (plan.files > 0) {
-              const answer = await new Promise<string | null | false>((settle) =>
-                setCopyPrompt({ plan, chosen: null, ref: { path: ref.path, format: ref.format, id: ref.id }, settle }));
+              const choose = async (signal: AbortSignal) => {
+                const picked = await backend.pickFolder(t("Music file copy destination:"));
+                if (!picked || signal.aborted) return null;
+                const plan = await backend.devicePlaylistImportPlan(ref.path, ref.format, ref.id, picked);
+                return { plan, destination: picked };
+              };
+              const id = ++copyPromptId.current;
+              const answer = await new Promise<string | null | false>((settle) => setCopyPrompt({ id, plan, choose, settle }));
               setCopyPrompt(null);
               if (answer === false) return;
               destination = answer;
@@ -3013,14 +3222,21 @@ function AppBody() {
             said.push(result.copied === 1
               ? t("Copied {count} music file to PioneerDJ/Imported from Device.", { count: result.copied })
               : t("Copied {count} music files to PioneerDJ/Imported from Device.", { count: result.copied }));
-          } else if (result.missing > 0) {
+          } else if (missing === "matched" && result.missing > 0) {
             said.push(result.missing === 1
               ? t("{count} track is not in the collection and was left out.", { count: result.missing })
               : t("{count} tracks are not in the collection and were left out.", { count: result.missing }));
           }
+          if (result.analysisFailed > 0) {
+            said.push(result.analysisFailed === 1
+              ? t("Could not import analysis for {count} track.", { count: result.analysisFailed })
+              : t("Could not import analysis for {count} tracks.", { count: result.analysisFailed }));
+          }
           await afterWrite(said.join(" "));
         } catch (e) {
           refuse(e instanceof Error ? t(e.message) : t("The playlist could not be imported."));
+        } finally {
+          if (ask) askImportActive.current = false;
         }
       })();
     },
@@ -3191,8 +3407,10 @@ function AppBody() {
       const backend = await getBackend();
       report(`Choosing where to write ${node.name}…`);
       try {
-        const written = await backend.exportPlaylistFile(node.id, node.name, format);
-        if (written === null) {
+        const written = await backend.exportPlaylistFile(node.id, node.name, format, node.kind);
+        // Cancelled, or an empty list as M3U8: rekordbox writes no file for
+        // zero rows [OBS static: `savePlaylistAsText` @0x1003144ec] and says nothing.
+        if (written === null || (format === "m3u8" && written === 0)) {
           setNote(null);
           return;
         }
@@ -3211,9 +3429,16 @@ function AppBody() {
       refuse(t("That device is no longer connected."));
       return;
     }
+    // The Playlists heading exports each top-level playlist and folder in
+    // turn, through the same path as Export Folder; a failure stops the rest.
+    const ids = node.kind === "collection"
+      ? childrenOf(tree, TREE_ROOT).filter((n) => n.kind === "playlist" || n.kind === "smartPlaylist" || n.kind === "folder").map((n) => n.id)
+      : [isHistorySession(tree, node) ? `${HISTORY_EXPORT_PREFIX}${node.id}` : node.id];
     // Said in the note already; nothing else to do with it here.
-    void writeToDevice(node.id, device, { retainFailure: true }).catch(() => undefined);
-  }, [devices, refuse, t, writeToDevice]);
+    void (async () => {
+      for (const id of ids) await writeToDevice(id, device, { retainFailure: true });
+    })().catch(() => undefined);
+  }, [devices, refuse, t, tree, writeToDevice]);
 
   // The top of the current view, kept only to write the next start's opening
   // screen. The library itself still lives entirely in Rust.
@@ -3258,8 +3483,12 @@ function AppBody() {
       rows: screen.rows.slice(0, SEEDED_ROWS),
       count: screen.count,
       layout,
+      subLayout,
+      paletteOpen,
+      palette,
       subWidth,
       subTreeWidth,
+      subHeight,
       infoWidth,
       trafficLight,
       artworkMode: savedArtworkMode,
@@ -3267,7 +3496,7 @@ function AppBody() {
       jumpSize,
       dualControl: dual,
     });
-  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subWidth, subTreeWidth, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
+  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subLayout, paletteOpen, palette, subWidth, subTreeWidth, subHeight, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
 
   // The last screen, handed to the table until the backend answers. Dropped as
   // soon as the library is up, so a stale row cannot outlive its replacement —
@@ -3311,6 +3540,7 @@ function AppBody() {
     onExport: exportPlaylist, exportDevices: menuDevices, onExportFile: exportPlaylistFile, onCreatePlaylist: createPlaylistIn,
     onCreateFolder: createFolderIn, onDeleteNode: deleteNode, onRenameNode: renameNode,
     onMoveNode: readOnly ? undefined : moveNode, onExpand: expandNode,
+    deviceLibraryErrors: deviceLibraries.errors,
     showCounts: viewPrefs.playlistCounts, onOpenSync: openSyncManager,
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
     onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
@@ -3320,7 +3550,7 @@ function AppBody() {
     ejectingDeviceId, deviceBusy: syncing || exportRunning || ejectingDeviceId !== null, readOnly,
   }), [
     draggedTracks, addDraggedTo, addDraggedToDevice, exportDraggedTo, readOnly, canDropCollectionFiles, importDroppedFilesTo, importExplorerFolder, exportPlaylist, menuDevices, exportPlaylistFile,
-    createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode,
+    createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode, deviceLibraries.errors,
     viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist,
     addPlaylistArtwork, addToShortcut, sortItems, createOnDevice, renameOnDevice, deleteOnDevice,
     importFromDevice, ejectDevice, ejectingDeviceId, syncing,
@@ -3329,7 +3559,7 @@ function AppBody() {
   const subList = useMemo(() => ({
     loadedTracks, onDragTracks: receiveTrackDrag, onDragError: refuse, players: deckCount(layout), onLoadTrack: loadTrack,
     onShowInformation: showInformation, onShowInFinder: revealTrack, onRate: rateTrack,
-    onComment: commentTrack, onEditColor: editTrackColor, onResetPlayCount: resetPlayCount, onConvertMemoryCues: convertMemoryCues,
+    onComment: commentTrack, onEditColor: editTrackColor, onRenameColors: renameColors, onResetPlayCount: resetPlayCount, onConvertMemoryCues: convertMemoryCues,
     onRemoveFromCollection: removeFromCollection, onImportToCollection: importToCollection,
     onAutoRelocate: autoRelocate, onRelocate: relocate,
     onAnalysisLock: analysisLock, onAddToPlaylist: addToPlaylist, onAddToTagList: addToTagList,
@@ -3342,7 +3572,7 @@ function AppBody() {
     onRemoveTracksFromHistory: removeTracksFromHistory, onReorderPlaylist: reorderPlaylist,
     onDropFilesIntoPlaylist: importDroppedFilesTo, onAnalyseTracks: analyseTracks,
   }), [
-    loadedTracks, receiveTrackDrag, layout, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, editTrackColor, resetPlayCount,
+    loadedTracks, receiveTrackDrag, layout, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, editTrackColor, renameColors, resetPlayCount,
     convertMemoryCues, removeFromCollection, importToCollection, autoRelocate, relocate, analysisLock, addToPlaylist,
     addToTagList, removeFromTagList, reloadTag, exportTrackTo, menuPlaylists, menuDevices,
     editTrackField, readOnly, explainEditLock, pendingEdits, draggedTracks, addDraggedTo,
@@ -3382,7 +3612,7 @@ function AppBody() {
         clock={clock}
         onOpenSettings={openViewSettings}
         layout={layout}
-        onLayoutChange={setLayout}
+        onLayoutChange={changeLayout}
       />
       {/* Full Browser draws no deck at all, and no gutter under one. */}
       {deckCount(layout) > 0 ? (
@@ -3417,7 +3647,7 @@ function AppBody() {
           {/* Only with two decks. The one-player layout has no mixer and no
               crossfader, which is what rekordbox does — and what keeps a deck
               nobody has touched a fader for playing at the level of its file. */}
-          {deckCount(layout) > 1 ? <MixerStrip /> : null}
+          {deckCount(layout) > 1 ? <MixerStrip onOffAirChange={setOffAir} onTrimMute={reportTrimMute} /> : null}
           <Player
             track={playerTrack}
             loadIntent={loadIntents.a}
@@ -3449,7 +3679,8 @@ function AppBody() {
             synced={isFollowing(sync, "a")}
             syncOn={sync.on.a}
             onLoadedTrack={reportLoaded.a}
-            onStartPlaying={startedPlaying.a}
+            onStartPlaying={twoDecks ? undefined : startedPlayingA}
+            onMasterPlayback={twoDecks ? setMasterPlaybackA : undefined}
             onSyncToggle={deckCount(layout) > 1 ? toggleSync.a : undefined}
             leaderBpmX100={syncMaster === "a" ? null : leaderBpmX100}
             onPlayingBpm={reportPlayingBpm.a}
@@ -3491,7 +3722,7 @@ function AppBody() {
               synced={isFollowing(sync, "b")}
               syncOn={sync.on.b}
               onLoadedTrack={reportLoaded.b}
-              onStartPlaying={startedPlaying.b}
+              onMasterPlayback={setMasterPlaybackB}
               onSyncToggle={toggleSync.b}
               leaderBpmX100={syncMaster === "b" ? null : leaderBpmX100}
               onPlayingBpm={reportPlayingBpm.b}
@@ -3522,9 +3753,12 @@ function AppBody() {
         data-info={infoOpen || myTagOpen ? "" : undefined}
         data-mytag={myTagOpen ? "" : undefined}
         data-sub={subOpen ? "" : undefined}
+        data-sub-below={subOpen && subBelow ? "" : undefined}
+        data-palette={paletteOpen ? "" : undefined}
       >
         <TreeView
           nodes={treeNodes}
+          deviceLibraryErrors={deviceLibraries.errors}
           selectedId={selectedNode?.id ?? null}
           onSelect={setSelectedNode}
           dragging={draggedTracks !== null}
@@ -3554,7 +3788,6 @@ function AppBody() {
           onAddArtwork={addPlaylistArtwork}
           onAddToShortcut={addToShortcut}
           onSortItems={sortItems}
-          onSearchingChange={setTreeSearching}
           railShortcuts={railShortcuts}
           onOpenShortcut={openShortcut}
           onDeleteShortcut={deleteShortcut}
@@ -3639,6 +3872,7 @@ function AppBody() {
           onRate={rateTrack}
           onComment={commentTrack}
           onEditColor={editTrackColor}
+          onRenameColors={renameColors}
           // The sub-browser's list is left out on purpose: it has a source and
           // a sort of its own, which this gate does not describe.
           onReorder={canReorder ? reorderPlaylistTracks : undefined}
@@ -3678,6 +3912,9 @@ function AppBody() {
             libraryGeneration={libraryGeneration}
             width={subWidth}
             treeWidth={subTreeWidth}
+            layout={subLayout}
+            height={subHeight}
+            onHeightChange={setSubHeight}
             onWidthChange={setSubWidth}
             onTreeWidthChange={setSubTreeWidth}
             // Its tree and list take part in everything the main pair does:
@@ -3689,8 +3926,21 @@ function AppBody() {
             onArtworkMode={setSubArtworkMode}
           />
         ) : null}
+        {paletteOpen ? (
+          <PlaylistPalette
+            nodes={treeNodes}
+            libraryGeneration={libraryGeneration}
+            state={palette}
+            list={subList}
+            row={paletteRow}
+            onAssign={assignPalette}
+            onClear={clearPalette}
+            onToggleList={togglePaletteList}
+            onBank={switchPaletteBank}
+          />
+        ) : null}
         {infoOpen ? (
-          <InfoSlot width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
+          <InfoSlot className={spanRows ? styles.belowSpan : undefined} width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
           <Suspense fallback={null}><InfoPanel
             // The browser's selection, as rekordbox's Information Window
             // follows it; the deck's track only when nothing is selected —
@@ -3712,8 +3962,10 @@ function AppBody() {
         ) : null}
         {myTagOpen ? (
           <MyTagPanel
+            className={spanRows ? styles.belowSpan : undefined}
             selection={infoSelection}
             readOnly={readOnly}
+            libraryReady={sessionReady}
             libraryGeneration={libraryGeneration}
             onEdit={runEdit}
           />
@@ -3726,7 +3978,12 @@ function AppBody() {
           onToggleInfo={() => { setInfoOpen((open) => !open); setMyTagOpen(false); }}
           subOpen={subOpen}
           onToggleSub={() => setSubOpen((open) => !open)}
+          subBelow={subBelow}
+          onToggleSubBelow={toggleSubBelow}
+          paletteOpen={paletteOpen}
+          onTogglePalette={() => setPaletteOpen((open) => !open)}
         />
+
       </div>
       <Suspense fallback={null}>
       {updater.open ? (
@@ -3745,23 +4002,9 @@ function AppBody() {
       {skipNotice ? <ImportSkipsDialog skipped={skipNotice} onClose={() => setSkipNotice(null)} /> : null}
       {folderClashPrompt ? <FolderClashDialog name={folderClashPrompt.name} onAnswer={folderClashPrompt.settle} /> : null}
       {copyPrompt ? (
-        <DeviceImportCopyDialog
-          plan={copyPrompt.plan}
-          onAnswer={(copy) => copyPrompt.settle(copy ? copyPrompt.chosen : false)}
-          onChange={() => {
-            void (async () => {
-              const backend = await getBackend();
-              const picked = await backend.pickFolder(t("Music file copy destination:"));
-              if (!picked) return;
-              try {
-                const { path, format, id } = copyPrompt.ref;
-                const plan = await backend.devicePlaylistImportPlan(path, format, id, picked);
-                setCopyPrompt((open) => (open === null ? open : { ...open, plan, chosen: picked }));
-              } catch (e) {
-                refuse(e instanceof Error ? t(e.message) : t("That folder could not be found."));
-              }
-            })();
-          }}
+        <DeviceImportCopyDialog key={copyPrompt.id} plan={copyPrompt.plan}
+          onChange={copyPrompt.choose} onAnswer={copyPrompt.settle}
+          onError={(error) => refuse(error instanceof Error ? t(error.message) : t("That folder could not be found."))}
         />
       ) : null}
       {missingLibrary !== null ? (
@@ -3784,6 +4027,14 @@ function AppBody() {
           onFailed={refuse}
           onClose={closeMissingFiles}
           onReady={missingFilesReady}
+        /></Suspense>
+      ) : null}
+      {duplicatesOpen ? (
+        <Suspense fallback={null}><DuplicatedFileManager
+          readOnly={readOnly}
+          onWrote={(said) => { void afterWrite(said); }}
+          onFailed={refuse}
+          onClose={() => setDuplicatesOpen(false)}
         /></Suspense>
       ) : null}
       {analysisSelection !== null ? (

@@ -39,7 +39,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -336,8 +337,9 @@ const IN_COLLECTION_LISTED: usize = 1000;
 
 /// How many directory entries one run looks at in all, so a search folder
 /// that is the root of a large disk ends rather than runs for an hour.
-/// [ASSUME] rekordbox has no bound, only its progress window's Cancel; rbx's
-/// search has no Cancel, so it has this instead.
+/// [OBS rekordbox 7.2.19 static] rekordbox has no bound, only its progress
+/// window's Cancel; rbx has both, this bound being a deliberate difference
+/// (#454). [`Walks::with_cancel`] is the Cancel.
 const MAX_ENTRIES: usize = 2_000_000;
 
 /// The search folders, each walked once, on first use, and kept for the run.
@@ -354,6 +356,7 @@ const MAX_ENTRIES: usize = 2_000_000;
 pub struct Walks {
     walked: HashMap<PathBuf, HashMap<String, PathBuf>>,
     budget: usize,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Walks {
@@ -362,13 +365,37 @@ impl Walks {
     }
 
     fn with_budget(budget: usize) -> Self {
-        Self { walked: HashMap::new(), budget }
+        Self { walked: HashMap::new(), budget, cancel: Arc::default() }
+    }
+
+    /// Ends the search when `cancel` is set, as the Cancel button of
+    /// rekordbox's "Searching..." window does: the folder being walked stops
+    /// at its next entry and no further name is looked up.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Whether the search has been cancelled.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     /// The first file called `name` under `folder`, in the iterator's order.
     pub fn find(&mut self, folder: &Path, name: &str) -> Option<PathBuf> {
+        self.find_with_entry(folder, name, || {})
+    }
+
+    fn find_with_entry(&mut self, folder: &Path, name: &str, on_entry: impl FnMut()) -> Option<PathBuf> {
+        if self.cancelled() {
+            return None;
+        }
         if !self.walked.contains_key(folder) {
-            let found = walk(folder, &mut self.budget);
+            let found = walk(folder, &mut self.budget, &self.cancel, on_entry);
+            // A walk cut short by Cancel is not a complete answer.
+            if self.cancelled() {
+                return None;
+            }
             self.walked.insert(folder.to_path_buf(), found);
         }
         self.walked.get(folder).and_then(|found| found.get(name)).cloned()
@@ -384,7 +411,7 @@ impl Default for Walks {
 /// Every file under `folder`, by name, the first met in a depth-first walk
 /// winning. A link to a folder is followed once: a link back up the tree
 /// would otherwise be walked forever.
-fn walk(folder: &Path, budget: &mut usize) -> HashMap<String, PathBuf> {
+fn walk(folder: &Path, budget: &mut usize, cancel: &AtomicBool, mut on_entry: impl FnMut()) -> HashMap<String, PathBuf> {
     use std::collections::HashSet;
     let mut found: HashMap<String, PathBuf> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
@@ -396,7 +423,8 @@ fn walk(folder: &Path, budget: &mut usize) -> HashMap<String, PathBuf> {
             continue;
         };
         let Ok(entry) = entry else { continue };
-        if *budget == 0 {
+        on_entry();
+        if *budget == 0 || cancel.load(Ordering::Relaxed) {
             break;
         }
         *budget -= 1;
@@ -455,16 +483,36 @@ fn first_visit(_meta: &std::fs::Metadata, _seen: &mut std::collections::HashSet<
 /// `apfs` or `hfs`; then resolves `/.vol/<NSFileSystemNumber>/<id>`.
 /// `$_0` @0x1012a9bac..0x1012a9c78 then refuses an answer still under
 /// `/.vol/` or containing `/.Trash/`, or without a playable extension
-/// (`hasFileExtension`). [UNKNOWN] what rekordbox for Windows does with the
-/// id; rbx looks it up on macOS only.
+/// (`hasFileExtension`).
+///
+/// [OBS rekordbox 7.2.14 Windows, static, issue #201] The step exists there
+/// too, with the NTFS file index in place of the inode: the function at
+/// 0x141d1e720 opens the drive of the old path, calls `OpenFileById`
+/// (`FileIdType`) and reads `GetFileInformationByHandleEx(FileNameInfo)`; its
+/// caller at 0x1419385a0 refuses `/$Recycle.Bin/` where macOS refuses
+/// `/.Trash/`. See [`refused_by_id`] and `volfs::path_of`. Whether a file
+/// moved and renamed on a real NTFS volume is found this way is not observed
+/// here (native Windows acceptance outstanding).
 fn by_file_id(old: &str, file_id: u64, playable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let found = volfs::path_of(Path::new(old), file_id)?;
-    let text = found.to_string_lossy();
-    if text.starts_with("/.vol/") || text.contains("/.Trash/") {
+    if refused_by_id(&found.to_string_lossy()) {
         return None;
     }
     // perf-ok: one `stat`, under `blocking`.
     (playable(&found) && found.is_file()).then_some(found)
+}
+
+/// Whether an id lookup's answer is one rekordbox throws away: still under
+/// volfs' `/.vol/`, or in the macOS trash or the Windows recycle bin
+/// (`/.Trash/`, `/$Recycle.Bin/`).
+///
+/// [ASSUME] the Windows check is case-insensitive and sees `\` as `/`, as
+/// NTFS does; the bin's folder is always spelled `$Recycle.Bin`.
+fn refused_by_id(found: &str) -> bool {
+    if found.starts_with("/.vol/") || found.contains("/.Trash/") {
+        return true;
+    }
+    found.replace('\\', "/").to_lowercase().contains("/$recycle.bin/")
 }
 
 /// Whether a file found by its id may be taken: its extension is one
@@ -547,7 +595,128 @@ mod volfs {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The path a Windows `FILE_NAME_INFO` buffer names on `drive`.
+///
+/// `GetFileInformationByHandleEx(FileNameInfo)` fills a `u32` byte length and
+/// then that many bytes of UTF-16 holding the name from the volume root, with
+/// a leading `\\` and no drive letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_name_info_path(drive: char, buf: &[u8]) -> Option<PathBuf> {
+    let len = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let bytes = buf.get(4..4usize.checked_add(len)?)?;
+    if len == 0 || len % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+    let name = String::from_utf16(&units).ok()?;
+    name.starts_with('\\').then(|| PathBuf::from(format!("{drive}:{name}")))
+}
+
+/// The root directory of `drive` (`X:\`), the hint handle `OpenFileById`
+/// needs.
+///
+/// Never the `\\.\X:` volume device: opening that with read-data access is
+/// denied to a user who is not an administrator.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_volume_root(drive: char) -> String {
+    format!("{}:\\", drive.to_ascii_uppercase())
+}
+
+/// The drive letter of a stored path, as rekordbox takes it: the text before
+/// the first `:` (`0x141938624`), which must be one ASCII letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_drive_of(old: &str) -> Option<char> {
+    let (drive, _) = old.split_once(':')?;
+    let mut chars = drive.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    chars.next().is_none().then(|| letter.to_ascii_uppercase())
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "OpenFileById and GetFileInformationByHandleEx are only reachable through windows-sys; the handles are owned by Files and the buffer is sized for the call"
+)]
+mod volfs {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdType, FileNameInfo, GetFileInformationByHandleEx, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    /// `FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA | SYNCHRONIZE | READ_CONTROL`,
+    /// the access 0x120089 rekordbox asks for.
+    const ACCESS: u32 = 0x0012_0089;
+
+    /// `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, all the hint handle is used for.
+    const HINT_ACCESS: u32 = 0x0010_0080;
+
+    /// [OBS rekordbox 7.2.14 Windows, static] nothing for id 0; opens the
+    /// drive of the old path (`CreateFileW`, `OPEN_EXISTING`,
+    /// `FILE_FLAG_BACKUP_SEMANTICS`), `OpenFileById` with the id as a
+    /// `FileIdType` descriptor, then `FileNameInfo` into a 1024-byte buffer.
+    /// [ASSUME] the drive is opened as its root directory `X:\`, not the
+    /// `\\.\X:` volume device: rekordbox 7.2.14 builds the letter and `:` and
+    /// opens it with `FILE_FLAG_BACKUP_SEMANTICS` (alphatheta-docs
+    /// `platform/rekordbox-auto-relocate.md`, Windows), and `OpenFileById`
+    /// takes any file or directory on the volume as its hint. The device open
+    /// asks for `FILE_READ_DATA`, which a non-administrator is denied, so the
+    /// lookup silently gave `None` (#433). The hint needs only
+    /// [`HINT_ACCESS`]. Not observed on a real NTFS volume.
+    pub(super) fn path_of(old: &Path, file_id: u64) -> Option<PathBuf> {
+        if file_id == 0 {
+            return None;
+        }
+        let drive = super::windows_drive_of(&old.to_string_lossy())?;
+        // perf-ok: one volume open and one open by id per missing track, under `blocking`.
+        let volume = std::fs::OpenOptions::new()
+            .access_mode(HINT_ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(super::windows_volume_root(drive))
+            .ok()?;
+        // SAFETY: an all-zero descriptor is valid; the fields set below are
+        // the ones `FileIdType` reads.
+        let mut descriptor: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        descriptor.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+        descriptor.Type = FileIdType;
+        descriptor.Anonymous.FileId = i64::from_ne_bytes(file_id.to_ne_bytes());
+        // SAFETY: `volume` owns a valid handle and `descriptor` is a
+        // properly filled structure, both alive for the call.
+        let handle = unsafe {
+            OpenFileById(
+                volume.as_raw_handle(),
+                &raw const descriptor,
+                ACCESS,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        // SAFETY: `OpenFileById` returned a handle nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        // u64 keeps the buffer 8-byte aligned for FILE_NAME_INFO.
+        let mut buf = [0_u64; 128];
+        // SAFETY: `file` owns a valid handle and `buf` is 1024 writable bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileNameInfo, buf.as_mut_ptr().cast(), 1024)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `buf` is initialised and 1024 bytes long.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 1024) };
+        super::windows_name_info_path(drive, bytes)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod volfs {
     use std::path::{Path, PathBuf};
 
@@ -580,13 +749,13 @@ fn search_roots(
     video: Option<PathBuf>,
     desktop: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = search
-        .folders
-        .iter()
-        .map(PathBuf::from)
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for folder in search.folders.iter().map(PathBuf::from) {
         // perf-ok: one `stat` per configured folder, under `blocking`.
-        .filter(|folder| folder.exists())
-        .collect();
+        if folder.exists() && !roots.contains(&folder) {
+            roots.push(folder);
+        }
+    }
     let system = [(search.music, music), (search.video, video), (search.desktop, desktop)];
     for (ticked, folder) in system {
         if let Some(folder) = folder.filter(|_| ticked) {
@@ -619,6 +788,8 @@ pub struct Plan {
     pub in_collection: Vec<PathBuf>,
     /// Tracks for which no file was found.
     pub unresolved: u32,
+    /// The search was cancelled; `moves` holds what was found before.
+    pub cancelled: bool,
 }
 
 /// Searches for each wanted track in turn, as rekordbox's `$_0` does.
@@ -640,11 +811,21 @@ pub fn plan(
     // each successful relocate (the inner lambda @0x1012aa5d4..0x1012aa61c).
     let mut last: Option<PathBuf> = None;
     for track in wanted {
+        // Cancel keeps everything found before it, as rekordbox keeps what
+        // was relocated before the cancel [OBS static, #454].
+        if walks.cancelled() {
+            out.cancelled = true;
+            break;
+        }
         let found = by_id(track).or_else(|| {
             let first = last.as_ref().and_then(|file| file.parent()).map(Path::to_path_buf);
             first.iter().chain(roots).find_map(|root| walks.find(root, &track.name))
         });
         let Some(found) = found else {
+            if walks.cancelled() {
+                out.cancelled = true;
+                break;
+            }
             out.unresolved += 1;
             continue;
         };
@@ -683,6 +864,38 @@ fn record_relocation(state: &AppState, moves: &[(String, PathBuf)], manual: bool
     Ok(count)
 }
 
+/// The running Auto Relocate search's Cancel flag, if one is running.
+static SEARCH: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+fn begin_search() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut running) = SEARCH.lock() {
+        *running = Some(Arc::clone(&cancel));
+    }
+    cancel
+}
+
+fn end_search(cancel: &Arc<AtomicBool>) {
+    if let Ok(mut running) = SEARCH.lock() {
+        if running.as_ref().is_some_and(|current| Arc::ptr_eq(current, cancel)) {
+            *running = None;
+        }
+    }
+}
+
+/// Cancels the running Auto Relocate search, as the Cancel button of
+/// rekordbox's "Searching..." window does [OBS rekordbox 7.2.19 static,
+/// #454]: tracks already found are still relocated. Does nothing when no
+/// search runs. Auto Relocate itself stays hidden from the UI (#415).
+#[tauri::command]
+pub fn cancel_auto_relocate() {
+    if let Ok(running) = SEARCH.lock() {
+        if let Some(cancel) = running.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Points missing tracks at their moved files, as rekordbox's Auto Relocate
 /// finds them: the tracks named, or every missing track when none are.
 ///
@@ -700,6 +913,8 @@ pub async fn auto_relocate<R: tauri::Runtime>(
     let library = state.library()?;
     let state_for_reload = Arc::clone(&state);
     let writing = Arc::clone(&state);
+    let cancel = begin_search();
+    let active = Arc::clone(&cancel);
     // `blocking` is `spawn_blocking` with a name: the walk and the writes
     // happen off the async thread.
     let report = blocking("auto_relocate", move || {
@@ -725,7 +940,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
             .collect();
 
         let roots = search_roots(&search, music, video, desktop);
-        let mut walks = Walks::new();
+        let mut walks = Walks::new().with_cancel(cancel);
         let plan = plan(
             &wanted,
             &roots,
@@ -749,7 +964,9 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         };
         Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total })
     })
-    .await?;
+    .await;
+    end_search(&active);
+    let report = report?;
 
     // Only reload if anything moved; a search that found nothing has not
     // changed the library.
@@ -876,14 +1093,15 @@ fn moved_like(path: &str, file_name: &str, from: &str, to: &str, exists: impl Fn
     exists(&moved).then_some(moved)
 }
 
-/// A path built with `/` in Windows' own separators, as `juce::File` keeps
-/// it, so the library stores what rekordbox would.
-fn native(path: PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
-    } else {
-        path
-    }
+/// A path in the form the library stores it.
+///
+/// [OBS rekordbox 7.2.14 Windows, issue #454] `FolderPath` holds forward
+/// slashes and an uppercase drive letter, `C:/Users/…`, for a track Relocate
+/// pointed somewhere, not Windows' backslashes. The index compares stored
+/// paths as text, so a path looked up for "already in the collection" has to
+/// be in that form too. A path without a drive letter is left as it is.
+fn stored_form(path: &Path) -> PathBuf {
+    PathBuf::from(rbl_db::write::rekordbox_folder_path(&path.to_string_lossy()))
 }
 
 /// Relocate's "find other missing file using the location of this track":
@@ -917,7 +1135,7 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
                 }
                 let name = file_name(path)?;
                 // perf-ok: a `stat` or two per track, under `blocking`.
-                let moved = native(moved_like(path, &name, &from, &to, Path::is_file)?);
+                let moved = stored_form(&moved_like(path, &name, &from, &to, Path::is_file)?);
                 library.row_for_path(&moved).is_none().then(|| (id.clone(), moved))
             })
             .collect();
@@ -939,10 +1157,24 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
 mod tests {
     use super::*;
 
+    static SEARCH_TEST: Mutex<()> = Mutex::new(());
+
     fn touch(path: &Path) {
         // perf-ok: a test's fixture, not a command.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    /// #454: a looked-up path is in the form the index stores, so "already
+    /// in the collection" compares like with like; a path without a drive
+    /// letter is left alone on every host.
+    #[test]
+    fn a_looked_up_path_takes_the_stored_windows_form() {
+        let stored = |path: &str| stored_form(Path::new(path));
+        assert_eq!(stored("d:\\Music\\Set\\a.wav"), PathBuf::from("D:/Music/Set/a.wav"));
+        assert_eq!(stored("C:/Users/dj/a.wav"), PathBuf::from("C:/Users/dj/a.wav"));
+        assert_eq!(stored("/Volumes/X/a.wav"), PathBuf::from("/Volumes/X/a.wav"));
+        assert_eq!(stored("rel\\a.wav"), PathBuf::from("rel\\a.wav"));
     }
 
     fn wanted(id: &str, name: &str) -> Wanted {
@@ -1033,6 +1265,78 @@ mod tests {
         assert_eq!(alone.moves, [("2".to_owned(), mine.join("B.mp3"))]);
     }
 
+    /// A `FILE_NAME_INFO` as `GetFileInformationByHandleEx` fills it.
+    fn name_info(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut buf = u32::try_from(units.len() * 2).unwrap().to_ne_bytes().to_vec();
+        for unit in units {
+            buf.extend_from_slice(&unit.to_ne_bytes());
+        }
+        // The call's buffer is larger than the name.
+        buf.resize(1024, 0);
+        buf
+    }
+
+    #[test]
+    fn a_windows_file_name_info_becomes_a_path_on_the_stored_drive() {
+        let buf = name_info(r"\Music\New\Renamed.mp3");
+        assert_eq!(windows_name_info_path('D', &buf), Some(PathBuf::from(r"D:\Music\New\Renamed.mp3")));
+        let buf = name_info("\\Müsik\\Ünï ✓.flac");
+        assert_eq!(windows_name_info_path('c', &buf), Some(PathBuf::from("c:\\Müsik\\Ünï ✓.flac")));
+    }
+
+    #[test]
+    fn a_windows_file_name_info_that_cannot_be_read_gives_nothing() {
+        assert_eq!(windows_name_info_path('D', &[]), None);
+        assert_eq!(windows_name_info_path('D', &[1, 0]), None);
+        // Zero length, odd length, a length past the buffer, no leading `\`.
+        assert_eq!(windows_name_info_path('D', &0_u32.to_ne_bytes()), None);
+        let mut odd = 3_u32.to_ne_bytes().to_vec();
+        odd.extend_from_slice(&[b'\\', 0, b'a']);
+        assert_eq!(windows_name_info_path('D', &odd), None);
+        let mut long = name_info(r"\a.mp3");
+        long.truncate(8);
+        assert_eq!(windows_name_info_path('D', &long), None);
+        assert_eq!(windows_name_info_path('D', &name_info("a.mp3")), None);
+        // An unpaired surrogate is not a name.
+        let mut bad = 2_u32.to_ne_bytes().to_vec();
+        bad.extend_from_slice(&0xD800_u16.to_ne_bytes());
+        assert_eq!(windows_name_info_path('D', &bad), None);
+    }
+
+    #[test]
+    fn the_volume_is_the_letter_before_the_first_colon() {
+        assert_eq!(windows_drive_of("D:/Music/a.mp3"), Some('D'));
+        assert_eq!(windows_drive_of(r"c:\Music\a:b.mp3"), Some('C'));
+        assert_eq!(windows_drive_of("/Users/me/a.mp3"), None);
+        assert_eq!(windows_drive_of("Music/a.mp3"), None);
+        assert_eq!(windows_drive_of("DD:/a.mp3"), None);
+        assert_eq!(windows_drive_of(":/a.mp3"), None);
+        assert_eq!(windows_drive_of("1:/a.mp3"), None);
+    }
+
+    #[test]
+    fn the_volume_hint_is_the_drive_root_never_a_device() {
+        assert_eq!(windows_volume_root('D'), "D:\\");
+        assert_eq!(windows_volume_root('c'), "C:\\");
+        for old in ["D:/Music/a.mp3", r"c:\Music\a.mp3"] {
+            let root = windows_volume_root(windows_drive_of(old).unwrap());
+            assert!(!root.starts_with(r"\\.\") && !root.starts_with(r"\\?\"), "{root}");
+            assert_eq!(root.len(), 3);
+            assert!(root.ends_with(":\\"));
+        }
+    }
+
+    #[test]
+    fn an_id_answer_in_a_trash_or_recycle_bin_is_refused() {
+        assert!(refused_by_id("/.vol/16777234/42"));
+        assert!(refused_by_id("/Users/me/.Trash/a.mp3"));
+        assert!(refused_by_id(r"D:\$Recycle.Bin\S-1-5-21\$R1A2B3.mp3"));
+        assert!(refused_by_id("D:/$RECYCLE.BIN/S-1-5-21/a.mp3"));
+        assert!(!refused_by_id(r"D:\Music\Recycle Bin mixes\a.mp3"));
+        assert!(!refused_by_id("/Users/me/Music/a.mp3"));
+    }
+
     #[test]
     fn the_file_id_is_tried_before_any_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1069,6 +1373,86 @@ mod tests {
         let mut walks = Walks::with_budget(3);
         let found = (0..10).filter(|at| walks.find(dir.path(), &format!("{at}.mp3")).is_some()).count();
         assert_eq!(found, 3);
+    }
+
+    #[test]
+    fn a_cancelled_search_keeps_what_it_found_and_looks_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        touch(&dir.path().join("b.mp3"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let roots = [dir.path().to_path_buf()];
+        let seen = std::cell::Cell::new(0);
+        let plan = plan(
+            &[wanted("1", "a.mp3"), wanted("2", "b.mp3")],
+            &roots,
+            &mut walks,
+            |_| {
+                // The first track's lookup is answered; Cancel arrives before the second.
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                None
+            },
+            untaken,
+        );
+        assert!(plan.cancelled);
+        assert_eq!(plan.moves, vec![("1".to_owned(), dir.path().join("a.mp3"))]);
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn a_search_cancelled_before_it_starts_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        let mut walks = Walks::new().with_cancel(Arc::new(AtomicBool::new(true)));
+        let roots = [dir.path().to_path_buf()];
+        let plan = plan(&[wanted("1", "a.mp3")], &roots, &mut walks, no_id, untaken);
+        assert!(plan.cancelled);
+        assert_eq!(plan.moves.len(), 0);
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn cancel_does_nothing_when_no_search_runs() {
+        let _search = SEARCH_TEST.lock().unwrap();
+        cancel_auto_relocate();
+        let flag = begin_search();
+        assert!(!flag.load(Ordering::Relaxed));
+        cancel_auto_relocate();
+        assert!(flag.load(Ordering::Relaxed));
+        end_search(&flag);
+    }
+
+    #[test]
+    fn an_earlier_search_cannot_clear_a_later_searchs_cancel_flag() {
+        let _search = SEARCH_TEST.lock().unwrap();
+        let first = begin_search();
+        let second = begin_search();
+        end_search(&first);
+        cancel_auto_relocate();
+        assert!(second.load(Ordering::Relaxed));
+        end_search(&second);
+    }
+
+    #[test]
+    fn cancel_during_a_walk_does_not_cache_an_incomplete_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("late.mp3"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let mut entries = 0;
+        let found = walks.find_with_entry(dir.path(), "late.mp3", || {
+            entries += 1;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(entries, 1);
+        assert_eq!(found, None);
+        assert!(!walks.walked.contains_key(dir.path()));
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(walks.find(dir.path(), "late.mp3"), Some(dir.path().join("late.mp3")));
     }
 
     #[cfg(target_os = "macos")]
@@ -1327,6 +1711,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_listed_twice_is_searched_once() {
+        // rekordbox does not de-duplicate (static audit, #454); a repeat can
+        // only walk the same tree again for the same first match, so rbx
+        // keeps one. Deliberate, see docs/reference/auto-relocate-parity.md.
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let mine_text = mine.to_string_lossy().into_owned();
+        let search = RelocateSearch {
+            folders: vec![mine_text.clone(), mine_text],
+            music: true,
+            video: false,
+            desktop: false,
+        };
+        // The user's folder is the Music folder too: walked once, in the user's slot.
+        assert_eq!(search_roots(&search, Some(mine.clone()), None, None), [mine]);
+    }
+
+    #[test]
     fn a_track_moved_like_the_relocated_one_is_found() {
         let there = |paths: &'static [&'static str]| move |p: &Path| paths.iter().any(|q| Path::new(q) == p);
         // The same file name in the new folder comes first.
@@ -1441,6 +1844,7 @@ mod tests {
     /// that found nothing records nothing.
     #[test]
     fn an_auto_relocate_run_is_one_undo() {
+        let _search = SEARCH_TEST.lock().unwrap();
         let (dir, app) = app_over_fixture();
         let state = || app.state::<Arc<AppState>>();
         let search = dir.path().join("search");

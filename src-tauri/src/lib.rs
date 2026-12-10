@@ -6,6 +6,7 @@
 //! against the real one.
 
 pub mod appimage_wayland;
+pub mod webkit_baseline;
 mod windowfit;
 mod file_drop;
 mod system_dates;
@@ -24,6 +25,7 @@ pub mod cues;
 pub mod details;
 pub mod grid;
 mod key_tag;
+mod tag_write;
 mod durable;
 mod backups;
 mod backup_copy;
@@ -43,6 +45,7 @@ mod log_window;
 pub mod menu;
 pub mod player;
 pub mod preview;
+mod path_mappings;
 mod preferences;
 mod browse_settings;
 mod protocol;
@@ -84,6 +87,13 @@ use tauri::Manager;
 /// files.
 fn cache_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     use tauri::Manager as _;
+    // The snapshot holds resolved paths. Explicit path mappings
+    // (`path_mappings`) change them, and a snapshot built under other rules
+    // would serve the wrong files, so with rules in force the library is
+    // read and no snapshot is read or written. No rules, no change.
+    if !rbl_db::path_map::active().is_empty() {
+        return None;
+    }
     Some(app.path().app_cache_dir().ok()?.join("library.snapshot"))
 }
 
@@ -96,6 +106,8 @@ fn schema_key(db_version: Option<i64>) -> u32 {
 pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
+        // The saved explicit path mappings, before any path is resolved.
+        path_mappings::activate_saved(app.state::<Arc<state::AppState>>().backup_dir());
         if let Ok(location) = rbl_db::detect() {
             if let Err(e) = backups::recover(app.state::<Arc<state::AppState>>().backup_dir(), &location) {
                 report_problem(&app, dto::LibraryProblemDto::Failed { message: e.to_string() });
@@ -116,7 +128,6 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                     return;
                 }
                 let db_version = db.schema().db_version;
-                let location = db.location().clone();
                 let master_db = db.location().master_db.clone();
                 // Reading 38,681 rows out of SQLCipher is 543 ms of the 680 ms
                 // a start costs, and none of it gets faster — the work is the
@@ -148,18 +159,30 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         }
                         let load_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        tracing::debug!(tracks = library.len(), load_ms, "library from cache");
-                        let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>().set_library(
-                            library, read_only, db_version, load_ms, location,
+                        tracing::debug!(
+                            tracks = library.len(),
+                            load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
+                            "library from cache"
                         );
+                        let read_only = rbl_db::is_rekordbox_running();
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
                         return;
                     }
                 }
                 // A second read-only handle allows cues to overlap metadata.
                 // Failure falls back to the single-connection loader.
-                let cue_reader = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).ok();
+                let cue_reader = db.opened_file().and_then(|owner| {
+                    rbl_db::Library::open(db.location().clone(), rbl_db::OpenMode::ReadOnly)
+                        .ok()
+                        .filter(|cue_reader| cue_reader.opened_file() == Some(owner))
+                });
                 match rbl_index::load_with_cue_reader(&db, cue_reader) {
                     Ok((library, stats)) => {
                         let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -168,13 +191,18 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                             playlists = stats.playlists,
                             heap_mb = stats.heap_bytes / 1_048_576,
                             load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
                             "library loaded"
                         );
                         // Writes are gated on rekordbox not running, which we
                         // re-check per transaction; the banner reflects it now.
                         let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>()
-                            .set_library(library, read_only, db_version, load_ms, location);
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
 
                         // Written after the interface is live, and only if the
@@ -464,7 +492,12 @@ pub fn run() {
             // will not run in it leaves nothing on screen to report from, so
             // the log is where the version has to be.
             match tauri::webview_version() {
-                Ok(version) => tracing::info!(%version, "webview"),
+                Ok(version) => {
+                    tracing::info!(%version, "webview");
+                    if let Some(message) = webkit_baseline::warning(&version) {
+                        tracing::warn!("{message}");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "could not read the webview's version"),
             }
             screen_cache::initialize(app.handle());
@@ -563,6 +596,7 @@ pub fn run() {
             file_drag::drag_tracks,
             menu::set_history_menu,
             menu::set_menu_labels,
+            menu::set_keyboard_capture,
             menu::set_menu_enabled,
             menu::set_menu_targets,
             commands::library_summary,
@@ -573,6 +607,7 @@ pub fn run() {
             new_library::database_drives,
             new_library::switch_library,
             commands::playlist_tree,
+            commands::playlist_tree_snapshot,
             commands::open_view,
             commands::fetch_rows,
             commands::view_ids_in_range,
@@ -660,6 +695,7 @@ pub fn run() {
             grid::grid_redo,
             grid::grid_lock,
             grid::any_analysis_locked,
+            grid::any_analysis_unlocked,
             commands::track_phrases,
             commands::track_vocals,
             relocate::missing_tracks,
@@ -668,10 +704,18 @@ pub fn run() {
             relocate::remove_missing_tracks,
             commands::unanalysed_tracks,
             commands::find_duplicates,
+            commands::merge_duplicates,
             commands::import_files,
             commands::import_folder_playlist,
             commands::relocate_track,
+            path_mappings::get_path_mappings,
+            path_mappings::discover_path_roots,
+            path_mappings::preview_path_mappings,
+            path_mappings::save_path_mappings,
+            path_mappings::plan_mapped_path_write,
+            path_mappings::write_mapped_paths,
             relocate::auto_relocate,
+            relocate::cancel_auto_relocate,
             relocate::relocation_targets,
             relocate::relocate_by_location,
             preferences::open_preferences,
@@ -689,6 +733,7 @@ pub fn run() {
             usb_import::import_usb,
             device_settings::reference_stick_settings,
             commands::create_playlist,
+            commands::create_playlist_with_result,
             commands::smart_rule,
             commands::create_smart_playlist,
             commands::set_smart_rule,
@@ -697,6 +742,8 @@ pub fn run() {
             commands::move_playlist,
             commands::sort_playlist_items,
             commands::delete_playlist,
+            commands::delete_playlist_children,
+            commands::playlist_deletion_context,
             commands::undo_edit,
             commands::redo_edit,
             commands::add_tracks_to_playlist,
@@ -745,6 +792,7 @@ pub fn run() {
             cues::set_cue_colour,
             cues::set_cue_comment,
             cues::set_active_loop,
+            cues::clear_duplicate_hot_cue,
             cues::delete_cue,
             cues::convert_memory_cues_to_hot,
             commands::filter_values,
@@ -767,6 +815,7 @@ pub fn run() {
             details::track_details,
             details::selection_details,
             details::track_playlists,
+            details::track_histories,
             details::track_lookups,
             details::set_track_field,
             details::add_artwork,
@@ -775,9 +824,11 @@ pub fn run() {
             details::selection_my_tags,
             details::put_my_tag,
             details::create_my_tag,
+            details::move_my_tag,
             details::rename_my_tag,
             details::delete_my_tag,
             details::color_names,
+            details::set_color_name,
             details::write_my_tag_comments,
             details::clear_artwork,
             // AppleScript's way into the window: it says it is listening,

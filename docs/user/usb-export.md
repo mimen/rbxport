@@ -33,9 +33,56 @@ history or ratings, and rekordbox must be closed to import play history or
 ratings; a kind that cannot be imported for either reason is left out and the
 status line says why.
 
-This matches rekordbox, which brings device edits back into its collection
-only when you ask (**Update Collection** on the device, or the device-to-
-rekordbox arrow in its Sync Manager), not as part of a sync.
+RBXport matches each play using the USB database that recorded it. On an
+RBXport export with verified history tracking, Import adds the matched plays
+and increases each track's **DJ Play Count** once per newly imported play, up
+to the play-count limit. A later import can add a newly matched play to the
+same verified session. Repeating an unchanged import leaves the counts
+unchanged.
+
+A stock or older USB export has no verified history tracking, but Import still
+counts its plays when the drive has a persistent volume identity on this
+computer. It then treats a session as the same one when the USB's history
+number and the ordered tracks match, whatever the history is named. An unchanged or renamed session adds no
+history and no counts, and a play that could not be matched adds its history
+entry and count once, when it later matches. A new session that reuses an
+old session's number with different tracks stays on the USB, with a warning,
+rather than being counted over the old one. A new session that reuses the
+number with the same tracks looks identical to a replay and is not counted.
+An earlier RBXport build kept no record of which USB a history came from.
+Import therefore compares only the ordered tracks. A session with the same
+ordered tracks as one that build added (even one you later removed) is not
+added or counted again. A session with the same name whose tracks extend, or
+are the start of, such a history stays on the USB with a warning. A session
+that merely shares a name with an earlier one, but has different tracks, is
+imported and counted as new. This checks recorded data only; it cannot tell
+two different sessions with identical tracks apart.
+
+Import leaves DJ Play Count unchanged, and the status line says so, when
+that identity is unavailable or the USB holds rekordbox's own import record
+(`rekordbox/ImportedHistory.xml` under `PIONEER` or `.PIONEER`, in any letter
+case), because rekordbox may have counted those plays already. It can still add fully matched
+sessions to **Histories** then. Such a USB cannot show whether a session is
+new, a renamed copy of one already imported, or a new session reusing an old
+one's number with the same tracks, so counting its plays could count them
+twice. A session stays on the USB if the two catalogs disagree about the
+tracks it contains. Without verified history tracking, a session also stays on
+the USB if any of its plays cannot be matched.
+
+A USB gets verified history tracking when its first sync is RBXport's SYNC
+and the drive has no files in its `PIONEER`, `.PIONEER` or `Contents`
+folders yet, apart from display settings saved for the USB under **Devices**
+(`PIONEER/DEVSETTING.DAT`). Any other file there, including CDJ/mixer settings
+saved by a player (`MYSETTING.DAT`, `MYSETTING2.DAT`, `DJMMYSETTING.DAT`), means
+the drive is not empty and it does not get the tracking. Later
+RBXport syncs keep the tracking. A USB first written by rekordbox or by an
+RBXport version without history tracking does not gain it from a later sync.
+To have DJ Play Count follow your sets, import the history from such a USB,
+then sync your playlists to an empty USB drive and play from that one.
+
+Like rekordbox, RBXport brings device edits back only when you ask.
+In rekordbox, choose **Update Collection** on the device or use the
+device-to-rekordbox arrow in Sync Manager.
 
 SYNC goes from your library to the device, so for the tracks it writes your
 library's cues and beat grids win: a cue or beat grid changed on a player is
@@ -96,6 +143,9 @@ rating import reads the old values as the same stars.
   and **Export Folder** do. The tree shows one section at a time, so open the
   Sub-Browser to have your playlists beside the stick. Tracks dropped on one
   of the stick's own playlists are not exported there.
+- A stick with no OneLibrary yet is given your library's track colour names
+  (Preferences › Advanced › Browse › Color). After that the stick keeps its
+  own; rename them under **Devices** › the stick › **Color**.
 - Sync Manager makes each ticked stick hold exactly the ticked playlists: a
   playlist from your library that is no longer ticked, or that was deleted
   from your library, is taken off the stick.
@@ -103,6 +153,31 @@ rating import reads the old values as the same stars.
   folder ticks every playlist and intelligent playlist under it. The list
   updates when the library changes while the window is open; ticks on
   deleted playlists are removed.
+
+## USB browse settings
+
+**Preferences → DJ System → Category, Sort, and Column** supply defaults for
+new USB libraries. Sync preserves settings already saved on a USB. To change
+an existing USB, select it under **Devices** and use its corresponding tab.
+
+When a USB holds both Device Library and OneLibrary, a browse-settings edit
+updates both. If the existing Device Library menus cannot be updated safely,
+the edit is refused and both libraries keep their previous settings.
+
+A USB that already shows a different column, such as COMMENTS carried over from
+rekordbox, keeps it when the Preferences default changes; set **Column** on the
+USB's own Devices tab instead. A new USB with no column chosen starts as
+**Not Specified**.
+
+## What a USB holds after sync
+
+A sync leaves one copy of each selected track's audio, analysis files, and
+four cover files per image, plus the two library databases. When a track
+leaves the selection, the same publication removes its audio, analysis, and any
+cover image no remaining track uses. A repeat sync of an unchanged selection
+adds no files. The space check counts the temporary staging copy of the
+databases as well, so the free space it asks for before a sync is larger than
+what the USB holds afterwards.
 
 ## Musical key notation on USB
 
@@ -182,7 +257,9 @@ its BPM and key, its waveforms and beat grid (the stick's analysis files,
 copied into your library), and its hot cues, memory cues and loops. Its
 other details come from the file's tags. A track the stick never analysed
 takes the stick's BPM and key only. Tracks already in your collection are
-left as they are. The stick is only read.
+left as they are. When an EXT has no modern cue lists, first-copy import uses
+legacy memory cues and hot cues A–C from DAT and D–P from EXT. An explicitly
+empty modern cue list remains empty. The stick is only read.
 
 ## Music already on the device
 
@@ -193,6 +270,12 @@ with a component the device cannot carry (a reserved character, or a name
 ending in a dot or a space) is copied under `Contents/` instead, as rekordbox
 does. Export never deletes or replaces such a file, including when the track
 later leaves the selection or music cleanup is enabled.
+
+On macOS and Linux, a later export can also repair missing preview registration
+for loose tracks that RBXport previously analysed on the device, when its saved
+record still identifies the same source file and unchanged analysis. Audio and
+analysis bytes are preserved. Windows, rebound sources, and tracks without that
+record are left unchanged by this repair.
 
 ## Delete music outside playlists
 
@@ -208,8 +291,8 @@ and ALAC, is converted to the selected output format:
 
 | Format | Output |
 | --- | --- |
-| WAV (default) | 16-bit PCM, 44.1 kHz, stereo; resamples and reduces higher-resolution input. |
-| AIFF | 16-bit big-endian PCM, 44.1 kHz, stereo; lossless with the same audio data as WAV. |
+| WAV (default) | PCM stereo at the source's resolution up to 24-bit / 48 kHz (16/44.1, 24/44.1, 16/48, 24/48 are kept); only a depth above 24 bits is reduced to 24, and a rate above 48 kHz is resampled to 48 kHz. Other rates become 44.1 kHz and depths of 16 bits or less stay 16. |
+| AIFF | Big-endian PCM stereo with the same resolution rules as WAV; lossless with the same audio data. |
 | MP3 | 320 kbps CBR, 44.1 kHz, stereo; smaller files with lossy compression. |
 
 Compatible MP3 and integer PCM WAV/AIFF at 44.1 or 48 kHz are copied as-is.
@@ -219,6 +302,20 @@ Selecting MP3 does not recompress a compatible WAV or MP3. This targets older
 USB-capable players; filesystem and model-specific library requirements
 still apply. The [CDJ-350 specifications](https://www.pioneerdj.com/en/product/player/cdj-350/)
 are one format reference, not proof of every player's compatibility.
+
+## XDJ-700 shows “FORMAT USB” or freezes while browsing
+
+On an XDJ-700 running firmware 1.15, check that the USB drive uses an MBR
+partition table and that its FAT32 partition is type `0x0C` (FAT32 LBA).
+A volume can appear as FAT32 on your computer while its MBR partition has
+type `0x83` (Linux). The player showed “FORMAT USB” for that layout and
+recognized the drive once it used the FAT32 partition type.
+
+If the player recognizes the USB but freezes while browsing, try a fresh
+export from a current RBXport build to a spare USB with the layout above.
+Current exports align long text in Device Library track, artist, and album
+records. Correcting that alignment restored browsing on previously exported
+USB drives.
 
 ## Conversion and incremental sync
 

@@ -3,7 +3,9 @@
 //! Shared types and durable filesystem publication; no network or Tauri.
 
 pub mod durable;
+pub mod file_system;
 pub mod ids;
+pub mod mp4;
 pub mod mpeg;
 pub mod musickey;
 pub mod time;
@@ -78,6 +80,10 @@ pub struct ExportMetadata {
     #[serde(default)]
     pub content_link: u32,
 }
+
+/// Local-file registration written by rekordbox for a locally analysed track.
+/// The device export uses [`device_content_link`] to retain its analysis flags.
+pub const CONTENT_LINK_LOCAL: u32 = 0x002c_0600;
 
 /// The `contentLink` rekordbox gives a track it exports, from the library
 /// row's `djmdContent.ContentLink`: the bits `0x000c_1600` kept and `0x100`

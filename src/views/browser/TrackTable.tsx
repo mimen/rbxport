@@ -1,4 +1,4 @@
-import { useAnalysisLockSelection } from "@/store/useAnalysisLockSelection";
+import { useAnalysisLockSelection, useAnalysisUnlockedSelection } from "@/store/useAnalysisLockSelection";
 import type { LoadedTrack } from "@/ipc/types";
 /**
  * The track browser.
@@ -12,7 +12,7 @@ import { dragTracksToDesktop, getBackend, nativeTrackDragging } from "@/ipc/clie
 import { PlaylistPath } from "./PlaylistPath";
 import { reportPlaylistError } from "@/store/useTrackPlaylists";
 import { SearchField } from "@/components/SearchField";
-import { reportStartupPaint } from "@/lib/startup";
+import { reportStartupPaint, setFirstRowsGate } from "@/lib/startup";
 import { useEventCallback } from "@/store/useEventCallback";
 import { TRACK_SEARCH_OPTIONS, type TrackSearchField } from "@/lib/search";
 
@@ -36,7 +36,7 @@ import {
 import { hasLooseId } from "@/lib/explorer";
 import { previewFromClick, WaveformPreview } from "./WaveformPreview";
 import styles from "./TrackTable.module.css";
-import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
+import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, GridLockIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
 import { Artwork } from "@/components/Artwork";
 import { RatingStar } from "@/components/RatingStar";
 import { RecordIcon } from "@/components/icons";
@@ -44,7 +44,7 @@ import { EXTRA_COLUMNS, FIXED_WIDTH, reorderTarget, type ColumnKey, type ColumnS
 import { colorDot, colorNameOf, STOCK_COLOR_NAMES, useColorNames } from "@/store/useColorNames";
 import { COLOR_CHOICES } from "@/views/info/fields";
 import { useTranslation } from "@/i18n";
-import { browseListVars, browseScale, formatKey } from "@/lib/preferences";
+import { browseListVars, browseRowScale, formatKey } from "@/lib/preferences";
 import { trafficLightLit, type TrafficLightReach } from "@/lib/camelot";
 import { TickIcon } from "@/components/icons";
 import type { ArtworkMode, TrafficLightSource } from "@/lib/session";
@@ -71,7 +71,8 @@ const LIST_COMMANDS: ReadonlySet<Action> = new Set<Action>([
  * A removal the list asks for: resolves true once the tracks are gone, false
  * when the person declined or the write was refused.
  */
-type RemoveTracks = (ids: readonly string[]) => Promise<boolean>;
+/** `immediate`: the shortcut's modifier was held, so the list removes without asking (#1054). */
+type RemoveTracks = (ids: readonly string[], immediate?: boolean) => Promise<boolean>;
 /** One frozen empty list, so a row without cues does not re-render for a new one. */
 const NO_CUES: RowDto["hotCues"] = [];
 /** macOS, where a Control-click is the context menu's press, not a toggle. */
@@ -112,6 +113,9 @@ function totalWidthOf(columns: readonly ColumnSpec[]): number {
 function headingsOf(head: HTMLElement): Element[] {
   return [...head.children].filter((cell) => cell.getAttribute("role") === "columnheader");
 }
+
+/** How long a finished native drag still waits for its DOM drop. */
+const NATIVE_DROP_GRACE_MS = 2000;
 
 /** A cell's text. `colorNames` are the library's, 1 to 8 (`useColorNames`). */
 export function cellText(row: RowDto, key: Column["key"], colorNames: readonly string[] = STOCK_COLOR_NAMES): string {
@@ -422,7 +426,7 @@ const EditableCell = memo(function EditableCell({
 
 const TrackRow = memo(function TrackRow({
   row, top, selected, played, loaded, onSelect, onOpen, onDragStart, onDragEnd, index, columns, onRate,
-  onComment, onEditField, onEditColor, onEditBlocked, onMenu, keyDisplay, keyChoices, onOpenKeys, previewCues, clickToEdit, tooltips, trafficKey, trafficReach,
+  onComment, onEditField, onEditColor, onColorMenu, onEditBlocked, onMenu, keyDisplay, keyChoices, onOpenKeys, previewCues, clickToEdit, tooltips, trafficKey, trafficReach,
   reorderable, isLocalDrag, dropEdge, onReorderOver, onReorderDrop, startupCache, previewHeight, colorNames,
 }: {
   row: RowDto | undefined;
@@ -467,6 +471,8 @@ const TrackRow = memo(function TrackRow({
   /** Write a metadata field typed over in the row. */
   onEditField: ((id: string, field: TrackField, value: string) => void) | undefined;
   onEditColor: ((id: string, color: string) => void) | undefined;
+  /** A right-click on the Color cell: the colours' menu, not the track's. */
+  onColorMenu: ((at: { x: number; y: number }) => void) | undefined;
   onEditBlocked?: (() => void) | undefined;
   onMenu: (index: number, row: RowDto, at: { x: number; y: number }) => void;
   onDragEnd: () => void;
@@ -584,6 +590,10 @@ const TrackRow = memo(function TrackRow({
       onDoubleClick={() => onOpen(index)}
       onContextMenu={(e) => {
         e.preventDefault();
+        if (onColorMenu && e.target instanceof Element && e.target.closest('[data-col="color"]')) {
+          onColorMenu({ x: e.clientX, y: e.clientY });
+          return;
+        }
         onMenu(index, row, { x: e.clientX, y: e.clientY });
       }}
       draggable={!nativeTrackDragging()}
@@ -632,6 +642,15 @@ const TrackRow = memo(function TrackRow({
             <div key={col.key} className={styles.attr} data-col={col.key} role="gridcell">
               {row.analysed ? (
                 <span className={styles.analysed} title={tooltips ? "Analyzed" : undefined} />
+              ) : null}
+              {row.analysisLocked === true ? (
+                // rekordbox shows a lock in the status column for a track set
+                // to Analysis Lock [Manual 7.2.18, p.94, p.158]; its artwork
+                // and exact column are [UNKNOWN].
+                <span className={styles.analysisLock} role="img" aria-label={t("Analysis Lock")}
+                  title={tooltips ? t("Analysis Lock") : undefined}>
+                  <GridLockIcon />
+                </span>
               ) : null}
               {row.missing === true ? (
                 // rekordbox's orange [!], where CUE would be: no missing row
@@ -740,6 +759,7 @@ const TrackRow = memo(function TrackRow({
               {row.analysed ? (
                 <WaveformPreview
                   trackId={row.id}
+                  device={!!row.deviceSource}
                   width={col.width - 6}
                   height={previewHeight}
                   hotCues={previewCues ? row.hotCues : NO_CUES}
@@ -859,7 +879,7 @@ export interface TrackTableProps {
   /** Opens All Tracks, where Locate looks for a track the open list lacks. */
   onShowCollection?: () => void;
   /** Open a containing collection playlist in this browser. */
-  onOpenPlaylist?: (playlist: string | null) => boolean;
+  onOpenPlaylist?: (playlist: string | null, kind?: "history") => boolean;
   spec: ViewSpec;
   onSortChange: (column: SortColumn, summary?: boolean) => void;
   summarySort?: boolean;
@@ -913,6 +933,8 @@ export interface TrackTableProps {
   onComment?: (id: string, comment: string) => void;
   /** Set one track's Color from a Collection or Playlist cell. */
   onEditColor?: (id: string, color: string) => void;
+  /** A Color cell's right-click "Rename <name>…": where the eight colours are renamed. */
+  onRenameColors?: () => void;
   /**
    * Write the playlist's new order, dragged by hand.
    *
@@ -1145,7 +1167,7 @@ const SUMMARY_SORT_CHOICES = [
 export const TrackTable = memo(function TrackTable({
   loadedTracks = [], deckTrackIds = NO_DECKS, onShowCollection, onOpenPlaylist, spec, onSortChange, summarySort = false, onSelectionChange, onTotalsChange, title, query, onQueryChange, searchRef, searchField = "all", onSearchFieldChange,
   columns: layoutColumns, onColumnMove, onColumnResize, onColumnToggle, onColumnAutoSize,
-  onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, onRenumber, subBrowser = false, onEditField, onEditColor, onEditBlocked, seed, onFirstRows,
+  onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, onRenumber, subBrowser = false, onEditField, onEditColor, onRenameColors, onEditBlocked, seed, onFirstRows,
   libraryGeneration, pendingEdits, pendingRows = 0, onSelectedTracks, onAnalyse,
   onShowInformation, onShowInFinder, onRemoveFromPlaylist, onRemoveFromHistory, onResetPlayCount,
   onRemoveFromCollection, onAutoRelocate, onRelocate, onConvertMemoryCues, readOnly = false,
@@ -1154,13 +1176,19 @@ export const TrackTable = memo(function TrackTable({
   players = 0, onLoadTrack, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
   trafficLight, onTrafficLight, trafficKey = null, artworkMode = "partial", onArtworkMode,
 }: TrackTableProps) {
-  // Browse › FontSize and Line Space scale the measured tokens; the
-  // virtualizer has to be told the same height the CSS draws. The whole
-  // artwork doubles it.
+  // Browse › FontSize and Line Space both scale the measured token: a
+  // Windows rig capture of rekordbox 7.2.14 (issue #575) moved each slider
+  // independently and found the row pitch grows with FontSize alone (not
+  // just Line Space) — e.g. 15px at both sliders' small stop vs 43px at
+  // FontSize's large stop with Line Space unchanged, a bigger swing than
+  // Line Space's own small-to-large range (15px to 22px). The whole-artwork
+  // row stayed exactly double the normal row at every stop tried, so only
+  // the base multiplier changes here; rowHeightForArtworkMode still doubles
+  // it. The virtualizer has to be told the same height the CSS draws.
   const preferences = usePreferences();
   const translate = useTranslation();
   const rowH = rowHeightForArtworkMode(
-    Math.round(ROW_H * browseScale(preferences.view.browseLineSpace)),
+    Math.round(ROW_H * browseRowScale(preferences.view.browseFontSize, preferences.view.browseLineSpace)),
     artworkMode,
   );
   const columns = useMemo(
@@ -1216,6 +1244,11 @@ export const TrackTable = memo(function TrackTable({
     // Fresh rows only: while an edit is being fetched back the top of the
     // list is the picture from before it, and the next start would open on
     // the rating as it was.
+    if (onFirstRows) {
+      setFirstRowsGate(view.loading ? "loading" : view.count === 0 ? "empty" : !view.fresh(0) ? "stale" : "ready");
+    } else if (!subBrowser) {
+      setFirstRowsGate("no-handler");
+    }
     if (!onFirstRows || view.loading || view.count === 0 || !view.fresh(0)) return;
     const first = view.rowAt(0);
     if (!first) return;
@@ -1230,7 +1263,7 @@ export const TrackTable = memo(function TrackTable({
       rows.push(row);
     }
     onFirstRows(rows, view.count);
-  }, [onFirstRows, view]);
+  }, [onFirstRows, subBrowser, view]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<SelectionState>(emptySelection);
@@ -1544,7 +1577,7 @@ export const TrackTable = memo(function TrackTable({
     if (!answersLocate) return;
     return registerLocateLoaded(locateLoaded);
   }, [answersLocate, locateLoaded]);
-  const [playlistLocate, setPlaylistLocate] = useState<{ playlist: string | null; track: string; generation: number; selection: ReadonlySet<string> } | null>(null);
+  const [playlistLocate, setPlaylistLocate] = useState<{ playlist: string | null; kind?: "history"; track: string; generation: number; selection: ReadonlySet<string> } | null>(null);
   const latestSelection = useRef(selection.ids);
   useLayoutEffect(() => { latestSelection.current = selection.ids; }, [selection.ids]);
   const restorePlaylistTrack = useEventCallback((id: string, current: () => boolean) => locateHere(id, current));
@@ -1552,7 +1585,7 @@ export const TrackTable = memo(function TrackTable({
     if (!playlistLocate) return;
     if ((libraryGeneration ?? 0) !== playlistLocate.generation || latestSelection.current !== playlistLocate.selection) { setPlaylistLocate(null); return; }
     if (playlistLocate.playlist === null ? spec.source.kind !== "collection"
-      : spec.source.kind !== "playlist" || spec.source.id !== playlistLocate.playlist) {
+      : spec.source.kind !== (playlistLocate.kind ?? "playlist") || spec.source.id !== playlistLocate.playlist) {
       setPlaylistLocate(null);
       return;
     }
@@ -1663,11 +1696,12 @@ export const TrackTable = memo(function TrackTable({
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const action = dispatch(event, platform, target, keyOverrides);
-      // Command + L: whatever the open list holds, even nothing, since a
-      // track it lacks is found in All Tracks.
+      // Locate can switch to All Tracks, so leave the current view alone
+      // when a focused control, dialog or menu already owns the key.
       if (action === "locateLoaded") {
-        event.preventDefault();
-        if (answersLocate) locateLoadedTrack();
+        if (!answersLocate || event.defaultPrevented
+            || target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+        if (locateLoadedTrack()) event.preventDefault();
         return;
       }
       if (action === null || !LIST_COMMANDS.has(action)) return;
@@ -1813,8 +1847,20 @@ export const TrackTable = memo(function TrackTable({
 
   const nativeDrag = useRef(false);
   const dragGeneration = useRef(0);
+  // The generation whose native drag AppKit has finished and which is waiting
+  // out its grace for the DOM drop; `dragend` on the source row must not end it.
+  const graceGeneration = useRef<number | null>(null);
+  const dropGrace = useRef<(() => void) | null>(null);
+  const clearGrace = useEventCallback(() => {
+    graceGeneration.current = null;
+    const stop = dropGrace.current;
+    dropGrace.current = null;
+    stop?.();
+  });
+  useEffect(() => clearGrace, [clearGrace]);
   const finishDraggingTracks = useEventCallback(() => {
     autoscroll.stop();
+    clearGrace();
     carrying.current = null;
     nativeDrag.current = false;
     setDropAt(null);
@@ -1845,6 +1891,24 @@ export const TrackTable = memo(function TrackTable({
     return () => window.removeEventListener("drop", dropped, true);
   }, [autoscroll, finishDraggingTracks]);
 
+  // On macOS a track row is dragged by the native file source alone. WebKit
+  // would otherwise begin its own HTML5 session for anything draggable inside
+  // a row (an image, a link, a selection) and AppKit would be handed two
+  // simultaneous sessions, the second ending at once with nothing dropped on
+  // Finder. Rows are never draggable themselves; this is the backstop for their
+  // contents. Column headings keep their HTML5 reorder drag.
+  useEffect(() => {
+    if (!nativeTrackDragging()) return;
+    const refuse = (event: DragEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!scrollRef.current?.contains(target) || !target.closest('[role="row"][aria-selected]')) return;
+      event.preventDefault();
+    };
+    window.addEventListener("dragstart", refuse, true);
+    return () => window.removeEventListener("dragstart", refuse, true);
+  }, []);
+
   const startDraggingTracks = useEventCallback(
     (row: RowDto, index: number) => {
       const generation = ++dragGeneration.current;
@@ -1860,17 +1924,38 @@ export const TrackTable = memo(function TrackTable({
       nativeDrag.current = true;
       void dragTracksToDesktop(carrying.current)
         .catch((error: unknown) => onDragError?.(error instanceof Error ? error.message : String(error)))
-        // AppKit can finish before WKWebView dispatches its DOM drop. Keep
-        // the track payload through that dispatch, including on cancellation.
-        .finally(() => { window.setTimeout(() => {
-          if (dragGeneration.current === generation) finishDraggingTracks();
-        }, 100); });
+        // AppKit can finish before WKWebView dispatches its DOM drop, by more
+        // than any fixed delay when the page is busy. Keep the payload until
+        // that drop is seen (the window listener above ends it), the next
+        // press or key shows the gesture is over, or a drop that never comes
+        // (Finder, cancellation) has had its grace.
+        .finally(() => {
+          if (dragGeneration.current !== generation) return;
+          nativeDrag.current = false;
+          clearGrace();
+          graceGeneration.current = generation;
+          const stop = () => {
+            window.clearTimeout(timer);
+            window.removeEventListener("pointerdown", end, true);
+            window.removeEventListener("keydown", end, true);
+          };
+          const end = () => {
+            if (dropGrace.current === stop) { dropGrace.current = null; graceGeneration.current = null; }
+            stop();
+            if (dragGeneration.current === generation && !nativeDrag.current) finishDraggingTracks();
+          };
+          dropGrace.current = stop;
+          const timer = window.setTimeout(end, NATIVE_DROP_GRACE_MS);
+          window.addEventListener("pointerdown", end, true);
+          window.addEventListener("keydown", end, true);
+        });
       return true;
     },
   );
 
   const endDraggingTracks = useEventCallback(() => {
-    if (!nativeDrag.current) finishDraggingTracks();
+    if (nativeDrag.current || graceGeneration.current === dragGeneration.current) return;
+    finishDraggingTracks();
   });
 
   const isBelowTracks = (target: EventTarget, y: number) =>
@@ -1910,11 +1995,19 @@ export const TrackTable = memo(function TrackTable({
   const handleSelect = useEventCallback(
     (index: number, id: string, e: React.MouseEvent) => {
       const modifier = pressModifier(e, MAC);
-      if (modifier === "range" && selection.anchorIndex !== null) {
-        const anchor = selection.anchorIndex;
-        void view.idsInRange(anchor, index).then((ids) => {
+      if (modifier === "range" && (cursorOf(selection) !== null || cursorNeedsList(selection))) {
+        // The range runs from the last-selected row (rekordbox's
+        // `lastRowSelected`), which needs the view's ids when it was ⌘-clicked off.
+        const state = selection;
+        void (async () => {
+          const from = cursorNeedsList(state) ? cursorIn(state, await listedIds()) : cursorOf(state);
+          if (from === null) {
+            setSelection((s) => applyClick(s, { id, index }, "none"));
+            return;
+          }
+          const ids = await view.idsInRange(from, index);
           setSelection((s) => applyClick(s, { id, index }, "range", ids));
-        });
+        })();
         return;
       }
       setSelection((s) => applyClick(s, { id, index }, modifier));
@@ -1999,6 +2092,11 @@ export const TrackTable = memo(function TrackTable({
     { x: number; y: number; row: RowDto } | null
   >(null);
 
+  // Right-clicking a Color cell: "Rename <name>…" for each of the eight,
+  // which opens where they are renamed.
+  const [colorMenu, setColorMenu] = useState<{ x: number; y: number } | null>(null);
+  const openColorMenu = useCallback((at: { x: number; y: number }) => setColorMenu(at), []);
+
   const openTrackMenu = useCallback(
     (index: number, row: RowDto, at: { x: number; y: number }) => {
       // Right-clicking a row the selection does not hold selects it first, as
@@ -2028,6 +2126,18 @@ export const TrackTable = memo(function TrackTable({
     run([...selection.ids]);
     return true;
   };
+  const onUnlockedSelection = (run: (ids: string[]) => unknown) => (ids: string[]) => {
+    // Explorer and device lists never read the lock state for these items.
+    if (spec.source.kind === "device" || spec.source.kind === "folder" || hasLooseId(selection.ids)) {
+      run(ids);
+      return;
+    }
+    void getBackend()
+      .then((backend) => backend.anyAnalysisUnlocked(ids))
+      // An unreadable state runs the command: the write layer still refuses.
+      .catch(() => true)
+      .then((unlocked) => { if (unlocked) run(ids); });
+  };
   useCommands({
     addToPlaylist: ({ target }) => {
       const destinations = spec.source.kind === "device" ? deviceMenu?.playlists : playlists;
@@ -2042,8 +2152,10 @@ export const TrackTable = memo(function TrackTable({
       return true;
     },
     importToCollection: onSelection(onImportToCollection),
-    analyseSelection: onSelection(onAnalyse),
-    analysisLockOn: onSelection(onAnalysisLock && ((ids) => onAnalysisLock(ids, true))),
+    // Greyed in rekordbox when every selected row is analysis-locked, so the
+    // shortcut must not run there either [OBS static 0x1003dc540].
+    analyseSelection: onSelection(onAnalyse && onUnlockedSelection(onAnalyse)),
+    analysisLockOn: onSelection(onAnalysisLock && onUnlockedSelection((ids) => onAnalysisLock(ids, true))),
     analysisLockOff: onSelection(onAnalysisLock && ((ids) => onAnalysisLock(ids, false))),
     reloadTag: onSelection(onReloadTag),
     removeFromCollection: onSelection(onRemoveFromCollection && ((ids) => void onRemoveFromCollection(ids))),
@@ -2066,8 +2178,9 @@ export const TrackTable = memo(function TrackTable({
       return true;
     },
   }, listScope);
-  const anyAnalysisLocked = useAnalysisLockSelection(selection.ids, view.token,
-    spec.source.kind !== "device" && spec.source.kind !== "folder" && !view.swapping && !view.loading);
+  const lockQueryEnabled = spec.source.kind !== "device" && spec.source.kind !== "folder" && !view.swapping && !view.loading;
+  const anyAnalysisLocked = useAnalysisLockSelection(selection.ids, view.token, lockQueryEnabled);
+  const anyAnalysisUnlocked = useAnalysisUnlockedSelection(selection.ids, view.token, lockQueryEnabled);
   // What the native Track menu needs to grey its items, kept current.
   useEffect(() => {
     if (spec.source.kind === "device") {
@@ -2079,9 +2192,9 @@ export const TrackTable = memo(function TrackTable({
       source: spec.source.kind,
       selected: selection.ids.size,
       rows,
-      loose: hasLooseId(selection.ids), playlists, devices, anyAnalysisLocked,
+      loose: hasLooseId(selection.ids), playlists, devices, anyAnalysisLocked, anyAnalysisUnlocked,
     });
-  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, playlists, devices, deviceMenu, anyAnalysisLocked]);
+  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, playlists, devices, deviceMenu, anyAnalysisLocked, anyAnalysisUnlocked]);
   useEffect(() => () => publishListMenuState(listScope, null), [listScope]);
 
   // Whether the Delete key speaks to this list: rekordbox's list hears it
@@ -2192,8 +2305,12 @@ export const TrackTable = memo(function TrackTable({
     }[action];
     if (remove === undefined) return;
     const ids = [...selection.ids];
+    // rekordbox's alert says "Press Command + Delete to remove immediately"
+    // (#1054). The Collection keeps asking: its removal is permanent. The
+    // Windows modifier is Ctrl [ASSUME].
+    const immediate = action !== "removeFromCollection" && (platform.mac ? event.metaKey : event.ctrlKey);
     removing.current = true;
-    void remove(ids)
+    void remove(ids, immediate)
       .then((removed) => {
         // The removed rows are gone; a second press must not name them again.
         if (!removed) return;
@@ -2440,8 +2557,8 @@ export const TrackTable = memo(function TrackTable({
             caption={view.loading ? title : `${spec.source.kind === "collection" || spec.source.kind === "tagList" ? translate(title) : title} (${view.count} ${translate("Tracks")})`}
             track={selection.ids.size === 1 && pathSelection !== null && selection.ids.has(pathSelection.id) && !view.loading && pathSelection.source === view.sourceKey && spec.source.kind !== "device" && /^\d+$/.test(pathSelection.id) ? pathSelection.id : null}
             owner={`${libraryGeneration}:${view.sourceKey}`}
-            onChoose={(playlist, track) => {
-              if (onOpenPlaylist(playlist)) setPlaylistLocate({ playlist, track, generation: libraryGeneration ?? 0, selection: selection.ids });
+            onChoose={(playlist, track, kind) => {
+              if (onOpenPlaylist(playlist, kind)) setPlaylistLocate({ playlist, ...(kind ? { kind } : {}), track, generation: libraryGeneration ?? 0, selection: selection.ids });
             }}
           /> : <>{view.loading ? title : `${title} (${view.count} Tracks)`}</>}
         </span>
@@ -2588,6 +2705,9 @@ export const TrackTable = memo(function TrackTable({
                 onComment={onComment}
                 onEditField={onEditField}
                 onEditColor={spec.source.kind === "collection" || spec.source.kind === "playlist" ? onEditColor : undefined}
+                // Only the master library's names are renamed here; a device's
+                // stay in the device panel's Color tab.
+                onColorMenu={onRenameColors && spec.source.kind !== "device" ? openColorMenu : undefined}
                 onEditBlocked={onEditBlocked}
                 keyDisplay={keyDisplay}
                 keyChoices={keyChoices}
@@ -2626,6 +2746,17 @@ export const TrackTable = memo(function TrackTable({
           context={{ inPlaylist: false, hasFile: false, readOnly: false }}
           onChoose={(column) => onSortChange(column, true)}
           onClose={() => setSummaryMenu(null)}
+        />
+      ) : null}
+      {colorMenu && onRenameColors && spec.source.kind !== "device" ? (
+        <ContextMenu
+          x={colorMenu.x}
+          y={colorMenu.y}
+          rows={colorNames.map((name, at) => ({ label: translate("Rename {name}…", { name }), literal: true, action: `renameColor:${at + 1}` as const }))}
+          label="Color"
+          context={{ inPlaylist: false, hasFile: false, readOnly: false }}
+          onChoose={() => onRenameColors()}
+          onClose={() => setColorMenu(null)}
         />
       ) : null}
       {trackMenu && deviceMenu && spec.source.kind === "device" ? (

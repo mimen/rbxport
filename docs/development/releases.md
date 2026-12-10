@@ -3,9 +3,8 @@
 [Documentation](../README.md) · [Contributing](../../CONTRIBUTING.md)
 
 The release entry point is `npm run deploy` from a clean, pushed `dev` checkout.
-A normal push does not publish a release. Read the deployment script and
-workflow before operating them; they create tags, promote branches, publish
-installers, and submit a Microsoft Store update.
+Set `KESTRACTL_HOST` to the RBXport Kestra instance and configure authentication
+in `kestractl`. A normal push does not publish a release.
 
 ## Versions and release notes
 
@@ -31,25 +30,21 @@ before committing them. Existing release tags are immutable.
 
 ## Validation and release sequence
 
-Same-repository PRs to `dev` and `main` use `.github/workflows/ci.yml` to call
-the release workflow in validation-only mode. CI can commit machine-applicable
-Clippy fixes and missing English locale fallbacks before validating the updated
-PR SHA. Fork PRs do not run on the self-hosted fleet.
+Same-repository PRs to `dev` and `main` use `projects.rbxport.validate_pr`.
+The shared webhook receiver forwards signed GitHub events. PRs to `dev` run
+affected unit suites by default. A manual PR run with `unit_only: false` enables
+the other checks selected by the changed paths. Kestra reports
+`Kestra / Validate` on the exact commit. Fork PRs do not run on the self-hosted
+fleet.
 
-The release validation gate covers Rust tests and Clippy, the Rust 1.89 minimum
-supported version, Windows compilation and desktop checks, Linux window smoke,
-and frontend lint/build/unit/budget/Playwright and Intel macOS runtime checks.
-See [Testing](testing.md) for local checks and their evidence boundaries.
+The manual release flow, `projects.rbxport.release`, requires full validation
+on the exact release commit, including desktop checks, before it fast-forwards
+`main`. See [Testing](testing.md) for local checks and their evidence boundaries.
 
-The deployment script checks the clean, pushed `dev` tip and that `main` is
-its ancestor. It asks the local Codex CLI to curate notes from the release diff
-with read-only checkout access, attaches the result to the source commit as a
-git note (`refs/notes/release-notes`), then dispatches the Release workflow,
-which reads the note (a dispatch input would be dropped while `main` does not
-declare it) and falls back to commit-derived notes when there is none. To give
-the curator extra instructions for one release, run
-`npm run deploy -- --notes-instructions "…"` or set
-`RELEASE_NOTES_INSTRUCTIONS`.
+The deployment script checks that the local `dev` tip is clean and pushed,
+and that `main` is its ancestor. It sends that SHA to Kestra. The release
+runner uses Codex to curate notes. To add instructions for one release, run
+`npm run deploy -- --notes-instructions "…"` or set `RELEASE_NOTES_INSTRUCTIONS`.
 
 When it starts, the workflow records the version and notes in a
 `chore(release): cut X.Y.Z` commit on `dev` and validates that exact commit.
@@ -65,11 +60,63 @@ is configured, publication checks the live feeds' versions and installer URLs.
 Only after publication succeeds does it prune old versioned artifacts, keeping
 the five newest versions, and announce the notes on Discord.
 
-When the repository ships the Nix packaging, the publish job also writes
+After publication is verified, a separate Kestra task writes
 `packaging/nix/pin.json` (the published Linux AppImage's version and SRI hash,
 preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
 install updates: the built-in updater is unavailable under Nix (#177).
+
+## Homebrew Cask
+
+The macOS installer step also validates the DMGs for the Homebrew Cask, which
+installs those same signed DMGs. Updating and submitting the cask is described
+in [Homebrew packaging](homebrew.md).
+
+## APT repository
+
+`scripts/publish-apt-repo.sh` republishes the release `.deb` as a signed APT
+repository under `apt/` in the download bucket (user steps:
+[APT](../user/apt.md)). Add it as the last task in the Kestra release flow, after feed verification
+and the Nix pin update. A failure in that task leaves the feed and announcement
+available. See the release-owner steps below.
+
+- Layout: `pool/main/r/rbxport/rbxport_<version>_<arch>.deb`,
+  `dists/stable/main/binary-<arch>/Packages(.gz)`, and `dists/stable/Release`,
+  `InRelease` and `Release.gpg`; the public key is `apt/rbxport.asc`.
+- `scripts/apt-repo.mjs` does the work: `add` copies the `.deb` into the pool
+  (an existing version with different bytes is refused), `build` keeps the five
+  newest versions per architecture and regenerates the indexes, and `sign`
+  writes `InRelease` and `Release.gpg` with `gpg`. `Date` comes from the
+  release commit time (`SOURCE_DATE_EPOCH`), so the same pool gives
+  byte-identical metadata.
+- The script downloads the existing pool first. It uploads pool files, then
+  `Packages`, then the signed `Release` files, and deletes pool files beyond the
+  retention window last. It verifies `InRelease` and `Release.gpg` against the
+  exported public key before uploading and, when `CDN_BASE_URL` is set,
+  re-fetches the published `InRelease` and the new pool file.
+- Inputs are environment variables documented at the top of the script:
+  `RELEASE_VERSION`, `BUCKET`, `ENDPOINT`, the `AWS_*` credentials used for the
+  feed, optional `DEB` (default `out/rbxport-<version>-linux-x86_64.deb`),
+  `APT_SIGNING_KEY` and optional `APT_SIGNING_PASSPHRASE`. The key is imported
+  into a temporary `GNUPGHOME` removed on exit and never appears in arguments or
+  output. Without `APT_SIGNING_KEY` the script warns and publishes nothing.
+- The runner needs `gpg`, `dpkg-deb`, `aws` and `node`.
+
+`scripts/apt-repo.test.mjs` covers the metadata, reproducibility, retention and
+signing arguments, and runs the real `apt-get`/`apt-cache` against a disposable
+signed `file:` repository to check install, upgrade, older-version pinning and
+refusal of unsigned or tampered indexes. It uses only generated fixtures and
+skips the signed APT case when `dpkg-deb`, `apt-get`, or `gpg` is missing.
+
+Release-owner steps before the first publication (not done by automation):
+create a dedicated signing key offline; store its armored secret as
+`APT_SIGNING_KEY` (and `APT_SIGNING_PASSPHRASE` if protected) in Kestra's
+protected secrets; publish the key fingerprint; add a final task to
+`projects.rbxport.release` that runs the script with the release's version,
+`.deb`, bucket and credentials and the two secrets; make sure the worker has
+the tools above; and confirm `apt/` is served at `download.rbxport.com`.
+Rotating the key means publishing the new public key and re-running a release;
+users replace `/etc/apt/keyrings/rbxport.asc`.
 
 ## Linux AppImage GTK hook
 
@@ -85,24 +132,28 @@ settings portal. Change the hook only in that file, and keep
 own copy and overwrite this one on every build, so `verify` fails after that
 upgrade: check the embedded hook's theme handling, then remove the pin.
 
+## Linux WebKitGTK baseline
+
+The AppImage bundles the WebKitGTK of the build host (`libwebkit2gtk-4.1-dev`,
+installed by `.github/actions/setup-builder`); the deb depends on the user's
+own. Releases before 2.54 can crash at exit (#566). `setup-builder` reports the
+build host's version and only warns, because a failure after the tag is cut
+leaves a half-published release. Moving the build host to 2.54+ (a newer image
+or a WebKitGTK build) is a runner change outside this repository, and a newer
+base raises the AppImage's glibc floor; do both deliberately, then make the
+check fail.
+
 ## Microsoft Store
 
-The `store-submit` job runs after the release publication job succeeds. It
-downloads the same run's Windows artifact and verifies the MSIX identity,
-publisher, x64 architecture, and language list before submission.
-
-The `microsoft-store` environment supplies `MS_STORE_PRODUCT_ID` and Partner
-Center credentials. The job configures the Microsoft Store Developer CLI and
-publishes the package for certification, then queries submission status.
-Certification is asynchronous: successful submission does not establish that
-the update is available in the Store. The former manual draft workflow is
-replaced by this release job.
+After R2 publication and verification, Kestra submits the verified MSIX to
+Microsoft Partner Center in parallel with the Nix pin update. The release
+runner uses the Microsoft Store Developer CLI to submit the package for
+certification and query its status. Certification is asynchronous.
 
 ## Operation and verification
 
-Read `node scripts/deploy.mjs --help` for supported inputs. `SKIP_TESTS=true`
-skips validation; `SKIP_VERSION_BUMP=true` reuses the current tagged version.
-These options do not establish that omitted checks passed.
+Read `node scripts/deploy.mjs --help` for supported inputs.
+`SKIP_VERSION_BUMP=true` reuses the current tagged version.
 
 Report local checks, CI, public-download verification, and Store certification
 separately. A workflow dispatch is the start of a release; confirm the exact

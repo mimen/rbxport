@@ -5,6 +5,7 @@ import {
   bpmRangeLimits,
   browseListVars,
   browseScale,
+  browseRowScale,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
   formatKey,
@@ -13,6 +14,19 @@ import {
   savePreferences,
   loadPreferences,
 } from "./preferences";
+
+describe("path mappings (#1057)", () => {
+  it("keeps rules out of preferences: stored JSON written before them loads exactly as before", () => {
+    const stored: Record<string, unknown> = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+    const loaded = sanitisePreferences(stored);
+    expect(sanitisePreferences(stored)).toEqual(loaded);
+    expect(loaded).toEqual({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } });
+    expect(loaded.advanced.protectLibrary).toBe(false);
+    expect(JSON.stringify(loaded)).not.toMatch(/pathMapping|pathRules/i);
+    expect(Object.keys(sanitisePreferences({})).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+    expect(Object.keys(loaded).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+  });
+});
 
 describe("sanitisePreferences", () => {
   it("keeps the chosen output device and treats anything else as the system default (#799)", () => {
@@ -88,6 +102,25 @@ describe("sanitisePreferences", () => {
     expect(DEFAULT_PREFERENCES.advanced.myTagComments).toBe(false);
     expect(sanitisePreferences({ advanced: { myTagComments: "yes" } }).advanced.myTagComments).toBe(false);
     expect(sanitisePreferences({ advanced: { myTagComments: true } }).advanced.myTagComments).toBe(true);
+  });
+
+  it("leaves audio-file tag writing off for fresh and existing users until it is switched on (#1238)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.writeMetadataTags).toBe(false);
+    // Nothing stored: a fresh user.
+    expect(sanitisePreferences({}).advanced.writeMetadataTags).toBe(false);
+    // Preferences saved by a version without the setting: the section is
+    // there, the key is not, and the user stays off after the upgrade.
+    const upgraded = sanitisePreferences({ advanced: { protectLibrary: false, myTagComments: true, doubleClickToEdit: true } });
+    expect(upgraded.advanced.writeMetadataTags).toBe(false);
+    expect(upgraded.advanced.myTagComments).toBe(true);
+    // Anything but a stored true is off.
+    for (const stored of ["yes", 1, null, "true", {}]) {
+      expect(sanitisePreferences({ advanced: { writeMetadataTags: stored } }).advanced.writeMetadataTags).toBe(false);
+    }
+    expect(sanitisePreferences({ advanced: { writeMetadataTags: true } }).advanced.writeMetadataTags).toBe(true);
+    // And it survives a save and load.
+    const on = sanitisePreferences({ advanced: { writeMetadataTags: true } });
+    expect(sanitisePreferences({ ...on }).advanced.writeMetadataTags).toBe(true);
   });
 
   it("analyses the key unless Analyze key is switched off", () => {
@@ -179,6 +212,35 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("keeps the search-folder list as a list, so a folder with a semicolon stays one folder (#454)", () => {
+    // [OBS rekordbox 7.2.19 static] rekordbox joins `AutoRelocateSearchPaths`
+    // with `;` and splits it back, so such a name becomes two entries
+    // [hypothesis]. rbxport stores a JSON array and is not subject to that.
+    const folders = ["/Volumes/a;b/Music", "/Volumes/c"];
+    const saved = JSON.stringify({ advanced: { relocateFolders: folders } });
+    const out = sanitisePreferences(JSON.parse(saved));
+    expect(out.advanced.relocateFolders).toEqual(folders);
+  });
+
+  it("restoring the four boxes' defaults leaves the folder list alone (#454)", () => {
+    // [OBS rekordbox 7.2.19 static, `DetailAutoRelocate::reset`] reset sets
+    // the four toggles to 1, 1, 1, 0 and does not clear the folder list.
+    // rbxport has no reset button; the same state is a stored object with the
+    // four defaults and a folder list, which must read back with both intact.
+    const out = sanitisePreferences({
+      advanced: {
+        relocateFolders: ["/Volumes/Tunes"],
+        relocateMusic: true,
+        relocateVideo: true,
+        relocateDesktop: true,
+        relocateUserFolders: false,
+      },
+    }).advanced;
+    expect([out.relocateMusic, out.relocateVideo, out.relocateDesktop, out.relocateUserFolders])
+      .toEqual([true, true, true, false]);
+    expect(out.relocateFolders).toEqual(["/Volumes/Tunes"]);
+  });
+
   it("checks for updates unless the store plainly says not to", () => {
     // A store written before the switch existed has no such key.
     expect(sanitisePreferences({ advanced: {} }).advanced.checkUpdates).toBe(true);
@@ -190,10 +252,11 @@ describe("sanitisePreferences", () => {
 
 
 
-  it("copies a device playlist's missing tracks by default and keeps each other choice (#198)", () => {
-    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("copy");
+  it("asks before copying a device playlist's missing tracks by default and keeps each stored choice (#568)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "copy" } }).advanced.deviceImportMissing).toBe("copy");
     for (const choice of ["copy", "ask", "matched", "cancel"] as const) {
       expect(sanitisePreferences({ advanced: { deviceImportMissing: choice } }).advanced.deviceImportMissing).toBe(choice);
     }
@@ -317,4 +380,17 @@ it("persists the global R1 preference and defaults old settings to off", () => {
     vi.unstubAllGlobals();
   }
 
+});
+
+describe("browseRowScale (#575 rig capture of rekordbox 7.2.14)", () => {
+  it("is 1 at both default stops and matches the captured pixel ratios within 0.02", () => {
+    expect(browseRowScale(BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT)).toBe(1);
+    // Font Size 4 vs default at smallest Line Space: 43px / 23px.
+    expect(browseRowScale(4, BROWSE_SCALE_DEFAULT)).toBeCloseTo(43 / 23, 1);
+    expect(Math.abs(browseRowScale(4, 2) - 43 / 23)).toBeLessThan(0.02);
+    expect(Math.abs(browseRowScale(0, 2) - 15 / 23)).toBeLessThan(0.02);
+    // Line Space 4 vs 0: 22px / 15px.
+    expect(Math.abs(browseRowScale(2, 4) / browseRowScale(2, 0) - 22 / 15)).toBeLessThan(0.02);
+    expect(browseRowScale(99, 99)).toBe(1);
+  });
 });

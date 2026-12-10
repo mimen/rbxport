@@ -154,6 +154,38 @@ it("offers the four same-name folder choices, Import as a copy first and chosen 
   expect(update).toHaveBeenCalledWith("advanced", { folderDropClash: "ask" });
 });
 
+describe("Audio file tags (#1238)", () => {
+  const LABEL = "Write metadata edits to the audio file's tags";
+
+  function mountTags(writeMetadataTags: boolean) {
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, writeMetadataTags } };
+    act(() => root.render(
+      <PreferencesProvider value={{ preferences, update, reset: vi.fn() }}>
+        <AdvancedPane tab="browse" summary={null} />
+      </PreferencesProvider>,
+    ));
+  }
+
+  it("is off by default and says that turning it on modifies music files", () => {
+    mountTags(DEFAULT_PREFERENCES.advanced.writeMetadataTags);
+    expect(switchLabelled(LABEL)?.checked).toBe(false);
+    expect(host.textContent).toContain("Turning this on modifies your music files.");
+    expect(host.textContent).toContain("Only MP3, AIFF and FLAC files can be written");
+  });
+
+  it("stores the choice only when the switch is flipped", () => {
+    mountTags(false);
+    expect(update).not.toHaveBeenCalled();
+    act(() => switchLabelled(LABEL)?.click());
+    expect(update).toHaveBeenCalledWith("advanced", { writeMetadataTags: true });
+  });
+
+  it("shows the switch on when the setting is stored on", () => {
+    mountTags(true);
+    expect(switchLabelled(LABEL)?.checked).toBe(true);
+  });
+});
+
 describe("My Tag", () => {
   const LABEL = 'Add "My Tag" to the "Comments"';
 
@@ -375,4 +407,70 @@ describe("Database management", () => {
     expect(host.textContent).toContain("Failed to switch Master Database.");
     expect(select!.value).toBe(local.masterDb);
   });
+});
+
+it("renames a track colour on Enter, and an emptied name is the stock one again", async () => {
+  const setColorName = vi.fn().mockResolvedValue(1);
+  __setBackend({
+    listBackups,
+    colorNames: () => Promise.resolve(["Pink", "Red", "Orange", "Yellow", "Green", "Peak", "Blue", "Purple"]),
+    onLibraryChanged: () => () => {},
+    onLibraryReady: () => () => {},
+    edits: { setColorName },
+  } as unknown as Backend);
+  mount(false);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  const section = host.querySelector('section[aria-label="Color"]');
+  const inputs = [...(section?.querySelectorAll<HTMLInputElement>("input") ?? [])];
+  expect(inputs.map((i) => i.value)).toEqual(["Pink", "Red", "Orange", "Yellow", "Green", "Peak", "Blue", "Purple"]);
+  expect(inputs[5]?.previousElementSibling?.getAttribute("data-color")).toBe("Aqua");
+
+  const type = (input: HTMLInputElement, text: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const enter = async (input: HTMLInputElement) => {
+    act(() => {
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  };
+  const first = inputs[0]!;
+  act(() => first.focus());
+  type(first, "  Opener ");
+  await enter(first);
+  expect(setColorName).toHaveBeenLastCalledWith(1, "Opener");
+
+  const peak = inputs[5]!;
+  act(() => peak.focus());
+  type(peak, "");
+  await enter(peak);
+  expect(setColorName).toHaveBeenLastCalledWith(6, "");
+  expect(peak.value).toBe("Aqua");
+});
+
+it("leaves the colour names alone while the library is protected", () => {
+  __setBackend({
+    listBackups,
+    colorNames: () => Promise.resolve(["Pink", "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple"]),
+    onLibraryChanged: () => () => {},
+    onLibraryReady: () => () => {},
+  } as unknown as Backend);
+  mount(true);
+  const inputs = [...host.querySelectorAll<HTMLInputElement>('section[aria-label="Color"] input')];
+  expect(inputs).toHaveLength(8);
+  expect(inputs.every((i) => i.disabled)).toBe(true);
+});
+
+it("rejected rename restores the persisted name", async () => {
+  const setColorName = vi.fn().mockRejectedValue(new Error("write refused"));
+  __setBackend({listBackups, colorNames: () => Promise.resolve(["Pink", "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple"]), onLibraryChanged: () => () => {}, onLibraryReady: () => () => {}, edits: {setColorName}} as unknown as Backend);
+  mount(false);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="Color 1"]')!;
+  act(() => { input.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Not saved"); input.dispatchEvent(new Event("input", {bubbles: true})); });
+  await act(async () => { input.blur(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(host.textContent).toContain("write refused");
+  expect(input.value).toBe("Pink");
 });

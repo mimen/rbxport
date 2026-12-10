@@ -32,6 +32,7 @@ import {
   beatCountText,
   detailWaveWindow,
   detailWaveOriginMs,
+  pcmOpeningAttackMs,
   clickSeconds,
   isClick,
   ZOOM_STEPS,
@@ -805,15 +806,25 @@ describe("detailWaveWindow", () => {
   });
 });
 
-describe("detailWaveOriginMs", () => {
-  it("removes DFBL's fractional MP3 encoder delay without dropping whole PWV7 columns", () => {
-    const bytes = new Uint8Array(12 * 3);
-    bytes.set([7, 40, 103], 7 * 3);
-    expect(detailWaveOriginMs(25, bytes, 3)).toBeCloseTo(25, 6);
+describe("detail waveform origin", () => {
+  it("preserves fractional delay correction when source audio corroborates it", () => {
+    expect(detailWaveOriginMs(50, 25)).toBeCloseTo(25, 6);
   });
 
-  it("does not align a waveform that already has audio at its origin", () => {
-    expect(detailWaveOriginMs(25, new Uint8Array([1, 2, 3, 0, 0, 0]), 3)).toBe(0);
+  it("leaves matching attacks and unavailable source timing unchanged", () => {
+    expect(detailWaveOriginMs(50, 46.5)).toBe(0);
+    expect(detailWaveOriginMs(50, 51)).toBe(0);
+    expect(detailWaveOriginMs(50, null)).toBe(0);
+    expect(detailWaveOriginMs(100, 25)).toBe(0);
+  });
+
+  it("uses the first audible signed PCM peak and ignores noise and incomplete points", () => {
+    const bytes = new Uint8Array(25);
+    const pcm = new DataView(bytes.buffer);
+    pcm.setInt16(0, 12, true);
+    pcm.setInt16(12, -800, true);
+    expect(pcmOpeningAttackMs(bytes)).toBe(1.5);
+    expect(pcmOpeningAttackMs(bytes.subarray(0, 13))).toBeNull();
   });
 });
 
@@ -862,6 +873,19 @@ describe("beatCountText", () => {
     expect(beatCountText(downbeat + 0.001, 136, "position", [], shiftedGrid)).toBe("9.1 Bars");
     // A backwards scrub must cross the same boundary in reverse.
     expect(beatCountText(downbeat - 0.001, 136, "position", [], shiftedGrid)).toBe("8.4 Bars");
+  });
+
+  it("counts from Set 1st Bar's beat, and down to it before (Horizon: bar 1 on beat 7)", () => {
+    const grid = {
+      times: Uint32Array.from({ length: 12 }, (_, i) => 61 + i * 345),
+      numbers: Uint8Array.from({ length: 12 }, (_, i) => (i + 2) % 4 + 1),
+      tempos: new Uint16Array(12).fill(17_400),
+    };
+    const at = (beat: number) => grid.times[beat]! / 1000;
+    expect([0, 1, 2, 5, 6, 7, 10].map((beat) => beatCountText(at(beat), 174, "position", [], grid, grid.times[6])))
+      .toEqual(["-2.2 Bars", "-2.1 Bars", "-1.4 Bars", "-1.1 Bars", "1.1 Bars", "1.2 Bars", "2.1 Bars"]);
+    // Without it, the partial bar before the first downbeat is bar 1, as before.
+    expect(beatCountText(at(6), 174, "position", [], grid)).toBe("3.1 Bars");
   });
 
   it("follows an edited grid and tempo changes instead of the displayed BPM", () => {

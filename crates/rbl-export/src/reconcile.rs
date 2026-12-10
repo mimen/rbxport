@@ -1,17 +1,18 @@
 //! Retain device-only playlists/tracks and history while replacing the selected
 //! master-library portion. Device identities are never inferred from titles.
 use crate::{
-    snapshot::{Library, Snapshot},
+    snapshot::{Library, Playlist, Snapshot},
     sync_record::SyncRecord,
-    DeviceTrack, ExportError, Manifest, Result, SourcePlaylist, SourceTrack,
+    DeviceTrack, ExportError, ExportOptions, Manifest, Result, SourcePlaylist, SourceTrack,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 pub(crate) const DEVICE_PLAYLIST_ID_BASE: u64 = 1 << 63;
+/// Every query here reads the device, so a failure is a read failure.
 fn sql(e: impl std::fmt::Display) -> ExportError {
-    ExportError::OneLibrary(e.to_string())
+    ExportError::OneLibraryRead(e.to_string())
 }
 
 /// Establish one playlist ID namespace before planning or checking removals.
@@ -20,10 +21,17 @@ fn sql(e: impl std::fmt::Display) -> ExportError {
 /// Existing rbxport baselines already use one namespace and keep their edit checks.
 pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: Option<&Manifest>, db_id: u64) -> Option<SyncRecord> {
     let dir = crate::export_root(root).join("rekordbox");
-    let read = |name: &str, library: &Library| std::fs::read(dir.join(name)).ok()
-        .and_then(|bytes| crate::sync_record::parse(&bytes))
-        .filter(|r| r.db_id == db_id && db_id != 0)
-        .map(|mut r| {
+    let first_sync = previous.is_none();
+    let mut recorded_ids = BTreeSet::new();
+    let mut unique_master_ids = true;
+    let mut read = |name: &str, library: &Library| std::fs::read(dir.join(name)).ok()
+        .and_then(|bytes| crate::sync_record::parse_with_master_id_check(&bytes, first_sync))
+        .filter(|(r, _)| r.db_id == db_id && db_id != 0)
+        .map(|(mut r, unique)| {
+            if first_sync {
+                unique_master_ids &= unique;
+                recorded_ids.extend(r.device_ids.values().copied());
+            }
             let mut counts = BTreeMap::<u32, usize>::new();
             for id in r.device_ids.values() { *counts.entry(*id).or_default() += 1; }
             r.device_ids.retain(|master, id| counts.get(id) == Some(&1) && library.playlists.iter().any(|p| p.id == *id && p.folder == r.folders.contains(master)));
@@ -56,6 +64,13 @@ pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: O
             }
             if pairs.len() == count { break; }
         }
+        if first_sync && unique_master_ids {
+            let paired_folders = left.folders.iter().filter_map(|master| {
+                let id = left.device_ids.get(master)?;
+                Some((*id, *pairs.get(id)?))
+            }).collect();
+            pair_crossed_device_playlists(legacy, one, &recorded_ids, &paired_folders, &mut pairs);
+        }
     }
     let floor = previous.into_iter().flat_map(|m| &m.playlists).map(|p| p.export_id).max().unwrap_or(0);
     let ids = crate::snapshot::legacy_playlist_ids_with(legacy, one, floor, &pairs);
@@ -69,6 +84,49 @@ pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: O
     }))
 }
 
+/// Separately edited device libraries can give the same two IDs to two
+/// same-named playlists in opposite order. A clear permutation within proven
+/// folders takes precedence over the same-ID match. A move or content edit
+/// without a reciprocal match still reaches the existing conflict check.
+fn pair_crossed_device_playlists(
+    legacy: &Library, one: &Library, recorded_ids: &BTreeSet<u32>,
+    paired_folders: &BTreeMap<u32, u32>, pairs: &mut BTreeMap<u32, u32>,
+) {
+    let unique_ids = |library: &Library| {
+        let mut ids = BTreeSet::new();
+        library.playlists.iter().all(|p| p.id != 0 && ids.insert(p.id))
+    };
+    if paired_folders.len() < 2 || !unique_ids(legacy) || !unique_ids(one) { return; }
+    let right_children = unique_leaf_playlists(one);
+    let mut crossings = BTreeMap::new();
+    for ((parent, name), left) in unique_leaf_playlists(legacy) {
+        let (Some(left), Some(&right_parent)) = (left, paired_folders.get(&parent)) else { continue; };
+        let Some(Some(right)) = right_children.get(&(right_parent, name)) else { continue; };
+        if left.id != right.id && left.tracks == right.tracks
+            && !recorded_ids.contains(&left.id) && !recorded_ids.contains(&right.id)
+        {
+            crossings.insert(left.id, (left, *right));
+        }
+    }
+    for (id, (left, right)) in &crossings {
+        if let Some((other, reverse)) = crossings.get(&right.id) {
+            if reverse.id == *id && left.name == other.name && left.tracks != other.tracks {
+                pairs.insert(*id, right.id);
+            }
+        }
+    }
+}
+
+fn unique_leaf_playlists(library: &Library) -> BTreeMap<(u32, &str), Option<&Playlist>> {
+    let mut children = BTreeMap::new();
+    for playlist in library.playlists.iter().filter(|p| !p.folder) {
+        children.entry((playlist.parent, playlist.name.as_str()))
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(playlist));
+    }
+    children
+}
+
 #[allow(clippy::too_many_arguments, reason = "shared validated playlist record accompanies the snapshot")]
 pub fn prepare(
     root: &Path,
@@ -77,7 +135,7 @@ pub fn prepare(
     tracks: &[SourceTrack],
     playlists: &[SourcePlaylist],
     db_id: u64,
-    keep_unlisted: bool,
+    options: &ExportOptions<'_>,
     record: Option<&SyncRecord>,
 ) -> Result<Prepared> {
     // The library's entries, by track key, before any track is tied to the
@@ -105,20 +163,51 @@ pub fn prepare(
     let Some(current) = before.merged_library_above(recorded) else {
         return Ok(Prepared { tracks, playlists, device_additions: BTreeSet::new() });
     };
+    identify_playlists(&mut playlists, previous, record, before);
+    if let Some(invalid) = options.invalid_playlist_timestamps {
+        protect_foreign_membership(before, previous, db_id, &playlists, invalid)?;
+    }
     let existing_sources = sources(root, before)?;
     identify_tracks(&mut tracks, before, previous, db_id, &existing_sources);
-    identify_playlists(&mut playlists, previous, record, before);
     let (mut additions, dropped) = device_additions(before, previous, &keys, &playlists);
     if previous.is_none() {
         additions.extend(rekordbox_device_additions(before, record, &tracks, &playlists));
     }
     let kept: BTreeSet<u32> = additions.values().flatten().flatten().copied().collect();
-    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, keep_unlisted, &kept, &dropped)?;
+    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, options.keep_unlisted, &kept, &dropped)?;
     keep_device_additions(&tracks, &mut playlists, &additions)?;
-    if keep_unlisted {
+    if options.keep_unlisted {
         keep_stick_order(&mut playlists, previous);
     }
     Ok(Prepared { tracks, playlists, device_additions: additions.into_keys().collect() })
+}
+
+/// Unknown change times cannot authorize replacing foreign playlist entries.
+/// Even matching source rows can be skipped before publication if their audio
+/// fails, so a verified empty device playlist is the only safe foreign match.
+fn protect_foreign_membership(
+    before: &Snapshot,
+    previous: Option<&Manifest>,
+    db_id: u64,
+    playlists: &[SourcePlaylist],
+    invalid: &BTreeSet<u64>,
+) -> Result<()> {
+    let possible_owner = previous.filter(|m| m.db_id == db_id);
+    for p in playlists.iter().filter(|p| p.device_id != 0 && !p.device_only && !p.folder && invalid.contains(&p.id)) {
+        let owned = possible_owner.is_some_and(|m| {
+            m.playlists.iter().any(|old| {
+                old.export_id == p.device_id && old.library_id == p.id && !old.device_only && !old.folder
+            }) && m.baseline.as_ref().is_some_and(|baseline| stick_now(baseline, p.device_id).is_some())
+        });
+        if owned || stick_now(before, p.device_id).is_some_and(|members| members.is_empty()) {
+            continue;
+        }
+        return Err(ExportError::Conflict(format!(
+            "Cannot safely sync playlist '{}' over its existing USB copy because the library entry timestamps could not be read",
+            p.name,
+        )));
+    }
+    Ok(())
 }
 
 /// What [`prepare`] makes of a selection.
@@ -399,8 +488,10 @@ fn identify_tracks(
                 let unavailable = !track.source_path.is_file() || (source_changed && std::fs::File::open(&track.source_path).is_err());
                 if unavailable && source.source_path.is_file() {
                     let master_id = track.id;
+                    let master_origin = track.master_origin;
                     *track = source.clone();
                     track.id = master_id;
+                    track.master_origin = master_origin;
                     track.source_unavailable = true;
                     if let Some(device) = &mut track.device {
                         device.master_db_id = db_id;
@@ -589,6 +680,7 @@ fn retain_device_only(
         };
         playlists.push(SourcePlaylist {
             id: retained_id(p.id),
+            history_id: 0,
             device_id: p.id,
             device_only: !kept_owned.contains_key(&p.id),
             name: p.name.clone(),
@@ -731,7 +823,7 @@ fn sources_from_legacy(root: &Path, dir: &Path, before: &Snapshot, out: &mut BTr
     use rbl_pdb::PageType;
     let paired: BTreeMap<_, _> = before.one.iter().flat_map(|library| &library.tracks).map(|track| (track.id, track.path.as_str())).collect();
     let bytes = std::fs::read(dir.join("export.pdb"))?;
-    let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(sql)?;
+    let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(|e| ExportError::Conflict(format!("Cannot read the device library: {e}")))?;
     let names = |kind| -> BTreeMap<u32, String> {
         pdb.table(kind)
             .map(|t| {
@@ -754,13 +846,14 @@ fn sources_from_legacy(root: &Path, dir: &Path, before: &Snapshot, out: &mut BTr
         .unwrap_or_default()
     {
         let legacy_year = t.year;
-        out.entry(t.id).and_modify(|one| {
+        let id = before.legacy_track_id(t.id);
+        out.entry(id).and_modify(|one| {
             // Type 4 is the old generic M4A fallback. Borrow the more specific
             // ALAC fact only from this exact paired row/audio/origin identity.
             let origin = (u64::from(t.master_db_id), u64::from(t.master_content_id));
             if one.metadata.audio_file_type.is_none() && t.audio_file_type == 6
-                && paired.get(&t.id).is_some_and(|path| *path == t.file_path)
-                && origin.0 != 0 && origin.1 != 0 && before.identity.get(&t.id) == Some(&origin) {
+                && paired.get(&id).is_some_and(|path| *path == t.file_path)
+                && origin.0 != 0 && origin.1 != 0 && before.identity.get(&id) == Some(&origin) {
                 one.metadata.audio_file_type = Some(6);
             }
             if one.year == 0 && legacy_year != 0 {
@@ -886,6 +979,7 @@ pub fn all(
         .map(|p| {
             Ok(SourcePlaylist {
                 id: ids[&p.id],
+                history_id: 0,
                 device_id: p.id,
                 device_only: manifest
                     .and_then(|m| m.playlists.iter().find(|n| n.export_id == p.id))
@@ -907,4 +1001,27 @@ pub fn all(
         })
         .collect::<Result<_>>()?;
     Ok((tracks, playlists))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "disposable read-error fixtures fail immediately on setup errors")]
+mod read_error_tests {
+    use super::*;
+
+    #[test]
+    fn capturing_sources_from_an_unreadable_catalog_is_a_read_failure_and_writes_nothing() {
+        let source = tempfile::tempdir().unwrap();
+        let audio = source.path().join("a.mp3");
+        std::fs::write(&audio, [3; 128]).unwrap();
+        let tracks = vec![SourceTrack { id: 1, source_path: audio, title: "T".into(), ..Default::default() }];
+        let root = tempfile::tempdir().unwrap();
+        crate::export(root.path(), &tracks, &[]).unwrap();
+        let database = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        rbl_onelibrary::playlists::open_read_write(&database).unwrap().execute_batch("UPDATE content SET title=x'ff00fe'").unwrap();
+        let before = std::fs::read(&database).unwrap();
+        let error = capture_sources(root.path(), &Snapshot { one: Some(Library::default()), ..Snapshot::default() }).err().unwrap();
+        assert!(matches!(error, ExportError::OneLibraryRead(_)), "{error:?}");
+        assert!(!error.to_string().contains("write"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
 }

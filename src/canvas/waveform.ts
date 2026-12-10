@@ -46,6 +46,24 @@ export function strideOf(palette: WavePalette, detail: boolean): number {
   }
 }
 
+/** First detail point with height, after a short silent prefix. Color-only
+ * bits can be set in silent PWV3/PWV5 points. */
+export function detailWaveAttackColumn(data: Uint8Array, palette: WavePalette): number | null {
+  const stride = strideOf(palette, true);
+  const columns = Math.min(Math.floor(data.length / stride), 16);
+  for (let column = 0; column < columns; column += 1) {
+    const at = column * stride;
+    let hasHeight: boolean;
+    switch (palette) {
+      case "blue": hasHeight = ((data[at] ?? 0) & HEIGHT_MASK) !== 0; break;
+      case "rgb": hasHeight = (((data[at + 1] ?? 0) >> 2) & HEIGHT_MASK) !== 0; break;
+      case "3band": hasHeight = data.subarray(at, at + 3).some(value => value !== 0); break;
+    }
+    if (hasHeight) return column === 0 ? null : column;
+  }
+  return null;
+}
+
 /** The tag to ask the backend for, per palette and resolution. */
 export function waveformKindOf(palette: WavePalette, detail: boolean):
   "bands" | "bandsDetail" | "mono" | "monoDetail" | "colour" | "colourDetail" {
@@ -241,7 +259,7 @@ export function drawBands(
     // caller has already clipped that span at the file's start and end.
     if (low === 0 && mid === 0 && high === 0) {
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
 
@@ -413,7 +431,7 @@ export function drawColumns(
       // See the equivalent three-band path above: silence is a visible,
       // horizontal zero-amplitude line, not a hole in the file.
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
     ctx.fillStyle = peak.colour;
@@ -676,14 +694,18 @@ export function drawPreviewCues(
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const [letter, positionMs, colour] of cues) {
-    const at = Math.min(Math.max(positionMs / durationMs, 0), 1);
-    // Whole device pixels, so the square has a crisp edge at every DPR.
-    const x = Math.round(Math.min(at * width, width - size));
+    const x = previewBadgePixelLeft(positionMs, durationMs, width, size);
     ctx.fillStyle = colour ?? CUE_HOT;
     ctx.fillRect(x, 0, size, size);
     ctx.fillStyle = CUE_HOT_TEXT;
     ctx.fillText(letter, x + size / 2, size / 2);
   }
+}
+
+/** The hot badge starts on a whole device pixel and stays inside the strip. */
+function previewBadgePixelLeft(positionMs: number, durationMs: number, width: number, size: number): number {
+  const fraction = Math.min(Math.max(positionMs / durationMs, 0), 1);
+  return Math.round(Math.min(fraction * width, width - size));
 }
 
 /**
@@ -724,20 +746,30 @@ export function previewClickMs(
  */
 export function drawPreviewMemoryCues(
   ctx: CanvasRenderingContext2D, positions: readonly number[], durationMs: number, width: number, dpr: number,
-  colours: readonly number[] = [],
+  colours: readonly number[] = [], deviceHotCues?: readonly PreviewCue[],
 ): void {
   if (durationMs <= 0 || width <= 0 || positions.length === 0) return;
   const half = 3 * dpr;
   const height = 4 * dpr;
+  const badgeSize = PREVIEW_BADGE * dpr;
+  // USB catalogs can truncate the duration while storing cue times in milliseconds.
+  const endOfFractionalSecond = durationMs + 1000;
   for (const [index, position] of positions.entries()) {
-    if (position < 0 || position > durationMs || !Number.isFinite(position)) continue;
+    if (!Number.isFinite(position) || position < 0) continue;
+    const pastDuration = position > durationMs;
+    if (pastDuration && (!deviceHotCues || position >= endOfFractionalSecond)) continue;
     const own = memoryCueListColour(colours[index]);
     ctx.fillStyle = own ? memoryCueMarkerColour(own) : theme.color.cueHead.value;
-    const x = Math.round(position / durationMs * width);
+    const x = pastDuration ? Math.max(0, width - half) : Math.round(position / durationMs * width);
+    // A late hot cue can cover the entire right-edge triangle. Keep its
+    // badge in place and use the clear band below for the fractional cue.
+    const overlap = pastDuration && deviceHotCues?.some(([, at]) =>
+      previewBadgePixelLeft(at, durationMs, width, badgeSize) + badgeSize > x - half);
+    const y = overlap ? badgeSize : 0;
     ctx.beginPath();
-    ctx.moveTo(x - half, 0);
-    ctx.lineTo(x + half, 0);
-    ctx.lineTo(x, height);
+    ctx.moveTo(x - half, y);
+    ctx.lineTo(x + half, y);
+    ctx.lineTo(x, y + height);
     ctx.closePath();
     ctx.fill();
   }

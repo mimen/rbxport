@@ -61,18 +61,28 @@ fn canonical(code: [u8; 4]) -> Option<([u8; 4], u16)> {
     }
 }
 
+// A short header belongs to format validation, but a failed source read must
+// survive this preliminary scan.
+fn read_probe_field(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
+    match reader.read_exact(bytes) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Where an AIFF-C file's compression type is and what it says, or `None`
 /// for anything else. Leaves `file` wherever it stopped.
 fn find_compression(file: &mut File) -> io::Result<Option<(u64, [u8; 4], u16)>> {
     let mut header = [0_u8; 12];
-    if file.read_exact(&mut header).is_err() || &header[0..4] != b"FORM" || &header[8..12] != b"AIFC" {
+    if !read_probe_field(file, &mut header)? || &header[0..4] != b"FORM" || &header[8..12] != b"AIFC" {
         return Ok(None);
     }
     let mut at = 12_u64;
     for _ in 0..MAX_CHUNKS {
         let mut chunk = [0_u8; 8];
         file.seek(SeekFrom::Start(at))?;
-        if file.read_exact(&mut chunk).is_err() {
+        if !read_probe_field(file, &mut chunk)? {
             return Ok(None);
         }
         let size = u64::from(u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
@@ -85,10 +95,14 @@ fn find_compression(file: &mut File) -> io::Result<Option<(u64, [u8; 4], u16)>> 
             }
             let mut sample_size = [0_u8; 2];
             file.seek(SeekFrom::Start(data + 6))?;
-            file.read_exact(&mut sample_size)?;
+            if !read_probe_field(file, &mut sample_size)? {
+                return Ok(None);
+            }
             let mut code = [0_u8; 4];
             file.seek(SeekFrom::Start(data + 18))?;
-            file.read_exact(&mut code)?;
+            if !read_probe_field(file, &mut code)? {
+                return Ok(None);
+            }
             return Ok(Some((data + 18, code, u16::from_be_bytes(sample_size))));
         }
         // Chunks are padded to an even length.
@@ -193,6 +207,19 @@ mod tests {
 
     #[test]
     fn source_failure_stages_do_not_log_paths_or_change_errors() {
+        const ISOLATED: &str = "RBXPORT_TEST_AIFC_LOG_ISOLATED";
+        // Tracing's callsite cache is shared across test threads. Capture in
+        // a process running just this test so unrelated audio opens cannot
+        // race the scoped subscriber's registration.
+        if std::env::var_os(ISOLATED).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "aifc::tests::source_failure_stages_do_not_log_paths_or_change_errors"])
+                .env(ISOLATED, "1")
+                .output().unwrap();
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && output.contains("1 passed"), "{output}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("private-name-missing.aif");
         let original = File::open(&missing).err().unwrap();

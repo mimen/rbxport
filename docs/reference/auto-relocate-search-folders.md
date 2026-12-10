@@ -4,12 +4,36 @@
 
 Research record for #487 (settings to add Auto Relocate search folders). It
 compares rekordbox's "Auto Relocate Search Folders" preferences with what
-rbxport has. It is research only: Auto Relocate stays hidden and its settings
-are not exposed, because the product decision on #415 is still open.
+rbxport has. The search-folder settings are hidden from Preferences.
 
 Tags: `[OBS]` observed or read in evidence, `[ASSUME]` inferred,
 `[UNKNOWN]` not settled. The Windows rig (chris-win11) was off-limits for this
 ticket, so nothing here was observed live by this work.
+
+## Missing tracks reported in #433
+
+The report describes having to locate each missing track manually. The
+October 13 triage recorded that Auto Relocate was hidden at the time. At
+dev commit `fd13f4b`, **Auto Relocate** is available in the Missing File
+Manager and in a missing track's context menu. Its search-folder controls
+are hidden in Preferences. The default folder search looks for the stored
+filename under Music, Movies/Videos, and Desktop. Auto Relocate can also
+use a stored file ID on supported macOS volumes and search from the folder
+of the last match in the current run. A file outside the search locations
+can therefore stay missing, for example after moving a library to an
+external drive. The cause of the reported misses is unknown.
+
+To use manual relocation, open **File → Display All Missing Files**, select
+the missing tracks, and click **Relocate**. You can also choose **Relocate**
+from a missing track's context menu. Choose the new file for the first
+missing track. With more missing tracks selected, RBXport asks whether to
+find the others using that file's location. Choose **Yes** to look for the
+remaining selected tracks by filename at the inferred destination root or
+at their corresponding paths under that root. This helps when a folder
+tree moved together. Tracks without a usable match remain in the list.
+Run Relocate again for those tracks, or choose **No** at the prompt to pick
+the next file yourself. Canceling the file chooser ends the current run,
+and files already relocated stay linked at their new paths.
 
 ## What rekordbox does
 

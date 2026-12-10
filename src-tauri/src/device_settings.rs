@@ -186,6 +186,7 @@ pub fn apply(current: &DeviceSettings, dto: &DeviceSettingsDto) -> AppResult<Dev
                 .iter()
                 .map(|c| ColorName { id: c.id, name: c.name.clone() })
                 .collect(),
+            property_7_3: existing.property_7_3.clone(),
         }),
         None => None,
     };
@@ -256,16 +257,28 @@ pub fn reference_stick_settings() -> ReferenceStickSettingsDto {
     }
 }
 
-/// The library rows a fresh stick's export starts from, given the defaults.
-pub fn library_defaults(dto: &StickDefaultsDto) -> StickSettings {
+/// The library rows a fresh stick's export starts from, given the defaults
+/// and the library's eight colour names, 1 to 8. rekordbox seeds a new
+/// stick's colour comments from the library's (Preferences › Advanced ›
+/// Browse › Color); a stick that has its own keeps them, and the device
+/// panel's Color tab edits those.
+pub fn library_defaults(dto: Option<&StickDefaultsDto>, color_names: &[String]) -> StickSettings {
     let mut settings = StickSettings::default();
-    if let Some(categories) = &dto.categories {
-        settings.categories = categories.iter().map(slot_from).collect();
+    if let Some(dto) = dto {
+        if let Some(categories) = &dto.categories {
+            settings.categories = categories.iter().map(slot_from).collect();
+        }
+        if let Some(sorts) = &dto.sorts {
+            settings.sorts = sorts.iter().map(slot_from).collect();
+        }
+        settings.sub_column = dto.sub_column;
     }
-    if let Some(sorts) = &dto.sorts {
-        settings.sorts = sorts.iter().map(slot_from).collect();
+    for color in &mut settings.colors {
+        let named = usize::try_from(color.id).ok().and_then(|id| id.checked_sub(1)).and_then(|at| color_names.get(at));
+        if let Some(name) = named.filter(|name| !name.is_empty()) {
+            color.name.clone_from(name);
+        }
     }
-    settings.sub_column = dto.sub_column;
     settings
 }
 
@@ -307,12 +320,18 @@ pub async fn write_device_defaults(path: String, defaults: StickDefaultsDto) -> 
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
-        if rbl_devices::inspect(mount).is_some() {
-            write_dev_defaults(mount, &defaults)?;
-        }
-        Ok(to_dto(&rbl_devices::settings::read(mount)))
+        initialize_device_defaults(mount, &defaults)
     })
     .await
+}
+
+fn initialize_device_defaults(mount: &Path, defaults: &StickDefaultsDto) -> AppResult<DeviceSettingsDto> {
+    // The Devices tree reports competing roots. General can still show the
+    // settings it read while the optional initialization skips that device.
+    if rbl_export::export_root_name(mount).is_ok() && rbl_devices::inspect(mount).is_some() {
+        write_dev_defaults(mount, defaults)?;
+    }
+    Ok(to_dto(&rbl_devices::settings::read(mount)))
 }
 
 /// Gives a stick that has no `DEVSETTING.DAT` the defaults. A stick that
@@ -323,15 +342,15 @@ pub fn write_dev_defaults(mount: &Path, dto: &StickDefaultsDto) -> AppResult<()>
     // If absent here, recheck under the publication lock before creating it.
     rbl_devices::settings::recover(mount)
         .map_err(|error| AppError::new(ErrorKind::Internal, error.to_string()))?;
-    let path = rbl_devices::settings::export_root(mount).join("DEVSETTING.DAT");
-    match std::fs::symlink_metadata(path) {
+    let root = rbl_export::export_root_name(mount).map_err(|error| crate::device_library::device_error(&error))?;
+    match std::fs::symlink_metadata(mount.join(root).join("DEVSETTING.DAT")) {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => return Err(AppError::new(ErrorKind::Internal, error.to_string())),
     }
     rbl_devices::settings::edit(mount, |current| -> AppResult<DeviceSettings> {
-        let path = rbl_devices::settings::export_root(mount).join("DEVSETTING.DAT");
-        match std::fs::symlink_metadata(path) {
+        let root = rbl_export::export_root_name(mount).map_err(|error| crate::device_library::device_error(&error))?;
+        match std::fs::symlink_metadata(mount.join(root).join("DEVSETTING.DAT")) {
             Ok(_) => return Ok(current.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
             Err(error) => return Err(AppError::new(ErrorKind::Internal, error.to_string())),
@@ -366,7 +385,9 @@ fn bad_value(field: &str, value: &str) -> AppError {
 /// device whose settings came back without a Device Library. The empty
 /// database starts from `defaults` (the pane's choices) so the Category,
 /// Sort, Column and Color tabs have rows to edit before any export. A
-/// stick that already has a database is read and left as it is.
+/// stick that already has a database is read and left as it is. The stick
+/// is written as the loaded library's, so a library that is not loaded or
+/// has no readable id is refused first.
 #[tauri::command]
 pub async fn ensure_device_library(
     state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
@@ -374,38 +395,48 @@ pub async fn ensure_device_library(
     defaults: Option<StickDefaultsDto>,
 ) -> AppResult<DeviceSettingsDto> {
     let state = std::sync::Arc::clone(&state);
-    crate::commands::blocking("ensure_device_library", move || {
-        let mount = Path::new(&path);
-        if !mount.is_dir() {
-            return Err(AppError::new(
-                ErrorKind::NotFound,
-                "That device is no longer connected. It may have been unplugged or renamed.",
-            ));
-        }
-        let library = defaults.as_ref().map(library_defaults);
-        // The library's tags go on the blank stick, as rekordbox puts them
-        // there the moment a drive is connected. A library not loaded yet
-        // gives none, and the stick gets its tags on its first export.
-        let (my_tags, db_id, cloud_db_id) = state
-            .read_db(|db| {
-                let conn = db.connection();
-                Ok((rbl_db::export_info::my_tags(conn)?, rbl_db::export_info::db_id(conn)?, rbl_db::export_info::cloud_db_id(conn)?))
-            })
-            .unwrap_or_default();
-        let my_tags: Vec<rbl_export::SourceMyTag> = my_tags.iter().map(crate::commands::source_my_tag).collect();
-        let sync = rbl_export::SyncSource { db_id, tree: Vec::new(), automatic: false, cloud_db_id };
-        let preferred_root = rbl_devices::list()
-            .into_iter()
-            .find(|device| device.mount_point == mount)
-            .and_then(|device| rbl_export::ExportRoot::for_file_system(&device.file_system));
-        rbl_export::create_library_with_root(mount, library.as_ref(), &my_tags, Some(&sync), preferred_root)
-            .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
-        if let Some(defaults) = &defaults {
-            write_dev_defaults(mount, defaults)?;
-        }
-        Ok(to_dto(&rbl_devices::settings::read(mount)))
-    })
-    .await
+    crate::commands::blocking("ensure_device_library", move || ensure_library(&state, Path::new(&path), defaults.as_ref())).await
+}
+
+/// [`ensure_device_library`] without the command wrapper.
+///
+/// The stick is written as the loaded library's: its sync record, manifest
+/// owner and tags name the library by id. A library that is not loaded, or
+/// has no id, or whose id cannot be read, owns nothing, so it is refused
+/// before the stick is touched, whether the stick is blank or already holds a
+/// database. Writing as owner 0 would let any other library without an id
+/// take the stick over (#774).
+fn ensure_library(state: &crate::state::AppState, mount: &Path, defaults: Option<&StickDefaultsDto>) -> AppResult<DeviceSettingsDto> {
+    if !mount.is_dir() {
+        return Err(AppError::new(
+            ErrorKind::NotFound,
+            "That device is no longer connected. It may have been unplugged or renamed.",
+        ));
+    }
+    let color_names: Vec<String> = state.library().map(|library| {
+        library.color_names().iter().map(|&name| name.to_owned()).collect()
+    }).unwrap_or_default();
+    let library = library_defaults(defaults, &color_names);
+    // The library's tags go on the blank stick, as rekordbox puts them
+    // there the moment a drive is connected.
+    let (my_tags, db_id, cloud_db_id) = state
+        .read_db(|db| {
+            let conn = db.connection();
+            Ok((rbl_db::export_info::my_tags(conn)?, rbl_db::export_info::owner_db_id(conn)?, rbl_db::export_info::cloud_db_id(conn)?))
+        })
+        .map_err(crate::commands::write_error)?;
+    let my_tags: Vec<rbl_export::SourceMyTag> = my_tags.iter().map(crate::commands::source_my_tag).collect();
+    let sync = rbl_export::SyncSource { db_id, tree: Vec::new(), automatic: false, cloud_db_id };
+    let preferred_root = rbl_devices::list()
+        .into_iter()
+        .find(|device| device.mount_point == mount)
+        .and_then(|device| rbl_export::ExportRoot::for_file_system(&device.file_system));
+    rbl_export::create_library_with_root(mount, Some(&library), &my_tags, Some(&sync), preferred_root)
+        .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
+    if let Some(defaults) = defaults {
+        write_dev_defaults(mount, defaults)?;
+    }
+    Ok(to_dto(&rbl_devices::settings::read(mount)))
 }
 
 /// Reads a stick's settings. Never fails on a stick that holds nothing:
@@ -437,7 +468,10 @@ pub async fn save_device_settings(
 
 impl From<rbl_devices::settings::SettingsError> for AppError {
     fn from(error: rbl_devices::settings::SettingsError) -> Self {
-        Self::new(ErrorKind::Internal, error.to_string())
+        match error {
+            rbl_devices::settings::SettingsError::Root(error) => crate::device_library::device_error(&error),
+            error => Self::new(ErrorKind::Internal, error.to_string()),
+        }
     }
 }
 
@@ -445,6 +479,7 @@ impl From<rbl_devices::settings::SettingsError> for AppError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn a_stick_with_nothing_shows_defaults_and_writes_no_library() {
@@ -506,6 +541,32 @@ mod tests {
     }
 
     #[test]
+    fn rekordbox_7_3_property_metadata_survives_settings_rebuild() {
+        use rbl_onelibrary::settings::PropertyMetadata73;
+        for meta in [
+            Some(PropertyMetadata73 { app_name: Some("rekordbox".into()), app_version: Some("7.3.0".into()) }),
+            Some(PropertyMetadata73 { app_name: None, app_version: None }),
+            None,
+        ] {
+            let stick = DeviceSettings {
+                dev: Some(DevSetting::default()),
+                library: Some(StickSettings { property_7_3: meta.clone(), ..StickSettings::default() }),
+                legacy_menus: None,
+                device_library_background: Some(0),
+                has_device_library: true,
+                has_one_library: true,
+            };
+            let mut dto = to_dto(&stick);
+            dto.device_name = "FRIDAY".to_owned();
+            let next = apply(&stick, &dto).unwrap().library.unwrap();
+            assert_eq!(next.device_name, "FRIDAY");
+            assert_eq!(next.property_7_3, meta);
+        }
+        // A fresh default carries none: no invented application values.
+        assert_eq!(StickSettings::default().property_7_3, None);
+    }
+
+    #[test]
     fn a_value_that_is_not_a_choice_is_refused() {
         let stick = DeviceSettings {
             dev: None,
@@ -560,6 +621,88 @@ mod tests {
         }
     }
 
+    fn write_catalog(stick: &Path, name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let catalog_dir = stick.join(name).join("rekordbox");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        let mut builder = rbl_pdb::build::FileBuilder::new(4096);
+        let property = rbl_pdb::rows::PdbProperty {
+            created_date: "2026-11-30".to_owned(),
+            background_color: 3,
+            ..Default::default()
+        };
+        builder.add_table(19, &[rbl_pdb::rows::property_row(&property).unwrap()]);
+        let catalog = catalog_dir.join("export.pdb");
+        let bytes = builder.finish();
+        std::fs::write(&catalog, &bytes).unwrap();
+        (catalog, bytes)
+    }
+
+    #[test]
+    fn ambiguous_roots_refuse_automatic_device_defaults() {
+        let stick = tempfile::tempdir().unwrap();
+        let catalogs = ["PIONEER", ".PIONEER"].map(|name| write_catalog(stick.path(), name));
+        assert!(rbl_devices::inspect(stick.path()).is_some());
+        assert!(rbl_devices::settings::read(stick.path()).dev.is_none());
+
+        let displayed = initialize_device_defaults(stick.path(), &defaults()).unwrap();
+        assert!(displayed.has_device_library);
+        assert_eq!(displayed.device_library_background_color_type, Some(3));
+        assert!(!displayed.has_dev_setting);
+
+        let error = write_dev_defaults(stick.path(), &defaults()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Malformed);
+        assert!(error.message.contains("Both PIONEER and .PIONEER"));
+        for (catalog, bytes) in catalogs {
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
+        }
+        for name in ["PIONEER", ".PIONEER"] {
+            assert!(!stick.path().join(name).join("DEVSETTING.DAT").exists());
+        }
+        assert!(!stick.path().join(".rbxport-publication").exists());
+        assert!(!stick.path().join(".rbxport-write.lock").exists());
+    }
+
+    #[test]
+    fn ambiguous_roots_refuse_manual_device_settings_edits() {
+        let stick = tempfile::tempdir().unwrap();
+        let catalogs = ["PIONEER", ".PIONEER"].map(|name| write_catalog(stick.path(), name));
+        let setting = stick.path().join("PIONEER/DEVSETTING.DAT");
+        let original = DevSetting::default().encode();
+        std::fs::write(&setting, &original).unwrap();
+        let shown = rbl_devices::settings::read(stick.path());
+        assert_eq!(shown.device_library_background, Some(3));
+        assert_eq!(shown.dev.as_ref().unwrap().color, WaveformColor::Blue);
+        let mut next = to_dto(&shown);
+        next.waveform_color = "rgb".to_owned();
+
+        let result = rbl_devices::settings::edit(stick.path(), |current| apply(current, &next));
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Malformed);
+        assert!(error.message.contains("Both PIONEER and .PIONEER"));
+        assert_eq!(std::fs::read(setting).unwrap(), original);
+        for (catalog, bytes) in catalogs {
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
+        }
+        assert!(!stick.path().join(".PIONEER/DEVSETTING.DAT").exists());
+        assert!(!stick.path().join(".rbxport-publication").exists());
+        assert!(!stick.path().join(".rbxport-write.lock").exists());
+    }
+
+    #[test]
+    fn defaults_are_written_to_the_only_catalog_root() {
+        for (name, other) in [("PIONEER", ".PIONEER"), (".PIONEER", "PIONEER")] {
+            let stick = tempfile::tempdir().unwrap();
+            let (catalog, bytes) = write_catalog(stick.path(), name);
+            let displayed = initialize_device_defaults(stick.path(), &defaults()).unwrap();
+
+            assert!(displayed.has_dev_setting);
+            assert_eq!(displayed.waveform_color, "rgb");
+            assert!(stick.path().join(name).join("DEVSETTING.DAT").is_file());
+            assert!(!stick.path().join(other).exists());
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn a_fresh_stick_is_given_a_devsetting_and_a_stick_with_one_keeps_it() {
         let stick = crate::test_stick::stick();
@@ -583,15 +726,24 @@ mod tests {
 
     #[test]
     fn the_library_defaults_start_from_the_reference_rows() {
-        let library = library_defaults(&defaults());
+        let library = library_defaults(Some(&defaults()), &[]);
         assert_eq!(library.categories.len(), StickSettings::default().categories.len());
         assert_eq!(library.sub_column, Some(5));
+        assert_eq!(library.colors, StickSettings::default().colors);
 
         let mut with_rows = defaults();
         with_rows.categories = Some(vec![MenuSlotDto {
             id: 1, menu_item: 1, name: "GENRE".to_owned(), seq: 1, visible: true,
         }]);
-        assert_eq!(library_defaults(&with_rows).categories.len(), 1);
+        assert_eq!(library_defaults(Some(&with_rows), &[]).categories.len(), 1);
+
+        // The library's colour names, whatever else the defaults say.
+        let mut names = rbl_db::COLOR_NAMES.map(str::to_owned).to_vec();
+        names[0] = "Opener".to_owned();
+        for library in [library_defaults(None, &names), library_defaults(Some(&defaults()), &names)] {
+            let colors: Vec<&str> = library.colors.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(colors, ["Opener", "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple"]);
+        }
 
         let mut bad = defaults();
         bad.key_display = "roman".to_owned();
@@ -703,6 +855,104 @@ mod tests {
             assert_eq!(std::fs::read(&pdb).unwrap(), before);
             assert_eq!(std::fs::read(&dev).ok(), dev_before);
         }
+    }
+
+    /// What a stick holds, as every file's path and bytes, to prove a refused
+    /// command wrote nothing.
+    fn stick_contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, &mut out);
+        out
+    }
+
+    /// An app with the fixture library loaded after `prepare` edits its
+    /// `djmdProperty.DBID`.
+    fn app_with_library_id(dir: &Path, stored: Option<&str>) -> tauri::App<tauri::test::MockRuntime> {
+        use tauri::Manager;
+        let location = rbl_db::fixture::build(dir, rbl_db::fixture::Shape::default()).unwrap();
+        if let Some(sql) = stored {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+            db.connection().execute_batch(sql).unwrap();
+        }
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::with_backups(dir.join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        app
+    }
+
+    fn ensure(app: &tauri::App<tauri::test::MockRuntime>, stick: &Path) -> AppResult<DeviceSettingsDto> {
+        use tauri::Manager;
+        tauri::async_runtime::block_on(ensure_device_library(app.state(), stick.to_string_lossy().into_owned(), None))
+    }
+
+    /// #774: the command writes a stick as the loaded library's. A library
+    /// that is not loaded, has no id (no row, or NULL) or has an unreadable
+    /// id owns nothing: every one of them is refused, blank or populated
+    /// stick, and the stick is untouched, not written as owner 0.
+    #[test]
+    fn a_library_without_a_readable_id_cannot_create_or_convert_a_stick() {
+        use tauri::Manager;
+        let populated = |legacy_only: bool| {
+            let stick = tempfile::tempdir().unwrap();
+            rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+            if legacy_only {
+                std::fs::remove_file(stick.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+            }
+            stick
+        };
+        let sticks = |dir: &Path| {
+            let blank = dir.join("blank");
+            std::fs::create_dir(&blank).unwrap();
+            [blank, populated(false).keep(), populated(true).keep()]
+        };
+
+        // No library loaded at all.
+        let unloaded = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(std::sync::Arc::new(crate::state::AppState::with_backups(unloaded.path().join("backups"))));
+        for stick in sticks(unloaded.path()) {
+            let before = stick_contents(&stick);
+            assert!(ensure(&app, &stick).is_err(), "unloaded {}", stick.display());
+            assert_eq!(stick_contents(&stick), before, "unloaded {}", stick.display());
+        }
+
+        for (label, edit) in [
+            ("no row", "DELETE FROM djmdProperty"),
+            ("NULL", "UPDATE djmdProperty SET DBID = NULL"),
+            ("zero", "UPDATE djmdProperty SET DBID = 0"),
+            ("text", "UPDATE djmdProperty SET DBID = 'abc'"),
+            ("2^53 real", "UPDATE djmdProperty SET DBID = 9007199254740992.0"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = app_with_library_id(dir.path(), Some(edit));
+            for stick in sticks(dir.path()) {
+                let before = stick_contents(&stick);
+                assert!(ensure(&app, &stick).is_err(), "{label}: {}", stick.display());
+                assert_eq!(stick_contents(&stick), before, "{label}: {}", stick.display());
+            }
+        }
+
+        // A library with an id still gives a blank stick its database.
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_library_id(dir.path(), None);
+        let blank = dir.path().join("blank");
+        std::fs::create_dir(&blank).unwrap();
+        assert!(ensure(&app, &blank).unwrap().has_device_library);
+        assert!(blank.join("PIONEER/rekordbox/exportLibrary.db").is_file());
     }
 
 }

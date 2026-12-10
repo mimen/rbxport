@@ -8,7 +8,7 @@
 use rbl_db::fixture::{self, playlist_id, track_id, Shape};
 use rbl_db::write::{
     CueRevision, FolderClash,
-    AnalysisRegistration, Changed, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
+    AnalysisRegistration, Changed, RatingRestore, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
     ATTRIBUTE_PLAYLIST, ROOT,
 };
 use rbl_db::{DbError, Library, OpenMode};
@@ -28,7 +28,13 @@ fn fixture_with(shape: Shape) -> Fixture {
 
 fn local_import_folder(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
-    if cfg!(windows) { raw.replace('\\', "/") } else { raw.into_owned() }
+    if cfg!(windows) { raw.replace('\\', "/") } else { rekordbox_spelling(&raw) }
+}
+
+/// A path or file name as rekordbox stores it: precomposed (NFC) on macOS.
+fn rekordbox_spelling(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if cfg!(target_os = "macos") { text.nfc().collect() } else { text.to_owned() }
 }
 
 fn fixture() -> Fixture {
@@ -442,7 +448,7 @@ fn undo_of_a_creation_refuses_when_the_new_row_changed_since() {
 #[test]
 fn an_intelligent_playlist_creation_and_rule_edit_undo_exactly() {
     let mut f = fixture();
-    let (id, made) = f.writer.create_smart_playlist_with_undo("Smart", ROOT, |id| format!("<NODE Id=\"{id}\"/>")).unwrap();
+    let (id, made) = f.writer.create_smart_playlist_with_undo("Smart", ROOT, None, |id| format!("<NODE Id=\"{id}\"/>")).unwrap();
     let first = format!("<NODE Id=\"{id}\"/>");
     let (_, edit) = f.writer.set_smart_list_with_undo(&id, "<NODE Id=\"2\"/>").unwrap();
     conflict(f.writer.undo_creation(&made), "the playlist's rule has changed since");
@@ -1347,8 +1353,9 @@ fn link(f: &Fixture, id: &str) -> (Option<String>, Option<String>, Option<String
 fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
     // [OBS static] rekordbox 7.2.19 modifyContentFilePath never writes FileNameL.
     // These cases start with ContentLink's drive bit and rb_data_status already
-    // consistent with the chosen drive and usn. Their transition rules are a
-    // separate #454 parity gap; this test guards the scoped filename repair.
+    // consistent with the chosen drive and usn, so neither moves. The
+    // rb_data_status transition has its own test; ContentLink's 0x80
+    // transition is still a #454 gap. This test guards the filename repair.
     for same_name in [true, false] {
         for source_usn in [0_i64, 57] {
             for mapped_drive in [false, true] {
@@ -1392,6 +1399,135 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
             }
         }
     }
+}
+
+#[test]
+fn relocating_marks_a_synced_track_changed_and_leaves_an_unsynced_one_at_zero() {
+    // [OBS static] rekordbox 7.2.19 modifyContentFilePath:
+    // rb_data_status = case when usn != 0 then 257 else 0 end (#454).
+    for (usn, before, expected) in [(Some(57_i64), 0_i64, 257_i64), (Some(57), 258, 257), (None, 257, 0), (Some(0), 257, 0)] {
+        for auto in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let chosen = dir.path().join("track000.mp3");
+            std::fs::write(&chosen, b"audio").unwrap();
+            let mut f = fixture();
+            f.conn().execute(
+                "UPDATE djmdContent SET usn = ?1, rb_data_status = ?2 WHERE ID = ?3",
+                params![usn, before, track_id(0)],
+            ).unwrap();
+            let moves = [(track_id(0), chosen.clone())];
+            let (_, edit) = if auto {
+                f.writer.relocate_with_undo(&moves).unwrap()
+            } else {
+                f.writer.relocate_manual_with_undo(&moves).unwrap()
+            };
+            let status = |f: &Fixture| -> i64 {
+                f.conn().query_row("SELECT rb_data_status FROM djmdContent WHERE ID = ?1", [track_id(0)], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(status(&f), expected, "usn={usn:?}, before={before}, auto={auto}");
+            f.writer.undo_relocation(&edit).unwrap();
+            assert_eq!(status(&f), expected, "Undo rewrites the row too");
+            f.writer.redo_relocation(&edit).unwrap();
+            assert_eq!(status(&f), expected);
+        }
+    }
+}
+
+/// Gives track 0 a `.DAT`, `.EXT`, `.2EX` and `.3EX` whose first three name
+/// `ppth` and whose `.3EX` has no `PPTH`; returns the four paths.
+fn analysis_with_ppth(f: &Fixture, ppth: &str) -> Vec<std::path::PathBuf> {
+    let location = f.writer.library().location().clone();
+    let relative = "/PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT";
+    let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
+    std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+    let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 250 }];
+    let mut paths = Vec::new();
+    for extension in ["DAT", "EXT", "2EX", "3EX"] {
+        let mut builder = rbl_anlz::AnlzBuilder::new();
+        if extension != "3EX" {
+            builder.path(ppth);
+        }
+        builder.beat_grid(&beats);
+        let file = rbl_anlz::sibling(&dat, extension);
+        std::fs::write(&file, builder.finish()).unwrap();
+        paths.push(file);
+    }
+    fixture::set_analysis_path(&location, 0, relative).unwrap();
+    paths
+}
+
+fn ppths(files: &[std::path::PathBuf]) -> Vec<Option<String>> {
+    files.iter().map(|file| rbl_anlz::Anlz::read(file).unwrap().path()).collect()
+}
+
+fn bytes_of(files: &[std::path::PathBuf]) -> Vec<Vec<u8>> {
+    files.iter().map(|file| std::fs::read(file).unwrap()).collect()
+}
+
+#[test]
+fn a_manual_relocate_that_renames_the_file_renames_ppth_and_undo_redo_follow() {
+    // [OBS rekordbox 7.2.14 Windows, #454] .DAT, .EXT and .2EX get the new
+    // name in PPTH; .3EX has none and is left alone.
+    for form in ["?/track000.mp3", "track000.mp3"] {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("renamed track.mp3");
+        std::fs::write(&chosen, b"audio").unwrap();
+        let mut f = fixture();
+        let files = analysis_with_ppth(&f, form);
+        let original = bytes_of(&files);
+        let (_, edit) = f.writer.relocate_manual_with_undo(&[(track_id(0), chosen.clone())]).unwrap();
+        let renamed = form.replace("track000.mp3", "renamed track.mp3");
+        assert_eq!(
+            ppths(&files),
+            vec![Some(renamed.clone()), Some(renamed.clone()), Some(renamed.clone()), None],
+            "the form {form:?} is kept, only its file name changes"
+        );
+        let after = bytes_of(&files);
+        assert_eq!(after[3], original[3], ".3EX is untouched");
+        assert!(after[..3].iter().zip(&original[..3]).all(|(new, old)| new.len() == old.len() + 2 * ("renamed track.mp3".len() - "track000.mp3".len())));
+        f.writer.undo_relocation(&edit).unwrap();
+        assert_eq!(bytes_of(&files), original, "Undo restores the analysis byte for byte");
+        f.writer.redo_relocation(&edit).unwrap();
+        assert_eq!(bytes_of(&files), after, "Redo renames it again");
+    }
+}
+
+#[test]
+fn a_manual_relocate_that_keeps_the_file_name_leaves_the_analysis_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("track000.mp3");
+    std::fs::write(&chosen, b"audio").unwrap();
+    let mut f = fixture();
+    let files = analysis_with_ppth(&f, "?/track000.mp3");
+    let original = bytes_of(&files);
+    let (_, edit) = f.writer.relocate_manual_with_undo(&[(track_id(0), chosen.clone())]).unwrap();
+    assert_eq!(bytes_of(&files), original);
+    f.writer.undo_relocation(&edit).unwrap();
+    f.writer.redo_relocation(&edit).unwrap();
+    assert_eq!(bytes_of(&files), original);
+}
+
+#[test]
+fn auto_relocate_does_not_touch_the_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("other name.mp3");
+    std::fs::write(&chosen, b"audio").unwrap();
+    let mut f = fixture();
+    let files = analysis_with_ppth(&f, "?/track000.mp3");
+    let original = bytes_of(&files);
+    f.writer.relocate_with_undo(&[(track_id(0), chosen)]).unwrap();
+    assert_eq!(bytes_of(&files), original);
+}
+
+#[test]
+fn a_manual_relocate_stores_a_windows_path_as_rekordbox_does() {
+    use rbl_db::write::rekordbox_folder_path as stored;
+    assert_eq!(stored("c:\\Users\\dj\\Music\\a.wav"), "C:/Users/dj/Music/a.wav");
+    assert_eq!(stored("d:/Music/a.wav"), "D:/Music/a.wav");
+    assert_eq!(stored("C:/Music/a.wav"), "C:/Music/a.wav");
+    assert_eq!(stored("/Users/dj/Music/a.wav"), "/Users/dj/Music/a.wav");
+    assert_eq!(stored("\\\\server\\share\\a.wav"), "\\\\server\\share\\a.wav", "UNC paths were not observed and are kept");
+    assert_eq!(stored("relative\\a.wav"), "relative\\a.wav");
 }
 
 #[test]
@@ -1910,6 +2046,44 @@ fn an_import_records_the_files_number_as_rekordbox_does() {
     let stored: String = f.one("SELECT rb_file_id FROM djmdContent WHERE ID = ?1", &[&id]);
     assert_eq!(stored, rbl_db::file_id::of(&path).to_string());
     assert_ne!(stored, "0");
+}
+
+/// #774: an imported row carries the library's id as its `MasterDBID`, read
+/// whatever class holds it. A blob used to fail the text read and be swallowed,
+/// so the row was written with no owner; a damaged id now refuses the import
+/// rather than writing a row no sync could match.
+#[test]
+fn an_import_names_the_library_by_its_id_whatever_class_holds_it() {
+    let audio = tempfile::tempdir().unwrap();
+    let (first, second) = (audio.path().join("One.wav"), audio.path().join("Two.wav"));
+    write_wav(&first, 2);
+    write_wav(&second, 3);
+    let mut f = fixture();
+    f.conn().execute_batch("UPDATE djmdProperty SET DBID = x'2031323334'").unwrap();
+    let id = f.writer.import_file(&first).unwrap();
+    let master: String = f.one("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[&id]);
+    assert_eq!(master, "1234");
+
+    // The batch import (`import_files`) reads it the same way.
+    let outcomes = f.writer.import_files(std::slice::from_ref(&second)).unwrap();
+    let rbl_db::write::ImportOutcome::Added(batched) = &outcomes[0] else { panic!("expected an added track") };
+    let master: String = f.one("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[batched]);
+    assert_eq!(master, "1234");
+
+    // A damaged id refuses the import; no row is written.
+    let third = audio.path().join("Three.wav");
+    write_wav(&third, 4);
+    let before: i64 = f.one("SELECT COUNT(*) FROM djmdContent", &[]);
+    for damaged in ["'abc'", "'0'", "x'fffe'", "'-5'"] {
+        f.conn().execute_batch(&format!("UPDATE djmdProperty SET DBID = {damaged}")).unwrap();
+        assert!(f.writer.import_file(&third).is_err(), "{damaged}");
+        assert!(f.writer.import_files(std::slice::from_ref(&third)).is_err(), "{damaged}");
+        assert_eq!(f.one::<i64>("SELECT COUNT(*) FROM djmdContent", &[]), before, "{damaged}");
+    }
+    // No id at all is not damage: the row just has no owner, as before.
+    f.conn().execute_batch("UPDATE djmdProperty SET DBID = NULL").unwrap();
+    let id = f.writer.import_file(&third).unwrap();
+    assert_eq!(f.one::<Option<String>>("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[&id]), None);
 }
 
 #[test]
@@ -2726,7 +2900,7 @@ fn a_bpm_typed_over_retimes_the_grid_and_sets_the_column() {
     let next: String = f.one("SELECT AnalysisDataPath FROM djmdContent WHERE ID = ?1", &[&track_id(0)]);
     assert_ne!(next, relative);
     assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().beat_grid().unwrap(), beats);
-    let rewritten = rbl_anlz::Anlz::read(&rbl_anlz::resolve(&location.share_root, &next)).unwrap();
+    let rewritten = rbl_anlz::Anlz::read(&rbl_anlz::resolve(&location.share_root, &next).unwrap()).unwrap();
     let grid = rewritten.beat_grid().unwrap();
     assert_eq!(grid.len(), 8);
     assert_eq!(grid[0].time_ms, 250, "the first beat stays where it was");
@@ -3017,6 +3191,28 @@ fn renaming_a_my_tag_refuses_a_name_its_category_already_has() {
     assert_eq!(category, "When");
     assert!(matches!(f.writer.rename_my_tag(MY_TAG_PEAK, ""), Err(DbError::WriteRefused(_))));
     assert!(matches!(f.writer.rename_my_tag("no-such-tag", "X"), Err(DbError::WriteRefused(_))));
+}
+
+#[test]
+fn renaming_a_track_colour_writes_its_comment_and_empty_puts_the_stock_name_back() {
+    let mut f = fixture();
+    let before: i64 = f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'");
+    let changed = f.writer.set_color_name(5, "  Peak  ").unwrap();
+    assert_eq!(changed.rows, 1);
+    assert!(changed.usn > before);
+    let (name, usn): (String, i64) = f.conn()
+        .query_row("SELECT Commnt, rb_local_usn FROM djmdColor WHERE ID = '5'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((name.as_str(), usn), ("Peak", changed.usn));
+    // The same name again is no change; the other seven are untouched.
+    assert_eq!(f.writer.set_color_name(5, "Peak").unwrap().rows, 0);
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdColor WHERE Commnt IN ('Pink', 'Red', 'Orange', 'Yellow', 'Aqua', 'Blue', 'Purple')"), 7);
+
+    f.writer.set_color_name(5, "").unwrap();
+    let name: String = f.one("SELECT Commnt FROM djmdColor WHERE ID = '5'", &[]);
+    assert_eq!(name, "Green");
+    assert!(matches!(f.writer.set_color_name(0, "X"), Err(DbError::WriteRefused(_))));
+    assert!(matches!(f.writer.set_color_name(9, "X"), Err(DbError::WriteRefused(_))));
 }
 
 #[test]
@@ -3515,6 +3711,138 @@ fn a_my_tag_reorder_undoes_and_redoes_exactly_and_refuses_a_changed_run() {
         s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
     assert_eq!(names, vec!["Situation", "Genre", "Mood"]);
+}
+
+fn my_tag_members(f: &Fixture) -> Vec<(String, String, i64)> {
+    let mut s = f.conn().prepare(
+        "SELECT ContentID, MyTagID, rb_local_deleted FROM djmdSongMyTag ORDER BY ContentID, MyTagID",
+    ).unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// #1053: a tag dragged within its category renumbers that run 1..N.
+#[test]
+fn dragging_a_my_tag_within_its_category_renumbers_the_run_and_undoes() {
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    let rows_before = my_tag_rows(&f);
+    // Genre holds House 1, Techno 2, Disco 5. Disco to the top.
+    let (changed, edit) = f.writer.move_my_tag_with_undo("800004", "800001", 0).unwrap();
+    assert_eq!(edit.categories(), ("800001", "800001"));
+    assert_eq!(edit.tag(), "800004");
+    assert_eq!(changed.rows, 3);
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800004".to_owned(), 1), ("800002".to_owned(), 2), ("800003".to_owned(), 3),
+    ]);
+    // Down again: past the end is the end.
+    f.writer.move_my_tag_with_undo("800004", "800001", 99).unwrap();
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800002".to_owned(), 1), ("800003".to_owned(), 2), ("800004".to_owned(), 3),
+    ]);
+    // Exact undo of the first move is refused while the second stands.
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    // A drop where the tag already is (and the run is dense) writes nothing.
+    let rows = my_tag_rows(&f);
+    let (changed, same) = f.writer.move_my_tag_with_undo("800004", "800001", 2).unwrap();
+    assert_eq!(changed.rows, 0);
+    assert!(same.is_empty());
+    assert_eq!(rows, my_tag_rows(&f));
+    assert_ne!(rows_before, rows);
+}
+
+/// #1053: a tag dragged into another category renumbers both runs, keeps
+/// every membership and exports under its new category in order.
+#[test]
+fn dragging_a_my_tag_into_another_category_renumbers_both_and_keeps_memberships() {
+    use rbl_db::fixture::{MY_TAG_CATEGORY, MY_TAG_PEAK};
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    f.writer.set_my_tags(&track_id(1), &ids(&["800003", MY_TAG_PEAK])).unwrap();
+    let members_before = my_tag_members(&f);
+    let situation_before = my_tag_run(&f, MY_TAG_CATEGORY);
+    let counter: i64 = f.one("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]);
+    // Techno (a member of track 1) into the situation category, second place.
+    let (changed, edit) = f.writer.move_my_tag_with_undo("800003", MY_TAG_CATEGORY, 1).unwrap();
+    assert_eq!(edit.categories(), ("800001", MY_TAG_CATEGORY));
+    assert!(changed.rows >= 3);
+    assert_eq!(my_tag_run(&f, "800001"), vec![("800002".to_owned(), 1), ("800004".to_owned(), 2)]);
+    let moved = my_tag_run(&f, MY_TAG_CATEGORY);
+    assert_eq!(moved.len(), situation_before.len() + 1);
+    assert_eq!(moved.iter().map(|(_, seq)| *seq).collect::<Vec<_>>(), (1..=moved.len() as i64).collect::<Vec<_>>());
+    assert_eq!(moved[1].0, "800003");
+    assert_eq!(f.one::<String>("SELECT ParentID FROM djmdMyTag WHERE ID = '800003'", &[]), MY_TAG_CATEGORY);
+    // Each renumbered row has its own update number, counted on from the counter.
+    assert_eq!(changed.usn, counter + changed.rows as i64);
+    assert_eq!(changed.usn, f.one::<i64>("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]));
+    // Memberships name the tag's id: untouched.
+    assert_eq!(members_before, my_tag_members(&f));
+    // The catalog (USB/OneLibrary export source) lists it under its new category.
+    let under: Vec<String> = rbl_db::export_info::my_tags(f.conn()).unwrap().into_iter()
+        .filter(|row| row.parent == MY_TAG_CATEGORY).map(|row| row.name).collect();
+    assert_eq!(under.len(), moved.len());
+    assert_eq!(under[1], "Techno");
+
+    // Undo puts back parents and the numbers there, the gap (5) included.
+    f.writer.undo_my_tag_move(&edit).unwrap();
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800002".to_owned(), 1), ("800003".to_owned(), 2), ("800004".to_owned(), 5),
+    ]);
+    assert_eq!(my_tag_run(&f, MY_TAG_CATEGORY), situation_before);
+    assert_eq!(members_before, my_tag_members(&f));
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    f.writer.redo_my_tag_move(&edit).unwrap();
+    assert_eq!(my_tag_run(&f, MY_TAG_CATEGORY), moved);
+
+    // Another change to either run since refuses Undo and writes nothing.
+    f.writer.create_my_tag("800001").unwrap();
+    let rows = my_tag_rows(&f);
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    assert_eq!(rows, my_tag_rows(&f));
+}
+
+/// #1053: moves the library would not make are refused, writing nothing.
+#[test]
+fn an_invalid_my_tag_drag_is_refused_and_writes_nothing() {
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    // A same-named tag already in the destination.
+    f.conn().execute(
+        "INSERT INTO djmdMyTag (ID, Seq, Name, Attribute, ParentID, UUID, rb_data_status, rb_local_data_status,
+             rb_local_deleted, rb_local_synced, usn, rb_local_usn, created_at, updated_at)
+         VALUES ('800010', 1, 'House', 0, '800005', 'uuid-800010', 0, 0, 0, 0, NULL, 1, '2026-01-01', '2026-01-01')",
+        [],
+    ).unwrap();
+    let rows = my_tag_rows(&f);
+    let counter: i64 = f.one("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]);
+    for (tag, category) in [
+        // A category cannot be dragged into a category.
+        ("800001", "800005"),
+        // Unknown, deleted, and a tag as the destination.
+        ("no-such-tag", "800001"),
+        ("800006", "800001"),
+        ("800002", "no-such-category"),
+        ("800002", "800003"),
+        // The same name under the destination.
+        ("800002", "800005"),
+    ] {
+        let result = f.writer.move_my_tag_with_undo(tag, category, 0);
+        assert!(matches!(result, Err(DbError::WriteRefused(_))), "{tag} -> {category}: {result:?}");
+        assert_eq!(rows, my_tag_rows(&f), "{tag} -> {category} must write nothing");
+    }
+    // A category already at the limit takes no more.
+    for n in 0..rbl_db::write::MY_TAG_LIMIT {
+        f.conn().execute(
+            "INSERT INTO djmdMyTag (ID, Seq, Name, Attribute, ParentID, UUID, rb_data_status, rb_local_data_status,
+                 rb_local_deleted, rb_local_synced, usn, rb_local_usn, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, '800005', ?1, 0, 0, 0, 0, NULL, 1, '2026-01-01', '2026-01-01')",
+            params![format!("9{n:05}"), n as i64 + 2, format!("Full {n}")],
+        ).unwrap();
+    }
+    let rows = my_tag_rows(&f);
+    let result = f.writer.move_my_tag_with_undo("800003", "800005", 0);
+    assert!(matches!(result, Err(DbError::WriteRefused(_))), "{result:?}");
+    assert_eq!(rows, my_tag_rows(&f));
+    assert_eq!(counter, f.one::<i64>("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]));
 }
 
 #[test]
@@ -4061,7 +4389,7 @@ fn embedded_cover_is_registered_with_thumbnails_and_never_replaces_custom_art() 
     tag.save_to_path(&path, WriteOptions::default()).unwrap();
     let id = f.writer.import_file(&path).unwrap();
     let relative: String = f.one("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&id]);
-    let filed = rbl_anlz::resolve(&f.writer.library().location().share_root, &relative);
+    let filed = rbl_anlz::resolve(&f.writer.library().location().share_root, &relative).unwrap();
     assert_eq!(std::fs::read(&filed).unwrap(), bytes);
     for (name, size) in [("artwork_s.jpg", 80), ("artwork_m.jpg", 240)] {
         let thumb = image::open(filed.with_file_name(name)).unwrap();
@@ -4161,7 +4489,7 @@ fn bpm_failure_keeps_the_old_grid_and_database_reference() {
     let mut f = fixture();
     let location = f.writer.library().location().clone();
     let relative = "/PIONEER/USBANLZ/test/ANLZ0000.DAT";
-    let dat = rbl_anlz::resolve(&location.share_root, relative);
+    let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
     std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
     let mut builder = rbl_anlz::AnlzBuilder::new();
     builder.beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 0 }]);
@@ -5178,13 +5506,13 @@ fn rating_comment_and_colour_skip_a_track_that_already_has_them() {
 }
 
 /// #458, #459: a file whose name holds "É" or "ä ö ü" imports like any
-/// other, in either Unicode form, and its row keeps the path byte for byte
-/// as it was handed in, which is what rekordbox stores for a dropped file
-/// (`juce::NSViewComponentPeer::getDroppedFiles` takes `-[NSURL path]`
-/// unchanged) [OBS static, rekordbox 7.2.19]. Importing the same path again
-/// finds the row rather than making a second one.
+/// other, in either Unicode form. Its row keeps the path as it was handed
+/// in, except that on macOS it is stored precomposed (NFC), as every row
+/// rekordbox makes there is, whatever form the file is named in on disk.
+/// Importing the same path again finds the row rather than making a second
+/// one.
 #[test]
-fn files_named_with_accents_import_and_keep_their_exact_path() {
+fn files_named_with_accents_import_and_keep_their_path() {
     use rbl_db::write::ImportOutcome;
 
     let root = tempfile::tempdir().unwrap();
@@ -5221,7 +5549,7 @@ fn files_named_with_accents_import_and_keep_their_exact_path() {
         let path = file.to_str().unwrap();
         let file_name = file.file_name().unwrap().to_str().unwrap();
         assert_eq!(folder, local_import_folder(file).as_bytes(), "FolderPath of {path}");
-        assert_eq!(name, file_name.as_bytes(), "FileNameL of {path}");
+        assert_eq!(name, rekordbox_spelling(file_name).as_bytes(), "FileNameL of {path}");
         // An untagged file is titled after its name, accents and all.
         assert_eq!(title, file.file_stem().unwrap().to_str().unwrap());
     }
@@ -5229,6 +5557,115 @@ fn files_named_with_accents_import_and_keep_their_exact_path() {
     let again = f.writer.import_files(&files).unwrap();
     assert!(again.iter().all(|o| matches!(o, ImportOutcome::Existing(_))), "{again:?}");
     assert_consistent(&f);
+}
+
+/// A file Finder names decomposed (`n` + U+0303), whose track rekordbox
+/// already holds under the precomposed path (U+00F1), is that track: a drop
+/// of its folder finds it instead of importing the file a second time, and so
+/// does a single import or a lookup. A row an earlier version stored with the
+/// decomposed bytes is found too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_decomposed_name_finds_the_track_rekordbox_stored_precomposed() {
+    use rbl_db::write::ImportOutcome;
+
+    let root = tempfile::tempdir().unwrap();
+    let nfd = root.path().join("Arca - Sen\u{303}orita.mp3");
+    let nfc = root.path().join("Arca - Se\u{f1}orita.mp3");
+    tagged_mp3(&nfd, &[]);
+
+    let mut f = fixture();
+    // The row as rekordbox makes it: path and name precomposed.
+    let added = f.writer.import_files(std::slice::from_ref(&nfc)).unwrap();
+    let [ImportOutcome::Added(id)] = &added[..] else { panic!("the precomposed path should import: {added:?}") };
+    let id = id.clone();
+    let (folder, name): (Vec<u8>, Vec<u8>) = f
+        .conn()
+        .query_row(
+            "SELECT CAST(FolderPath AS BLOB), CAST(FileNameL AS BLOB) FROM djmdContent WHERE ID = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(folder, nfc.to_str().unwrap().as_bytes());
+    assert_eq!(name, "Arca - Se\u{f1}orita.mp3".as_bytes());
+
+    let outcomes = f.writer.import_files(std::slice::from_ref(&nfd)).unwrap();
+    assert!(matches!(&outcomes[..], [ImportOutcome::Existing(found)] if *found == id), "{outcomes:?}");
+    assert_eq!(f.writer.track_id_at(&nfd).unwrap(), Some(id.clone()));
+    assert!(f.writer.import_file(&nfd).is_err(), "a single import is refused as already in the library");
+
+    // A row written byte for byte by an earlier version.
+    f.conn()
+        .execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![nfd.to_str().unwrap(), id])
+        .unwrap();
+    assert_eq!(f.writer.track_id_at(&nfc).unwrap(), Some(id.clone()));
+    assert!(f.writer.import_file(&nfc).is_err(), "the legacy row already owns the file");
+    let outcomes = f.writer.import_files(std::slice::from_ref(&nfc)).unwrap();
+    assert!(matches!(&outcomes[..], [ImportOutcome::Existing(found)] if *found == id), "{outcomes:?}");
+
+    let live: i64 = f
+        .conn()
+        .query_row("SELECT COUNT(*) FROM djmdContent WHERE rb_local_deleted = 0 AND ID = ?1", params![id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live, 1);
+    assert_consistent(&f);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_unicode_aliases_keep_the_exact_service_path_exception() {
+    use rbl_db::write::ImportOutcome;
+
+    let root = tempfile::tempdir().unwrap();
+    let nfd = root.path().join("Sen\u{303}orita.mp3");
+    let nfc = root.path().join("Se\u{f1}orita.mp3");
+    tagged_mp3(&nfd, &[]);
+
+    for (exact, alternate) in [(&nfd, &nfc), (&nfc, &nfd)] {
+        let mut f = fixture();
+        let id = track_id(0);
+        f.conn().execute(
+            "UPDATE djmdContent SET FolderPath = ?1, ServiceID = 1 WHERE ID = ?2",
+            params![exact.to_str().unwrap(), id],
+        ).unwrap();
+        assert_eq!(f.writer.track_id_at(exact).unwrap().as_deref(), Some(id.as_str()));
+        assert!(matches!(f.writer.import_files(std::slice::from_ref(exact)).unwrap().as_slice(),
+            [ImportOutcome::Existing(found)] if *found == id));
+        assert_eq!(f.writer.track_id_at(alternate).unwrap(), None);
+        assert!(matches!(f.writer.import_files(std::slice::from_ref(alternate)).unwrap().as_slice(),
+            [ImportOutcome::Added(found)] if *found != id));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn manual_relocate_stores_the_verified_precomposed_path_and_preserves_filename() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let chosen = root.path().join("Sen\u{303}orita.mp3");
+    let precomposed = root.path().join("Se\u{f1}orita.mp3");
+    std::fs::write(&chosen, b"audio").unwrap();
+
+    let mut f = fixture();
+    let id = track_id(0);
+    let before = link(&f, &id);
+    let (_, edit) = f.writer.relocate_manual_with_undo(&[(id.clone(), chosen.clone())]).unwrap();
+    let after = link(&f, &id);
+    let stored = after.0.as_deref().unwrap();
+    assert_eq!(stored, precomposed.to_str().unwrap());
+    assert_eq!(after.1, before.1);
+
+    let resolved = f.writer.library().real_folder_path(stored);
+    let resolved_metadata = std::fs::metadata(resolved).unwrap();
+    let chosen_metadata = chosen.metadata().unwrap();
+    assert_eq!((resolved_metadata.dev(), resolved_metadata.ino()),
+        (chosen_metadata.dev(), chosen_metadata.ino()));
+    f.writer.undo_relocation(&edit).unwrap();
+    assert_eq!(link(&f, &id), before);
+    f.writer.redo_relocation(&edit).unwrap();
+    assert_eq!(link(&f, &id), after);
 }
 
 // ------------------------------------------- Replace existing undo (#426)
@@ -5628,6 +6065,44 @@ fn undo_of_a_track_removal_refuses_a_playlist_changed_since() {
     assert_eq!(f.track_numbers(&list), [1, 2, 3]);
 }
 
+/// #864: Merge in the Duplicated File Manager removes tracks and their
+/// playlist entries through an edit that Undo and Redo replay exactly, and
+/// that refuses once a playlist has changed since.
+#[test]
+fn track_deletion_undoes_and_redoes_with_playlist_order() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2), track_id(3)]).unwrap();
+    let live = |f: &Fixture, id: &str| -> i64 { f.one("SELECT COUNT(*) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0", &[&id]) };
+    let before = members_of(&f, &list);
+    let entries = |f: &Fixture| -> i64 { f.one("SELECT COUNT(*) FROM djmdSongPlaylist WHERE rb_local_deleted = 0", &[]) };
+    let all_entries = entries(&f);
+
+    let (_, removal) = f.writer.delete_tracks_with_undo(&[track_id(1), track_id(2), track_id(1), "not-a-track".to_owned()]).unwrap();
+    assert_eq!(removal.tracks(), [track_id(1), track_id(2)]);
+    assert!(removal.memberships() >= 2, "the playlist entries go with the tracks");
+    assert_eq!(entries(&f), all_entries - i64::try_from(removal.memberships()).unwrap());
+    assert_eq!(live(&f, &track_id(1)), 0);
+    assert_eq!(live(&f, &track_id(0)), 1);
+    assert_eq!(f.track_numbers(&list), [1, 2], "the gaps close");
+
+    f.writer.undo_track_deletion(&removal).unwrap();
+    assert_eq!(live(&f, &track_id(1)), 1);
+    assert_eq!(live(&f, &track_id(2)), 1);
+    assert_eq!(members_of(&f, &list), before, "same rows, same order");
+    assert_eq!(entries(&f), all_entries);
+
+    f.writer.redo_track_deletion(&removal).unwrap();
+    assert_eq!(live(&f, &track_id(2)), 0);
+    assert_eq!(f.track_numbers(&list), [1, 2]);
+
+    f.writer.add_tracks(&list, &[track_id(4)]).unwrap();
+    let numbers = f.track_numbers(&list);
+    assert!(matches!(f.writer.undo_track_deletion(&removal), Err(DbError::Conflict(_))));
+    assert_eq!(f.track_numbers(&list), numbers, "nothing written");
+    assert_eq!(live(&f, &track_id(1)), 0, "nothing written");
+}
+
 /// A playlist's live membership rows as (row id, track id, `TrackNo`), in order.
 fn members_of(f: &Fixture, playlist: &str) -> Vec<(String, String, i64)> {
     let mut stmt = f.conn().prepare(
@@ -5958,4 +6433,134 @@ fn shared_master_paths_extra_aliases_exclude_cloud_but_keep_exact_raw_and_normal
     assert_eq!(f.writer.track_id_at(&second).unwrap(), Some(old.clone()));
     f.writer.relocate_manual_with_undo(&[(old.clone(), second)]).unwrap();
     assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&old]), stored);
+}
+
+#[test]
+fn confirmed_heading_deletion_is_one_exact_history_and_preserves_collection() {
+    let mut f = fixture();
+    let before = f.children(ROOT);
+    let folder = f.writer.create_folder("Heading folder", ROOT).unwrap();
+    let nested = f.writer.create_playlist("Nested", &folder).unwrap();
+    let other = f.writer.create_playlist("Heading list", ROOT).unwrap();
+    f.writer.add_tracks(&nested, &[track_id(0), track_id(1)]).unwrap();
+    f.writer.remove_tracks(&nested, &[track_id(1)]).unwrap();
+    let roots = vec![folder.clone(), other.clone()];
+    let expected = vec![folder.clone(), nested.clone(), other.clone()];
+    // A sibling arriving after confirmation is not silently included.
+    let later = f.writer.create_playlist("Later", ROOT).unwrap();
+    let content: String = f.one("SELECT GROUP_CONCAT(ID || ':' || BPM || ':' || FolderPath) FROM djmdContent", &[]);
+    let (_, deletion) = f.writer.delete_playlist_children_with_undo(&roots, &expected).unwrap();
+    assert_eq!(deletion.playlist_ids.len(), 3);
+    assert_eq!(deletion.membership_ids.len(), 1);
+    assert_eq!(f.children(ROOT), [before.clone(), vec![later.clone()]].concat());
+    assert_eq!(f.one::<String>("SELECT GROUP_CONCAT(ID || ':' || BPM || ':' || FolderPath) FROM djmdContent", &[]), content);
+    f.writer.restore_playlist(&deletion).unwrap();
+    assert_eq!(f.order(&nested), [track_id(0)]);
+    assert_eq!(f.children(ROOT), [before.clone(), roots, vec![later.clone()]].concat());
+    f.writer.redo_playlist_deletion(&deletion).unwrap();
+    assert_eq!(f.children(ROOT), [before, vec![later]].concat());
+}
+
+#[test]
+fn confirmed_heading_deletion_refuses_changed_or_unsupported_subtrees_atomically() {
+    let mut f = fixture();
+    let a = f.writer.create_playlist("First", ROOT).unwrap();
+    let b = f.writer.create_folder("Second", ROOT).unwrap();
+    let expected = vec![a.clone(), b.clone()];
+    let child = f.writer.create_playlist("Unconfirmed", &b).unwrap();
+    let before = f.children(ROOT);
+    assert!(f.writer.delete_playlist_children_with_undo(&expected, &expected).is_err());
+    assert_eq!(f.children(ROOT), before);
+    assert_eq!(f.children(&b).as_slice(), std::slice::from_ref(&child));
+    f.conn().execute("UPDATE djmdPlaylist SET Attribute = 99 WHERE ID = ?1", [&child]).unwrap();
+    assert!(f.writer.delete_playlist_children_with_undo(&expected, &[a, b.clone(), child.clone()]).is_err());
+    assert_eq!(f.children(ROOT), before);
+    assert_eq!(f.children(&b), [child]);
+}
+
+#[test]
+fn empty_heading_deletion_has_no_history() {
+    let mut f = fixture();
+    let before = f.children(ROOT);
+    let (changed, deletion) = f.writer.delete_playlist_children_with_undo(&[], &[]).unwrap();
+    assert_eq!(changed.rows, 0);
+    assert!(deletion.is_empty());
+    assert_eq!(f.children(ROOT), before);
+}
+
+#[test]
+fn confirmed_heading_redo_refuses_new_descendants_and_memberships() {
+    let mut f = fixture();
+    let first = f.writer.create_playlist("First", ROOT).unwrap();
+    let folder = f.writer.create_folder("Second", ROOT).unwrap();
+    let nested = f.writer.create_playlist("Nested", &folder).unwrap();
+    f.writer.add_tracks(&nested, &[track_id(0)]).unwrap();
+    let roots = [first.clone(), folder.clone()];
+    let expected = [first.clone(), folder.clone(), nested.clone()];
+    let (_, deletion) = f.writer.delete_playlist_children_with_undo(&roots, &expected).unwrap();
+    f.writer.restore_playlist(&deletion).unwrap();
+
+    // Another database writer can change the restored tree while this
+    // recorded Redo still exists. Refusing a change in the second root must
+    // also leave the first root live.
+    let sibling = f.writer.create_playlist("Unrelated root sibling", ROOT).unwrap();
+    let child = f.writer.create_playlist("New descendant", &folder).unwrap();
+    let root_before_redo = f.children(ROOT);
+    assert!(matches!(f.writer.redo_playlist_deletion(&deletion), Err(DbError::Conflict(_))));
+    assert_eq!(f.children(ROOT), root_before_redo);
+    assert_eq!(f.children(&folder), [nested.clone(), child.clone()]);
+    f.writer.delete_playlist(&child).unwrap();
+
+    f.writer.add_tracks(&nested, &[track_id(1)]).unwrap();
+    assert!(matches!(f.writer.redo_playlist_deletion(&deletion), Err(DbError::Conflict(_))));
+    assert_eq!(f.children(ROOT), root_before_redo);
+    assert_eq!(f.order(&nested), [track_id(0), track_id(1)]);
+    f.writer.remove_tracks(&nested, &[track_id(1)]).unwrap();
+
+    // With the confirmed rows unchanged, Redo works and leaves the newly
+    // added unrelated root sibling visible.
+    f.writer.redo_playlist_deletion(&deletion).unwrap();
+    let expected_roots = root_before_redo.into_iter()
+        .filter(|id| id != &first && id != &folder)
+        .collect::<Vec<_>>();
+    assert_eq!(f.children(ROOT), expected_roots);
+    assert!(expected_roots.contains(&sibling));
+}
+
+fn rating_row(f: &Fixture, id: &str) -> (i64, i64) {
+    f.writer.library().connection()
+        .query_row("SELECT COALESCE(Rating,0), rb_local_usn FROM djmdContent WHERE ID=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
+#[test]
+fn set_ratings_refuses_a_repeated_or_missing_track_and_writes_nothing() {
+    let mut f = fixture();
+    let before = (rating_row(&f, &track_id(0)), rating_row(&f, &track_id(1)));
+    let twice = f.writer.set_ratings(&[(track_id(0), 4), (track_id(0), 5)]);
+    assert!(matches!(twice, Err(DbError::WriteRefused(_))), "{twice:?}");
+    let missing = f.writer.set_ratings(&[(track_id(0), 4), ("no-such-track".to_owned(), 1), (track_id(1), 3)]);
+    assert!(matches!(missing, Err(DbError::WriteRefused(_))), "{missing:?}");
+    let stars = f.writer.set_ratings(&[(track_id(0), 6)]);
+    assert!(matches!(stars, Err(DbError::WriteRefused(_))), "{stars:?}");
+    assert_eq!((rating_row(&f, &track_id(0)), rating_row(&f, &track_id(1))), before);
+}
+
+#[test]
+fn restore_ratings_leaves_a_row_edited_since_the_write() {
+    let mut f = fixture();
+    let (a, b) = (track_id(0), track_id(1));
+    let previous = (rating_row(&f, &a).0, rating_row(&f, &b).0);
+    let usns = f.writer.set_ratings(&[(a.clone(), 5), (b.clone(), 4)]).unwrap();
+    assert_eq!(usns.len(), 2);
+    // Another edit of the first row, to the stars the import wrote.
+    f.writer.set_rating(&a, 5).unwrap();
+    let to_restore = |id: &str, old: i64, stars: u8, usn: i64| RatingRestore {
+        id: id.to_owned(), stars: u8::try_from(old).unwrap(), written_stars: stars, written_usn: usn };
+    let left = f.writer.restore_ratings(&[to_restore(&a, previous.0, 5, usns[0]), to_restore(&b, previous.1, 4, usns[1])]).unwrap();
+    assert_eq!(left, vec![a.clone()]);
+    assert_eq!(rating_row(&f, &a).0, 5, "the later edit stays");
+    assert_eq!(rating_row(&f, &b).0, previous.1, "the untouched row is put back");
+    let invalid = f.writer.restore_ratings(&[RatingRestore { id: b, stars: 9, written_stars: 4, written_usn: 0 }]);
+    assert!(matches!(invalid, Err(DbError::WriteRefused(_))));
 }

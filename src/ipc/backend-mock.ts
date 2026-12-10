@@ -23,6 +23,7 @@ import type {
   DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
 } from "./types";
 import { TREE_ROOT } from "./types";
+import { createMockPathMappings } from "./mock-path-mappings";
 import { gridSourceKey, applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
 import { toCamelot } from "@/lib/camelot";
 import { wholeBpm } from "@/lib/trackFilter";
@@ -433,6 +434,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   mockLogLine("debug", "rbxport_lib::logging", "logging to the browser preview");
   const playlistFixture = options.playlistFixture ?? readPlaylistFixtureFromUrl();
   const all = makeRows(trackCount);
+  /** Copies a Merge took out of the collection. */
+  const mergedAway = new Set<string>();
   // A disposable browser fixture for external file drops. It is opt-in and
   // survives a page reload so the collection view can verify the import.
   const dropFixture = readFlagFromUrl("dropFixture");
@@ -719,6 +722,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   // The library's colour names, `djmdColor.Commnt` by id: stock until
   // renamed.
   const colorNames: string[] = [...STOCK_COLOR_NAMES];
+  const libraryColors = () => colorNames.map((name, i) => ({ id: i + 1, name }));
   const myTagCategories: { id: string; name: string; tags: { id: string; name: string }[] }[] = [
     { id: "3", name: "Situation", tags: [{ id: "t-peak", name: "Peak" }, { id: "t-warm", name: "Warm-up" }] },
     { id: "2", name: "Components", tags: [{ id: "t-synth", name: "Synth" }, { id: "t-vocal", name: "Vocal" }] },
@@ -874,6 +878,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       ? [{ name: "DJ SSD", masterDb: "/Volumes/DJ SSD/PIONEER/Master/master.db", current: false }]
       : []),
   ];
+  let playlistContext = "mock-master-0";
+  let playlistSession = 0;
   let problem: LibraryProblem | null = readFlagFromUrl("libraryunavailable")
     ? { kind: "unavailable", masterDb: "/Volumes/DJ SSD/PIONEER/Master/master.db", defaultMasterDb }
     : readFlagFromUrl("nolibrary")
@@ -1010,6 +1016,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     else for (const track of looseTracks.get(device.path) ?? []) union.add(track);
     const tracks = union.size;
     const already = device.export;
+    // Read before the export is recorded below: a stick seen for the first
+    // time is otherwise born with a library of its own.
+    const settings = settingsOf(device.path);
     const reused = already?.ours === true ? Math.min(already.tracks, tracks) : 0;
     const removed = already?.ours === true ? Math.max(0, already.tracks - tracks) : 0;
     const tracksAdded = tracks - reused;
@@ -1024,7 +1033,6 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The export writes a library, which is what the tabs need. A stick
     // that had none takes the Preferences window's defaults, as the
     // real export does; one that had its own keeps them.
-    const settings = settingsOf(device.path);
     const fresh = !settings.hasLibrarySettings && defaults !== undefined;
     deviceSettings.set(device.path, {
       ...settings,
@@ -1040,6 +1048,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
             subColumn: defaults.subColumn,
           }
         : {}),
+      // The library's colour names go on a stick that had none of its own.
+      ...(settings.hasLibrarySettings ? {} : { colors: libraryColors() }),
       hasDeviceLibrary: true,
       hasOneLibrary: true,
       hasLibrarySettings: true,
@@ -1097,28 +1107,34 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     return state.generation;
   };
 
+  const createPlaylist = async (name: string, parent: string, index?: number) => {
+    const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
+    const id = `made-${nextId++}`;
+    membership.set(id, []);
+    insertUnder(parent, { id, name, kind: "playlist", depth, childCount: 0 }, index);
+    return { id, generation: await recordCreation(id, parent, "Create Playlist") };
+  };
+
   const edits: Edits = {
-    createPlaylist: (name, parent, index) => {
-      const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
-      const id = `made-${nextId++}`;
-      membership.set(id, []);
-      insertUnder(parent, { id, name, kind: "playlist", depth, childCount: 0 }, index);
-      return recordCreation(id, parent, "Create Playlist");
+    createPlaylist: async (name, parent, index) => (await createPlaylist(name, parent, index)).generation,
+    createPlaylistWithResult: async (name, parent, index, context) => {
+      if (context !== playlistContext) throw new Error("the selected library has changed");
+      return createPlaylist(name, parent, index);
     },
-    createFolder: (name, parent) => {
+    createFolder: (name, parent, index) => {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
-      insertUnder(parent, { id, name, kind: "folder", depth, expanded: true });
+      insertUnder(parent, { id, name, kind: "folder", depth, expanded: true }, index);
       return recordCreation(id, parent, "Create Folder");
     },
     // The mock keeps the rule and answers it back; it does not evaluate
     // one, so a made intelligent playlist opens empty here.
-    createSmartPlaylist: (name, parent, rule) => {
+    createSmartPlaylist: (name, parent, rule, index) => {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
       smartRules.set(id, rule);
       membership.set(id, []);
-      insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 });
+      insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 }, index);
       return recordCreation(id, parent, "Create Intelligent Playlist");
     },
     setSmartRule: async (playlist, rule) => {
@@ -1205,6 +1221,34 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       tree.splice(at + 1, end - at - 1, ...sorted.flat());
       const afterTree = treeSnapshot();
       return recordEdit({ label: "Sort Items", undo: () => restoreTree(before), redo: () => restoreTree(afterTree) });
+    },
+    playlistDeletionContext: () => ready ? Promise.resolve(playlistContext) : notReady(),
+    deletePlaylistChildren: async (roots, expected, context) => {
+      if (context !== playlistContext) throw new Error("the confirmed library has changed");
+      if (roots.length === 0 && expected.length === 0) return historyState();
+      const spans = roots.map(id => {
+        const at = tree.findIndex(node => node.id === id);
+        if (at < 0 || tree[at]?.depth !== 1) throw new Error("the confirmed playlists have changed");
+        return tree.slice(at, at + subtreeLength(at));
+      });
+      const actual = spans.flat();
+      if (new Set(expected).size !== expected.length || actual.length !== expected.length ||
+          actual.some(node => !expected.includes(node.id) || !["folder", "playlist", "smartPlaylist"].includes(node.kind))) {
+        throw new Error("the confirmed playlists have changed");
+      }
+      const beforeTree = treeSnapshot();
+      const beforeMembership = membershipSnapshot();
+      const doomed = new Set(expected);
+      for (let at = tree.length - 1; at >= 0; at -= 1) {
+        const node = tree[at];
+        if (node && doomed.has(node.id)) { tree.splice(at, 1); membership.delete(node.id); }
+      }
+      const afterTree = treeSnapshot();
+      const afterMembership = membershipSnapshot();
+      return recordEdit({ label: "Delete Playlist",
+        undo: () => { restoreTree(beforeTree); restoreMembership(beforeMembership); },
+        redo: () => { restoreTree(afterTree); restoreMembership(afterMembership); },
+      });
     },
     deletePlaylist: async (id) => {
       const beforeTree = treeSnapshot();
@@ -1293,6 +1337,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // (#508); a removal of nothing records nothing.
     removeFromTagList: (tracks) => recordTagListRemoval("Remove from Tag List", (t) => !tracks.includes(t)),
     clearTagList: () => recordTagListRemoval("Clear Tag List", () => false),
+    // The mock's collection is fixed, so a merge takes the copies out of the
+    // playlists and out of the duplicate list; undo puts both back.
+    mergeDuplicates: (representative, others) => {
+      if (others.length === 0 || others.includes(representative)) {
+        return Promise.reject(new Error("Choose a representative and at least one other copy."));
+      }
+      const before = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
+      for (const [playlist, members] of membership) {
+        membership.set(playlist, members.filter((t) => !others.includes(t)));
+      }
+      const after = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
+      for (const id of others) mergedAway.add(id);
+      const put = (state: Map<string, string[]>, away: boolean) => {
+        for (const [playlist, members] of state) membership.set(playlist, [...members]);
+        for (const id of others) { if (away) mergedAway.add(id); else mergedAway.delete(id); }
+      };
+      return recordEdit({
+        label: "Merge Duplicate Files",
+        undo: () => put(before, false),
+        redo: () => put(after, true),
+      });
+    },
     removeTracksFromPlaylist: (playlist, tracks) => {
       const before = [...membersOf(playlist)];
       const current = membersOf(playlist).filter((t) => !tracks.includes(t));
@@ -1434,6 +1500,26 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       await bump();
       return { ...made };
     },
+    moveMyTag: (tag, category, index) => {
+      const from = myTagCategories.find((c) => c.tags.some((t) => t.id === tag));
+      const to = myTagCategories.find((c) => c.id === category);
+      const item = from?.tags.find((t) => t.id === tag);
+      if (!from || !item) return Promise.reject(new Error(`no My Tag ${tag}`));
+      if (!to) return Promise.reject(new Error(`no My Tag category ${category}`));
+      if (from !== to) {
+        if (to.tags.length >= MY_TAG_LIMIT) return Promise.reject(new Error(`a My Tag category holds at most ${MY_TAG_LIMIT} tags`));
+        if (to.tags.some((t) => t.name === item.name)) return Promise.reject(new Error("An item with the same name already exists!"));
+      }
+      const snapshot = () => myTagCategories.map((c) => [...c.tags]);
+      const restore = (value: { id: string; name: string }[][]) => myTagCategories.forEach((c, i) => { c.tags = [...(value[i] ?? [])]; });
+      const before = snapshot();
+      from.tags = from.tags.filter((t) => t.id !== tag);
+      const rest = from === to ? from.tags : to.tags;
+      rest.splice(Math.min(index, rest.length), 0, item);
+      to.tags = rest;
+      const after = snapshot();
+      return recordEdit({ label: "Move My Tag", undo: () => restore(before), redo: () => restore(after) });
+    },
     renameMyTag: (id, name) => {
       if (name === "") return Promise.reject(new Error("a My Tag needs a name"));
       const category = myTagCategories.find((c) => c.id === id);
@@ -1445,6 +1531,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         return Promise.reject(new Error("An item with the same name already exists!"));
       }
       item.name = name;
+      return bump();
+    },
+    setColorName: (id, name) => {
+      const stock = STOCK_COLOR_NAMES[id - 1];
+      if (stock === undefined) return Promise.reject(new Error(`no track colour ${id}`));
+      colorNames[id - 1] = name.trim() || stock;
       return bump();
     },
     deleteMyTag: (id) => {
@@ -1637,6 +1729,17 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       found.cue.letter = letter;
       return cuesChanged(found.track, undefined);
     },
+    clearDuplicateHotCue: (track, letter, expected) => {
+      const list = cuesOf(track);
+      const slot = list.filter((cue) => !cue.memory && cue.letter === letter);
+      const ids = slot.map((cue) => cue.id).sort();
+      const requested = [...expected].sort();
+      if (ids.length < 2 || ids.length !== requested.length || ids.some((id, index) => id !== requested[index])) {
+        return failed("conflict", "the track's cues have changed since");
+      }
+      for (const cue of slot) list.splice(list.indexOf(cue), 1);
+      return cuesChanged(track, undefined);
+    },
     deleteCue: (cue) => {
       const found = findCue(cue);
       if (!found) return notFound(`no cue ${cue}`);
@@ -1655,15 +1758,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const duration = options?.durationMs ?? held.durationMs;
       const next = applyEditFrom(held.beats, options?.fromMs ?? null, edit, duration);
       if (next.length === 0) return failed("malformed", "That edit would leave the track without a beat.");
-      if (sameGrid(next, held.beats)) return wait(gridStateOf(held, track));
+      // Set 1st Bar keeps the beat nearest the playhead as bar 1's start.
+      const firstBarMs = edit.kind === "firstBar"
+        ? next.reduce((best, b) => Math.abs(b.timeMs - edit.timeMs) < Math.abs(best - edit.timeMs) ? b.timeMs : best, next[0]!.timeMs)
+        : held.firstBarMs;
+      if (sameGrid(next, held.beats) && firstBarMs === held.firstBarMs) return wait(gridStateOf(held, track));
       const label = edit.kind === "nudge"
         ? (edit.ms < 0 ? "Shift Beat Grid Left" : "Shift Beat Grid Right")
         : { double: "Double Tempo", halve: "Halve Tempo", downbeat: "Set Downbeat",
-          tempo: "Set Tempo", tap: "Tap Tempo", stretch: "Adjust Tempo", align: "Align Beat Grid" }[edit.kind];
-      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+          tempo: "Set Tempo", tap: "Tap Tempo", stretch: "Adjust Tempo", align: "Align Beat Grid", firstBar: "Set 1st Bar" }[edit.kind];
+      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.transaction = edit.kind === "tap" ? options?.transaction : undefined;
       held.redo = [];
       held.beats = next;
+      held.firstBarMs = firstBarMs;
       return gridChanged(track, held, options?.deviceSource);
     },
     gridUndo: (track, _deck, source) => {
@@ -1673,8 +1781,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       held.transaction = undefined;
       const previous = held.undo.pop();
       if (!previous) return notFound("Nothing to undo.");
-      held.redo.push({ beats: held.beats, label: previous.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+      held.redo.push({ beats: held.beats, label: previous.label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.beats = previous.beats;
+      held.firstBarMs = previous.firstBarMs;
       return gridChanged(track, held, source, source ? undefined : previous.bpm);
     },
     gridRedo: (track, _deck, source) => {
@@ -1684,16 +1793,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       held.transaction = undefined;
       const next = held.redo.pop();
       if (!next) return notFound("Nothing to redo.");
-      held.undo.push({ beats: held.beats, label: next.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+      held.undo.push({ beats: held.beats, label: next.label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.beats = next.beats;
+      held.firstBarMs = next.firstBarMs;
       return gridChanged(track, held, source, source ? undefined : next.bpm);
     },
     gridLock: (track, on) => {
-      const held = gridOf(track);
-      if (!held) return notFound("That track has no beat grid to edit.");
       if (track.startsWith("file:")) return refuse("Analysis Lock is set on a track in the collection, not on a device.");
-      held.locked = on;
-      return gridChanged(track, held, undefined, all.find((r) => r.id === track)?.bpmX100);
+      const row = all.find((r) => r.id === track);
+      if (!row) return notFound("That track is not in the library.");
+      if (on) analysisLocks.add(track);
+      else analysisLocks.delete(track);
+      // The real backend re-reads the row, so lists show the lock icon at once.
+      if (on) row.analysisLocked = true;
+      else delete row.analysisLocked;
+      void bump(false);
+      const held = gridOf(track);
+      if (held) {
+        held.locked = on;
+        return gridChanged(track, held, undefined, row.bpmX100);
+      }
+      for (const listener of gridListeners) listener(track);
+      return wait(analysisLockOnlyState(track));
     },
   };
 
@@ -1709,11 +1830,17 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     durationMs: number;
     beats: EditableBeat[];
     transaction?: string | undefined;
-    undo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
-    redo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
+    undo: { beats: EditableBeat[]; label: string; bpm?: number | undefined; firstBarMs?: number | undefined }[];
+    redo: { beats: EditableBeat[]; label: string; bpm?: number | undefined; firstBarMs?: number | undefined }[];
     locked: boolean;
+    /** Set 1st Bar's beat, as the real backend reads it from the `.EXT`. */
+    firstBarMs?: number | undefined;
   }
   const gridStore = new Map<string, HeldGrid>();
+  const analysisLocks = new Set<string>();
+  const analysisLockOnlyState = (trackId: string): GridState => ({
+    bpmX100: 0, beats: 0, canUndo: false, canRedo: false, locked: analysisLocks.has(trackId), lockable: true,
+  });
   const gridListeners = new Set<(trackId: string) => void>();
   const deviceListeners = new Set<() => void>();
   const analysisListeners = new Set<(trackId: string) => void>();
@@ -1735,7 +1862,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     for (let n = 0; n < count; n++) {
       beats.push({ number: (n % 4) + 1, tempoX100: row.bpmX100, timeMs: Math.round(n * beatMs) });
     }
-    const made = { trackId, beats, durationMs: row.durationSec * 1000, undo: [], redo: [], locked: false };
+    const made = { trackId, beats, durationMs: row.durationSec * 1000, undo: [], redo: [], locked: !source && analysisLocks.has(trackId) };
     gridStore.set(key, made);
     return made;
   };
@@ -1751,6 +1878,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     undoLabel: held.undo.at(-1)?.label ?? null,
     redoLabel: held.redo.at(-1)?.label ?? null,
     locked: held.locked,
+    firstBarMs: held.firstBarMs ?? null,
   });
   const gridChanged = async (trackId: string, held: HeldGrid, source?: DeviceTrackSource, metadataBpm = tempoX100(held.beats)): Promise<GridState> => {
     const row = all[Number.parseInt(trackId, 10) - 100000];
@@ -1914,6 +2042,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const failed = (kind: AppErrorDto["kind"], message: string) =>
     Promise.reject(Object.assign(new Error(message), { kind }));
   const refuse = (message: string) => failed("readOnly", message);
+  const pathMappings = createMockPathMappings();
+  /** Runs a synchronous mock step, turning a throw into a rejection. */
+  const settle = <T,>(step: () => T): Promise<T> => {
+    try { return wait(step()); } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))); }
+  };
   // An Undo or Redo refused because what it would write changed since, in
   // the real backend's words.
   const historyConflict = (action: "undo" | "redo", label: string, reason: unknown) =>
@@ -2170,6 +2303,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // caller mutate the backend's own state, and makes a list captured before
     // an edit appear to have changed by itself.
     playlistTree: () => (ready ? wait(tree.map((node) => ({ ...node }))) : notReady()),
+    playlistTreeSnapshot: () => (ready ? wait({ nodes: tree.map((node) => ({ ...node })), context: playlistContext }) : notReady()),
 
     openView: (spec: ViewSpec) => {
       // Every real command goes through `state.library()?`, so none of them
@@ -2415,11 +2549,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       });
       return wait(bytes);
     },
-    anyAnalysisLocked: (ids) => wait(ids.some(id => gridStore.get(gridSourceKey(id))?.locked === true)),
+    anyAnalysisLocked: (ids) => wait(ids.some(id => analysisLocks.has(id))),
+    anyAnalysisUnlocked: (ids) => wait(ids.some(id => all.some(row => row.id === id) && !analysisLocks.has(id))),
     gridState: (trackId, source) => {
       const held = gridOf(trackId, source);
-      if (!held) return notFound("That track has no beat grid.");
-      return wait(gridStateOf(held, trackId));
+      if (held) return wait(gridStateOf(held, trackId));
+      if (!source && all.some(row => row.id === trackId)) return wait(analysisLockOnlyState(trackId));
+      return notFound("That track has no beat grid.");
     },
 
     // The memory cue and the row's own hot cues, so the player's markers and
@@ -2616,6 +2752,16 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         cues: 8 * 1024 ** 2, beatGrids: 16 * 1024 ** 2, phrases: 4 * 1024 ** 2, other: 2 * 1024 ** 2 };
       return wait({ ...backupSizes });
     },
+    getPathMappings: () => wait(pathMappings.getPathMappings()),
+    discoverPathRoots: (parent) => wait(pathMappings.discoverPathRoots(parent)),
+    previewPathMappings: (rules) => wait(pathMappings.previewPathMappings(rules)),
+    savePathMappings: (rules) => settle(() => pathMappings.savePathMappings(rules)),
+    planMappedPathWrite: () => wait(pathMappings.planMappedPathWrite()),
+    writeMappedPaths: (request) => settle(() => {
+      // A read-only library refuses it, as the real command does.
+      if (!(options.writable ?? readFlagFromUrl("writable"))) throw Object.assign(new Error("Editing is locked while rekordbox is running. Quit rekordbox to enable editing."), { kind: "readOnly" });
+      return pathMappings.writeMappedPaths(request);
+    }),
     listBackups: () => wait([...backups.values()].filter(backup => backup.path.startsWith(`${backupDirectory}/rbexport-`) && backup.name.endsWith(".zip")).map(backup => ({ ...backup })).sort((a, b) => b.createdAt - a.createdAt)),
     backUpLibrary: () => wait(saveBackup()),
     backupProgress: () => wait({ ...backupProgress }),
@@ -3100,6 +3246,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         throw new Error(`${masterDb} is not a master.db`);
       }
       // The real app starts again on it; the mock marks it open.
+      if (databaseDrives.find(drive => drive.current)?.masterDb !== masterDb) {
+        playlistContext = `mock-master-${++playlistSession}`;
+      }
       for (const drive of databaseDrives) drive.current = drive.masterDb === masterDb;
     },
 
@@ -3121,6 +3270,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       };
     },
     setMenuLabels: () => wait(undefined),
+    setKeyboardCapture: () => wait(undefined),
     setMenuTargets: (targets) => {
       Object.assign(window, { __menuTargets: targets });
       return wait(undefined);
@@ -3196,7 +3346,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const index = Number.parseInt(trackId, 10) - 100000;
       const row = all[index];
       if (!row) return Promise.reject(new Error("That track is not in the library."));
-      if (gridOf(trackId)?.locked) return Promise.reject(new Error("This track's analysis is locked. Unlock it to analyze."));
+      if (analysisLocks.has(trackId)) return Promise.reject(new Error("This track's analysis is locked. Unlock it to analyze."));
       if (settings && !settings.bpmGrid && !settings.key) return Promise.reject(new Error("Select BPM / Grid or KEY to analyze."));
       // Every seventh track fails, so the failure path is exercised too.
       if (index % 7 === 6) {
@@ -3523,6 +3673,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     findDuplicates: (limit) => {
       const groups = new Map<string, RowDto[]>();
       for (const row of all) {
+        if (mergedAway.has(row.id)) continue;
         const key = `${row.title.toLowerCase()}\u0000${row.artist.toLowerCase()}`;
         groups.set(key, [...(groups.get(key) ?? []), row]);
       }
@@ -3671,6 +3822,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         categories: defaults?.categories ?? current.categories,
         sorts: defaults?.sorts ?? current.sorts,
         subColumn: defaults?.subColumn ?? current.subColumn,
+        colors: libraryColors(),
       };
       deviceSettings.set(path, next);
       const device = devices.find((d) => d.path === path);
@@ -3921,6 +4073,19 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       }
       // The real command's order the row repeats: path first, name second.
       return wait(result.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name)));
+    },
+    trackHistories: (trackId) => {
+      if (!ready) return notReady();
+      // A session is a leaf of the history tree; the year and month above it
+      // are its path, as the real command's `path` holds them.
+      const sessions: { id: string; name: string; path: string; kind: "history" }[] = [];
+      for (const node of tree) {
+        if (node.kind !== "history" || node.depth < 3) continue;
+        if (seededMembers(node.id).some((i) => all[i]?.id === trackId)) {
+          sessions.push({ id: node.id, name: node.name, path: "2026 / September", kind: "history" });
+        }
+      }
+      return wait(sessions.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name)));
     },
     selectionDetails: (trackIds) => {
       if (!ready) return notReady();

@@ -571,6 +571,42 @@ fn a_pause_is_not_playing_out_and_a_restart_clears_it() {
 }
 
 #[test]
+fn eof_restart_owns_its_seek_and_preserves_an_optional_quantized_wait() {
+    for wait in [0, 1_024] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generated-restart.wav");
+        ramp(&path, 8_000);
+        let h = harness();
+        h.engine.load(Deck::A, &path);
+        h.wait_for_load(1);
+        h.engine.play(Deck::A);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.engine.snapshot().a.playing && Instant::now() < deadline {
+            h.sink.pull(512);
+        }
+        assert!(h.engine.snapshot().a.played_out);
+        // Drain the previous output-stage tail before measuring the restart.
+        h.sink.pull(4_096);
+        let previous = h.engine.snapshot().a;
+        if wait == 0 { h.engine.play(Deck::A); }
+        else { h.engine.play_after(Deck::A, wait); }
+        let requested = h.engine.snapshot().a;
+        assert_eq!(requested.load_id, previous.load_id);
+        assert_eq!(requested.position_frames, 0);
+        assert!(requested.generation > previous.generation);
+        assert_eq!(requested.start_in_frames, wait);
+        if wait > 0 {
+            let silent = h.sink.pull(usize::try_from(wait).unwrap());
+            assert!(silent.iter().all(|sample| sample.abs() < INAUDIBLE));
+            assert_eq!(h.engine.snapshot().a.position_frames, 0);
+        }
+        let audio = h.play_until(Deck::A, 2_048);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+        assert!(h.engine.snapshot().a.position_frames >= 2_048);
+    }
+}
+
+#[test]
 fn moving_the_master_level_does_not_step() {
     // The level is read once a callback and used for the whole of it, so a
     // hand on the fader arrives as a staircase eleven milliseconds wide —
@@ -1414,14 +1450,29 @@ fn two_decks_summed(h: &Harness) -> Vec<f32> {
     h.wait_for_load(2);
     h.engine.play(Deck::A);
     h.engine.play(Deck::B);
-    // Past the fade in, input smoothing, and the 250 ms limiter release.
+    // Past the fade in, input smoothing, and the 250 ms limiter release, on
+    // both decks: B decodes on its own thread and can trail A.
     h.play_until(Deck::A, u64::from(RATE));
+    h.play_until(Deck::B, u64::from(RATE));
+    for deck in [Deck::A, Deck::B] {
+        assert!(h.position(deck) >= u64::from(RATE), "{deck:?} never played a second");
+    }
     // Measure the overlap, excluding the initial input-gain smoothing ramp.
     h.engine.master().reduction_db();
+    // Pull at the device's pace. Draining faster than real time asks both
+    // decoders to outrun the clock, and on a loaded machine one of them
+    // underruns to silence, so the sum no longer reaches the rail.
+    let block = 512;
+    let period = Duration::from_micros(block as u64 * 1_000_000 / u64::from(RATE));
     let mut out = Vec::new();
+    let mut next = Instant::now();
     for _ in 0..40 {
-        out.extend(h.sink.pull(512));
-        std::thread::sleep(Duration::from_millis(2));
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep(next - now);
+        }
+        out.extend(h.sink.pull(block));
+        next += period;
     }
     out
 }

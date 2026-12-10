@@ -110,6 +110,9 @@ struct Selection {
     automatic: bool,
     cloud_db_id: u32,
     keep_unlisted: bool,
+    invalid_playlist_timestamps: std::collections::BTreeSet<u64>,
+    histories: Vec<u64>,
+    color_names: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +120,7 @@ struct Playlist {
     device_id: u32,
     device_only: bool,
     id: u64,
+    history_id: u64,
     name: String,
     parent_id: u64,
     folder: bool,
@@ -135,6 +139,7 @@ impl From<ExportSelection> for Selection {
                     device_id: p.device_id,
                     device_only: p.device_only,
                     id: p.id,
+                    history_id: p.history_id,
                     name: p.name,
                     parent_id: p.parent_id,
                     folder: p.folder,
@@ -148,6 +153,9 @@ impl From<ExportSelection> for Selection {
             automatic: s.sync.automatic,
             cloud_db_id: s.sync.cloud_db_id,
             keep_unlisted: s.keep_unlisted,
+            invalid_playlist_timestamps: s.invalid_playlist_timestamps,
+            histories: s.histories,
+            color_names: s.color_names,
         }
     }
 }
@@ -163,6 +171,7 @@ impl From<Selection> for ExportSelection {
                     device_id: p.device_id,
                     device_only: p.device_only,
                     id: p.id,
+                    history_id: p.history_id,
                     name: p.name,
                     parent_id: p.parent_id,
                     folder: p.folder,
@@ -178,6 +187,9 @@ impl From<Selection> for ExportSelection {
                 cloud_db_id: s.cloud_db_id,
             },
             keep_unlisted: s.keep_unlisted,
+            invalid_playlist_timestamps: s.invalid_playlist_timestamps,
+            histories: s.histories,
+            color_names: s.color_names,
         }
     }
 }
@@ -262,13 +274,14 @@ fn build(state: &AppState, request: &SelectionRequest) -> AppResult<Answer> {
     let stick = unpack(&request.stick)?;
     let stick = stick.path();
     let delete = request.delete_unlisted_music;
+    let volume = rbl_core::durable::VolumeIdentity::capture(stick).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
     let selection = match &request.op {
         Op::Sync { playlists, automatic } => {
             let chosen = ExportSelection::from_playlists(state, &library, &share, playlists, *automatic)?;
-            chosen.for_stick(state, &library, &share, stick, delete)?.into_owned()
+            chosen.for_stick_bound(state, &library, &share, stick, delete, &volume)?.into_owned()
         }
-        Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, playlist, delete)?,
-        Op::Tracks { tracks } => crate::commands::track_export_selection(state, &library, &share, stick, tracks)?,
+        Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, &volume, playlist, delete)?,
+        Op::Tracks { tracks } => crate::commands::track_export_selection(state, &library, &share, stick, &volume, tracks)?,
     };
     let files = host_files(&selection.tracks);
     Ok(Answer { selection: selection.into(), files })
@@ -685,7 +698,7 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
         .destinations
         .iter()
         .map(|path| {
-            reserve_export(app, Path::new(path)).map(|mut ticket| {
+            reserve_export(app, Path::new(path), None).map(|mut ticket| {
                 ticket.verify_all = args.verify_all.unwrap_or(false);
                 ticket.xdj_r1_support = args.xdj_r1_support.unwrap_or(false);
                 ticket
@@ -728,7 +741,7 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
 #[allow(clippy::too_many_arguments)]
 fn export_to<R: Runtime>(app: &AppHandle<R>, host: &Host, destination: &str, op: Op, delete: bool, defaults: Option<&StickDefaultsDto>, format: Option<rbl_export::CompatibilityFormat>, xdj_r1: bool) -> AppResult<ExportReportDto> {
     let stick = Path::new(destination);
-    let mut reservation = reserve_export(app, stick)?;
+    let mut reservation = reserve_export(app, stick, None)?;
     reservation.xdj_r1_support = xdj_r1;
     let selection = remote_selection(app, host, stick, op, delete, &reservation)?;
     write_export_registered(app, stick, &selection, defaults, format, &reservation)
@@ -919,12 +932,16 @@ mod tests {
             my_tags: vec![rbl_export::SourceMyTag { id: 1, seq: 1, name: "Tag".into(), attribute: 0, parent: 0 }],
             sync: rbl_export::SyncSource { db_id: 42, tree: vec![rbl_export::SyncNode { id: 3, parent: 2, attribute: 0 }], automatic: true, cloud_db_id: 5 },
             keep_unlisted: true,
+            invalid_playlist_timestamps: [4].into(),
+            histories: vec![8],
+            color_names: vec!["Pink".into()],
         };
         let wire = serde_json::to_vec(&Selection::from(selection.clone())).unwrap();
         let back: ExportSelection = serde_json::from_slice::<Selection>(&wire).unwrap().into();
         assert_eq!(back.sync, selection.sync);
         assert_eq!(back.my_tags, selection.my_tags);
         assert!(back.keep_unlisted);
+        assert_eq!((back.invalid_playlist_timestamps, back.histories, back.color_names), (selection.invalid_playlist_timestamps, selection.histories, selection.color_names));
         assert_eq!((back.playlists[0].id, back.playlists[0].parent_id, &back.playlists[0].track_indices), (3, 2, &vec![0]));
         assert_eq!((back.tracks[0].id, back.tracks[0].source_path.as_path()), (7, Path::new("/a.mp3")));
     }

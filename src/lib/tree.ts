@@ -31,6 +31,42 @@ export function parentFor(nodes: readonly TreeNode[], node: TreeNode): string {
 }
 
 /**
+ * The one node of `kind` in `after` that `before` did not have: what a create
+ * just made, when the writer does not hand its identity back. Undefined when
+ * none or more than one is new, so a concurrent change is never guessed at.
+ */
+export function createdNode(
+  before: readonly TreeNode[],
+  after: readonly TreeNode[],
+  kind: TreeNode["kind"],
+): TreeNode | undefined {
+  const known = new Set(before.map((n) => n.id));
+  const fresh = after.filter((n) => n.kind === kind && !known.has(n.id));
+  return fresh.length === 1 ? fresh[0] : undefined;
+}
+
+/**
+ * Where a new playlist, intelligent playlist or folder made from `node`'s
+ * command goes: `parent` as `parentFor` has it, and `index` among that
+ * parent's children, `undefined` meaning last.
+ *
+ * [OBS static] rekordbox 7.2.19 `treeMessageAddItem`: a node that can hold
+ * items (a folder, or the Playlists heading) takes the new one as its last
+ * child; a playlist or intelligent playlist takes it directly after itself,
+ * among its siblings. Device coverage UNKNOWN. (rekordbox also steps over a
+ * Cue Analysis playlist right after the selection; this tree has none.)
+ */
+export function insertionFor(
+  nodes: readonly TreeNode[],
+  node: TreeNode,
+): { parent: string; index: number | undefined } {
+  const parent = parentFor(nodes, node);
+  if (node.kind === "folder" || node.kind === "collection") return { parent, index: undefined };
+  const at = childrenOf(nodes, parent).findIndex((n) => n.id === node.id);
+  return { parent, index: at < 0 ? undefined : at + 1 };
+}
+
+/**
  * The node a node actually sits under, `TREE_ROOT` for the top level.
  *
  * Not `parentFor`, which answers a different question: that one takes a
@@ -45,6 +81,25 @@ export function containerOf(nodes: readonly TreeNode[], node: TreeNode): string 
     return above.kind === "folder" ? above.id : TREE_ROOT;
   }
   return TREE_ROOT;
+}
+
+/**
+ * What Export Playlist sends for a History session. A history is not a library
+ * playlist and its id can equal a playlist's, so the two never share a bare id.
+ * Keep in step with `HISTORY_EXPORT_PREFIX` in `src-tauri/src/commands.rs`.
+ */
+export const HISTORY_EXPORT_PREFIX = "history:";
+
+/**
+ * A History session: the one history node nothing is filed under. A year or
+ * month is a history node too, told apart by a child or by the open/closed
+ * state the backend gives a folder, and holds no tracks of its own.
+ */
+export function isHistorySession(nodes: readonly TreeNode[], node: TreeNode): boolean {
+  if (node.kind !== "history" || node.expanded !== undefined) return false;
+  const at = nodes.findIndex((n) => n.id === node.id);
+  const next = at < 0 ? undefined : nodes[at + 1];
+  return at >= 0 && !(next !== undefined && next.depth > node.depth);
 }
 
 /**

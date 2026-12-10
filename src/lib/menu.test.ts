@@ -32,7 +32,7 @@ describe("menu", () => {
 
   it("refuses a Track or Playlist menu write on a protected library, as rekordbox does", () => {
     expect(resolveMenu("sort-items", false)).toMatchObject({
-      action: "bar-command", item: { action: "sortItems", scope: "global" },
+      action: "bar-command", item: { action: "sortItems", owner: "tree" },
     });
     expect(resolveMenu("sort-items", true, true)).toEqual({
       refused: "Editing is locked by Library Protection. Turn it off in Preferences to edit.",
@@ -76,6 +76,12 @@ describe("menu", () => {
   it("opens the Missing File Manager on a read-only library", () => {
     // Its list only reads; Auto Relocate, Relocate and Delete are greyed.
     expect(resolveMenu("missing", true)).toEqual({ action: "missing" });
+  });
+
+  it("opens the Duplicated File Manager on a read-only library", () => {
+    // Its list only reads; Merge is greyed.
+    expect(resolveMenu("duplicates", true)).toEqual({ action: "duplicates" });
+    expect(menuCommand("duplicates")?.writes).toBe(false);
   });
 
   it("says why rather than doing nothing", () => {

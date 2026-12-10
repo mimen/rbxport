@@ -57,6 +57,11 @@ pub struct ManifestPlaylist {
     pub folder: bool,
     /// `djmdPlaylist.ID`, or 0 when the playlist did not come from the library.
     pub library_id: u64,
+    /// `djmdHistory.ID` of the History session the playlist was written
+    /// from, or 0. Such a playlist has no library id; this, not its name,
+    /// says which session it is (#513).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_id: u64,
     pub name: String,
     /// The library's entries of the playlist at this sync, in order, by
     /// [`track_key`]: what the next sync compares the library's playlist
@@ -164,6 +169,47 @@ impl Manifest {
         (matches!(manifest.version, 1 | MANIFEST_VERSION)).then_some(manifest)
     }
 
+    /// The verified history epoch for this export's owning library.
+    #[must_use]
+    pub fn history_epoch(&self, db_id: u64) -> Option<&str> {
+        if db_id == 0 || self.db_id != db_id || self.version != MANIFEST_VERSION || self.baseline.is_none() {
+            return None;
+        }
+        let generation = self.generation.as_ref()?;
+        let epoch = generation.history_epoch.as_deref()?;
+        (!epoch.is_empty() && crate::incremental::manifest_structure(self).ok()? == generation.structure)
+            .then_some(epoch)
+    }
+
+    /// Resolves a manifest without a DBID in memory when the USB's readable
+    /// sync records agree on the selected master library. Callers must still
+    /// compare the resulting DBID against the selected master.
+    pub fn verify_legacy_owner(&mut self, destination: &Path, db_id: u64) {
+        if self.db_id == 0 && crate::sync_record::read_for_owner(destination, db_id).is_some()
+        {
+            self.db_id = db_id;
+        }
+    }
+
+    /// Whether rekordbox synced the USB from `db_id` after this record's
+    /// master library exported to it.
+    ///
+    /// Every RBXport export rewrites both sync receipts with the manifest's
+    /// DBID. When the readable receipts all name the selected master and this
+    /// record names another, a later rekordbox sync replaced the owner. That
+    /// is how the user resolves the ownership refusal in rekordbox (#842). The
+    /// record's IDs still belong to the earlier library, so callers drop the
+    /// record instead of adopting it. The sync then runs as on a rekordbox USB
+    /// with no record and keeps the earlier content as the device holds it.
+    ///
+    /// A receipt still naming this record's own DBID beside one that names the
+    /// selected master is the same proof: rekordbox replaced only one of the
+    /// two files (see [`crate::sync_record::resynced_from`]).
+    #[must_use]
+    pub fn superseded_by(&self, destination: &Path, db_id: u64) -> bool {
+        crate::sync_record::resynced_from(destination, db_id, self.db_id)
+    }
+
     /// Writes the record, replacing any previous one.
     ///
     /// Written to a temporary name and renamed, so a stick pulled mid-write
@@ -195,6 +241,11 @@ pub fn hash(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "Serde skip predicates borrow the field")]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]
@@ -251,7 +302,7 @@ mod tests {
                 preserved: Some(false),
                 copy_stamp: Some((1234, 1_789_000_000_000_000_000)),
             }],
-            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]) }],
+            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, history_id: 0, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]) }],
             loose: vec![42],
         };
         manifest.save(dir.path()).unwrap();

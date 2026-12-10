@@ -48,6 +48,28 @@ after selecting **Create**. If you can reproduce it from a terminal, include
 any error output. The cause of the desktop freeze in
 [issue #848](https://github.com/chrisle/rbxport/issues/848) remains [UNKNOWN].
 
+## WebKitGTK 2.52 can crash when the app quits
+
+[OBS] Upstream WebKit bugs 305909 and 315577 describe an EGL/GBM heap
+corruption race at process exit. It is fixed on WebKit main and backported to
+the 2.54 series; 2.52.6 is affected. It happens as the window closes, not while
+you work. RBXport's log shows the version on every start (`webview version=`)
+and warns when it is a 2.52 release.
+
+- **deb**: uses your distribution's WebKitGTK. Update `libwebkit2gtk-4.1-0` to
+  2.54 or newer when your distribution ships it.
+- **AppImage**: bundles the WebKitGTK of the machine that built it, so updating
+  your system's copy changes nothing; a build made against 2.54 or newer is
+  needed. Use the deb if your host has 2.54+.
+- **Nix**: both Nix packages use nixpkgs' pinned `webkitgtk_4_1`, not your
+  host's library. The default package strips the AppImage's bundled WebKitGTK
+  and runs it against that pinned copy; the source package uses it directly.
+  The pinned version has not been verified [UNKNOWN]. Neither Nix package is
+  a remedy, and neither is known to have the same exposure as the unmodified
+  AppImage; check the pinned version before relying on either.
+- Do not set `WEBKIT_*` environment variables to avoid it; upstream does not
+  support that as a fix.
+
 ## Copying `master.db` from another computer is optional
 
 [OBS] The flow above needs no file from rekordbox. If you already have a

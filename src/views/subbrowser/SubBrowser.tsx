@@ -26,7 +26,7 @@
  * the main list's rows; the two share nothing but the library.
  */
 import type { TrackSearchField } from "@/lib/search";
-import type { ArtworkMode } from "@/lib/session";
+import type { ArtworkMode, SubLayout } from "@/lib/session";
 
 import { useEffect, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -35,7 +35,7 @@ import { usePreferences } from "@/store/usePreferences";
 import { TrackTable, type TrackTableProps } from "@/views/browser/TrackTable";
 import { TreeView, type TreeViewProps } from "@/views/tree/TreeView";
 import { useColumns } from "@/store/useColumns";
-import { clampWidth, subBounds, subTreeBounds } from "@/lib/splitter";
+import { clampWidth, subBounds, subHeightBounds, subTreeBounds } from "@/lib/splitter";
 import { nextSort, specForNode, type SortState, DEFAULT_SORT } from "@/lib/viewSpec";
 import styles from "./SubBrowser.module.css";
 
@@ -46,7 +46,7 @@ export type SubTreeProps = Pick<
   | "onImportFolderPlaylist" | "onDeleteNode" | "onRenameNode" | "onMoveNode" | "onDropFiles" | "onExpand" | "showCounts"
   | "onOpenSync" | "onCreateSmartPlaylist" | "onEditSmartPlaylist" | "onAddArtwork"
   | "onAddToShortcut" | "onSortItems" | "onEjectDevice" | "ejectingDeviceId" | "deviceBusy"
-  | "onDeviceCreate" | "onDeviceRename" | "onDeviceDelete" | "onDeviceImport"
+  | "onDeviceCreate" | "onDeviceRename" | "onDeviceDelete" | "onDeviceImport" | "deviceLibraryErrors"
   | "readOnly"
 >;
 
@@ -54,7 +54,7 @@ export type SubTreeProps = Pick<
 export type SubListProps = Pick<
   TrackTableProps,
   "onDragTracks" | "onDragError" | "players" | "onLoadTrack" | "onShowInformation" | "onShowInFinder"
-  | "onRate" | "onComment" | "onEditColor" | "pendingEdits" | "readOnly" | "dragging" | "onDropTracks"
+  | "onRate" | "onComment" | "onEditColor" | "onRenameColors" | "pendingEdits" | "readOnly" | "dragging" | "onDropTracks"
   | "onResetPlayCount" | "onConvertMemoryCues" | "onRemoveFromCollection" | "onImportToCollection"
   | "onAutoRelocate" | "onRelocate"
   | "onAnalysisLock" | "onAddToPlaylist" | "onAddToTagList" | "onRemoveFromTagList" | "onReloadTag"
@@ -62,8 +62,8 @@ export type SubListProps = Pick<
   | "onSelectedRow" | "onSelectedTracks" | "loadedTracks"
 > & {
   /** Resolves true once removed; false when declined or refused. */
-  onRemoveTracksFromPlaylist: (playlistId: string, ids: readonly string[]) => Promise<boolean>;
-  onRemoveTracksFromHistory: (historyId: string, ids: readonly string[]) => Promise<boolean>;
+  onRemoveTracksFromPlaylist: (playlistId: string, ids: readonly string[], immediate?: boolean) => Promise<boolean>;
+  onRemoveTracksFromHistory: (historyId: string, ids: readonly string[], immediate?: boolean) => Promise<boolean>;
   onReorderPlaylist: (playlistId: string, order: readonly string[]) => void;
   onDropFilesIntoPlaylist: (playlistId: string, files: File[]) => void;
   onAnalyseTracks: (tracks: readonly { id: string; title: string }[]) => void;
@@ -85,6 +85,15 @@ export interface SubBrowserProps {
   onTreeWidthChange: (width: number) => void;
   tree: SubTreeProps;
   list: SubListProps;
+  /**
+   * `side` (the default) puts it beside the main list; `below` is the
+   * Horizontal Sub-Browser: it spans the main browser's width under it, and
+   * `height` and `onHeightChange` replace the width pair for the outer
+   * splitter. Selection, lists and drag-and-drop are the same either way.
+   */
+  layout?: SubLayout;
+  height?: number;
+  onHeightChange?: (height: number) => void;
   /**
    * Its own artwork display pattern and the two buttons for it, which
    * rekordbox's sub-browser header has after the list's name
@@ -156,24 +165,24 @@ function useSharedWidth(ref: React.RefObject<HTMLElement | null>): number {
  * `sign` is which way the pane grows: +1 when the handle is on the pane's
  * right edge, -1 when it is on the left, as the sub-browser's outer one is.
  */
-function useSplitterDrag(width: number, sign: 1 | -1, onChange: (width: number) => void) {
+function useSplitterDrag(width: number, sign: 1 | -1, onChange: (width: number) => void, axis: "x" | "y" = "x") {
   const from = useRef<{ x: number; width: number } | null>(null);
   const onPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      from.current = { x: event.clientX, width };
+      from.current = { x: axis === "x" ? event.clientX : event.clientY, width };
       // Capture, so the drag survives the pointer leaving the handle.
       event.currentTarget.setPointerCapture(event.pointerId);
       event.preventDefault();
     },
-    [width],
+    [width, axis],
   );
   const onPointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       const start = from.current;
       if (!start) return;
-      onChange(start.width + sign * (event.clientX - start.x));
+      onChange(start.width + sign * ((axis === "x" ? event.clientX : event.clientY) - start.x));
     },
-    [onChange, sign],
+    [onChange, sign, axis],
   );
   const onPointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     from.current = null;
@@ -182,10 +191,37 @@ function useSplitterDrag(width: number, sign: 1 | -1, onChange: (width: number) 
   return { onPointerDown, onPointerMove, onPointerUp };
 }
 
+/**
+ * The size of the browser row the panel sits in, and its own width, for the
+ * below-main layout, where the panel spans the row and the splitter is
+ * vertical. Zero until measured, as `useSharedWidth` is.
+ */
+function useRowSize(ref: React.RefObject<HTMLElement | null>, enabled: boolean): { height: number; width: number } {
+  const [size, setSize] = useState({ height: 0, width: 0 });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const parent = el?.parentElement;
+    if (!enabled || !el || !parent) return;
+    const measure = () => setSize((now) => {
+      const next = { height: Math.round(parent.clientHeight), width: Math.round(el.clientWidth) };
+      return now.height === next.height && now.width === next.width ? now : next;
+    });
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(parent);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref, enabled]);
+  return size;
+}
+
 export const SubBrowser = memo(function SubBrowser({
   nodes, libraryGeneration, width, treeWidth, onWidthChange, onTreeWidthChange, tree, list,
   artworkMode = "partial", onArtworkMode, initialSummarySort = null, onSummarySortChange,
+  layout = "side", height = 0, onHeightChange,
 }: SubBrowserProps) {
+  const below = layout === "below";
   const self = useRef<HTMLElement>(null);
   // Its own selection, deliberately not shared with the main browser. Held as
   // an id and looked up, so a playlist deleted from either tree drops out of
@@ -223,13 +259,13 @@ export const SubBrowser = memo(function SubBrowser({
   }, []);
   useEffect(() => { onSummarySortChange?.(sort?.summary ? sort : null); }, [sort, onSummarySortChange]);
   const removeFromPlaylist = useCallback(
-    (ids: readonly string[]): Promise<boolean> =>
-      spec.source.kind === "playlist" ? list.onRemoveTracksFromPlaylist(spec.source.id, ids) : Promise.resolve(false),
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> =>
+      spec.source.kind === "playlist" ? list.onRemoveTracksFromPlaylist(spec.source.id, ids, immediate) : Promise.resolve(false),
     [list, spec.source],
   );
   const removeFromHistory = useCallback(
-    (ids: readonly string[]): Promise<boolean> =>
-      spec.source.kind === "history" ? list.onRemoveTracksFromHistory(spec.source.id, ids) : Promise.resolve(false),
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> =>
+      spec.source.kind === "history" ? list.onRemoveTracksFromHistory(spec.source.id, ids, immediate) : Promise.resolve(false),
     [list, spec.source],
   );
   const reorderPlaylist = useCallback(
@@ -254,10 +290,13 @@ export const SubBrowser = memo(function SubBrowser({
   // window allows. Deriving it here rather than writing it back means a
   // window that shrinks and grows again gives the panel its width back.
   const available = useSharedWidth(self);
+  const row = useRowSize(self, below);
   const shown = clampWidth(width, subBounds(available));
-  const treeShown = clampWidth(treeWidth, subTreeBounds(shown));
+  const heightShown = clampWidth(height, subHeightBounds(row.height));
+  const treeShown = clampWidth(treeWidth, subTreeBounds(below ? row.width : shown));
 
-  const outer = useSplitterDrag(shown, -1, onWidthChange);
+  const noop = useCallback(() => {}, []);
+  const outer = useSplitterDrag(below ? heightShown : shown, -1, below ? (onHeightChange ?? noop) : onWidthChange, below ? "y" : "x");
   const inner = useSplitterDrag(treeShown, 1, onTreeWidthChange);
 
   return (
@@ -265,8 +304,9 @@ export const SubBrowser = memo(function SubBrowser({
       ref={self}
       className={styles.sub}
       aria-label="Sub-Browser"
+      data-layout={layout}
       style={{
-        width: `${shown}px`,
+        ...(below ? { height: `${heightShown}px` } : { width: `${shown}px` }),
         ["--sub-tree-w" as string]: `${treeShown}px`,
       }}
     >
@@ -277,9 +317,9 @@ export const SubBrowser = memo(function SubBrowser({
         className={styles.edge}
         {...outer}
         role="separator"
-        aria-orientation="vertical"
+        aria-orientation={below ? "horizontal" : "vertical"}
         aria-label="Resize the sub-browser"
-        aria-valuenow={shown}
+        aria-valuenow={below ? heightShown : shown}
       />
       <TreeView
         nodes={nodes}
@@ -297,8 +337,9 @@ export const SubBrowser = memo(function SubBrowser({
         aria-valuenow={treeShown}
       />
       <TrackTable
-        onOpenPlaylist={id => {
+        onOpenPlaylist={(id, kind) => {
           const node = id === null ? nodes.find(item => item.kind === "allTracks") ?? nodes.find(item => item.kind === "collection")
+            : kind === "history" ? nodes.find(item => item.id === id && item.kind === "history")
             : nodes.find(item => item.id === id && (item.kind === "playlist" || item.kind === "smartPlaylist"));
           if (!node) return false;
           setSelectedId(node.id);
@@ -322,7 +363,9 @@ export const SubBrowser = memo(function SubBrowser({
         {...list}
         onDropTracks={selected?.kind === "playlist" ? list.onDropTracks : undefined}
         onDropFiles={
-          tree.onDropFiles && !list.readOnly && (spec.source.kind === "playlist" || selected?.kind === "allTracks") ? dropFilesIntoPlaylist : undefined
+          tree.onDropFiles && !list.readOnly &&
+          (selected === null || spec.source.kind === "playlist" || selected.kind === "allTracks" || selected.kind === "collection")
+            ? dropFilesIntoPlaylist : undefined
         }
         onRemoveFromPlaylist={removeFromPlaylist}
         onRemoveFromHistory={removeFromHistory}

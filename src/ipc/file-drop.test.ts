@@ -89,6 +89,109 @@ it("gives up on a WebView2 host that never answers", async () => {
   }
 });
 
+const BASE = "This platform did not provide the dropped files' locations.";
+
+function windowsHost() {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) WebView2");
+}
+
+it.each([
+  ["no paths", { paths: [] }, "WebView2 returned 0 paths for 1 files"],
+  ["an empty path", { paths: [""] }, "WebView2 returned 1 paths for 1 files"],
+  ["a host refusal that repeats the generic text", { error: BASE }, "WebView2 host reported no paths"],
+])("names the WebView2 host and platform when it replies with %s", async (_, answer, source) => {
+  windowsHost();
+  fakeWebView2((request) => ({ ...request, ...answer }));
+  const { droppedFilePaths } = await import("./client");
+  const error = await droppedFilePaths([new File([], "private-name.mp3")]).catch((e: Error) => e);
+  expect(error).toBeInstanceOf(Error);
+  const message = (error as Error).message;
+  expect(message.startsWith(BASE)).toBe(true);
+  expect(message).toContain(`(${source}; Windows)`);
+  expect(message).not.toContain("private-name");
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("keeps a specific WebView2 host error unchanged", async () => {
+  windowsHost();
+  fakeWebView2((request) => ({ ...request, error: "WebView2 Runtime is too old" }));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(/^WebView2 Runtime is too old$/);
+});
+
+it("ignores replies for another request and still resolves its own", async () => {
+  const { webview } = fakeWebView2((request, files) => ({ ...request, paths: files.map((f) => `C:\\Music\\${f.name}`) }));
+  const { droppedFilePaths } = await import("./client");
+  const first = droppedFilePaths([new File([], "a.mp3")]);
+  const second = droppedFilePaths([new File([], "b.mp3")]);
+  expect(await first).toEqual(["C:\\Music\\a.mp3"]);
+  expect(await second).toEqual(["C:\\Music\\b.mp3"]);
+  expect(webview.removeEventListener).toHaveBeenCalledTimes(2);
+});
+
+it("names the refused request when WebView2 throws while posting", async () => {
+  windowsHost();
+  const { webview, listeners } = fakeWebView2(() => undefined);
+  webview.postMessageWithAdditionalObjects.mockImplementation(() => { throw new Error("C:\\Users\\private\\a.mp3"); });
+  const { droppedFilePaths } = await import("./client");
+  const error = await droppedFilePaths([new File([], "a.mp3")]).catch((e: Error) => e);
+  expect((error as Error).message).toBe(`${BASE} (WebView2 refused the drop request; Windows)`);
+  expect(listeners.size).toBe(0);
+});
+
+it("names the silent WebView2 host in the timeout error", async () => {
+  vi.useFakeTimers();
+  try {
+    windowsHost();
+    fakeWebView2(() => undefined);
+    const { droppedFilePaths } = await import("./client");
+    const settled = expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(
+      `${BASE} (WebView2 host did not answer; Windows)`,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("falls back to the native command when WebView2 cannot post files", async () => {
+  windowsHost();
+  Object.defineProperty(window, "chrome", {
+    value: { webview: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
+    configurable: true,
+  });
+  invoke.mockRejectedValue(new Error(BASE));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(
+    `${BASE} (native drop command; Windows)`,
+  );
+  expect(invoke).toHaveBeenCalledWith("dropped_file_paths", { names: ["a.mp3"] });
+});
+
+it("tags the native command refusal with the Linux platform", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+  invoke.mockRejectedValue(new Error(BASE));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(`(native drop command; Linux)`);
+});
+
+it("passes a macOS pasteboard refusal through unchanged", async () => {
+  const text = "The dropped files' locations could not be resolved. Please drag them from Finder again.";
+  invoke.mockRejectedValue(new Error(text));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(new RegExp(`^${text.replace(/[.']/g, "\\$&")}$`));
+});
+
+it("refuses outside the desktop host without asking it", async () => {
+  delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow("Drop files in the desktop app");
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it.each([1, 2, 3])("keeps Linux GTK-local drop coordinates at scale %s", async (scale) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
@@ -184,4 +287,71 @@ it("reports native drag errors as readable errors", async () => {
   const { dragTracksToDesktop } = await import("./client");
   invoke.mockRejectedValue("The audio file is missing");
   await expect(dragTracksToDesktop(["12"])).rejects.toThrow("The audio file is missing");
+});
+
+/** A drop's data, as WebKitGTK hands it: pathless `File`s and a `text/uri-list`. */
+function pathlessDrop(names: string[], uriList: string) {
+  const files = names.map((name) => new File([], name));
+  return { files, data: { files, getData: (type: string) => (type === "text/uri-list" ? uriList : "") } as unknown as DataTransfer };
+}
+
+it("resolves pathless files from the same drop's uri list without asking the host (#576)", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(
+    ["b.mp3", "é #.mp3"],
+    "# a comment\r\nfile:///home/dj/Music/%C3%A9%20%23.mp3\r\nfile://localhost/home/dj/Music/b.mp3\r\n",
+  );
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["/home/dj/Music/b.mp3", "/home/dj/Music/é #.mp3"]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("maps a Windows drive uri and a folder from the uri list", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(["a.mp3", "Set"], "file:///C:/Users/dj/a.mp3\nfile:///C:/Users/dj/Set/\n");
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["C:\\Users\\dj\\a.mp3", "C:\\Users\\dj\\Set"]);
+});
+
+it("matches a decomposed file name to a precomposed uri", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(["E\u{301}ire.mp3"], "file:///m/%C3%89ire.mp3");
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["/m/\u{c9}ire.mp3"]);
+});
+
+it("ignores a uri list that does not account for every dropped file", async () => {
+  for (const list of [
+    "",
+    "file:///m/a.mp3",
+    "file:///m/a.mp3\nfile:///m/c.mp3",
+    "file:///m/a.mp3\nhttps://example.com/b.mp3",
+    "file://nas/share/a.mp3\nfile:///m/b.mp3",
+    "file:///m/a.mp3\nfile:///m/a.mp3",
+    "file:///m/a.mp3\nfile:///m/b%ZZ.mp3",
+  ]) {
+    invoke.mockReset();
+    invoke.mockRejectedValue(new Error(BASE));
+    vi.resetModules();
+    const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+    const { files, data } = pathlessDrop(["a.mp3", "b.mp3"], list);
+    rememberDroppedFileLocations(data);
+    await expect(droppedFilePaths(files), list).rejects.toThrow(BASE);
+    expect(invoke).toHaveBeenCalledWith("dropped_file_paths", { names: ["a.mp3", "b.mp3"] });
+  }
+});
+
+it("does not use a uri list for files the page did not drop with it", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  rememberDroppedFileLocations(pathlessDrop(["a.mp3"], "file:///m/a.mp3").data);
+  invoke.mockRejectedValue(new Error(BASE));
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(BASE);
+});
+
+it("remembers nothing for an empty drop or an unreadable data transfer", async () => {
+  const { rememberDroppedFileLocations } = await import("./client");
+  expect(() => rememberDroppedFileLocations(null)).not.toThrow();
+  expect(() => rememberDroppedFileLocations({ files: [] as unknown as FileList, getData: () => "x" })).not.toThrow();
+  const throwing = { files: [new File([], "a.mp3")] as unknown as FileList, getData: () => { throw new Error("denied"); } };
+  expect(() => rememberDroppedFileLocations(throwing)).not.toThrow();
 });

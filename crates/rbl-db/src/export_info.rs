@@ -5,7 +5,7 @@
 //! paths of a cloud-synced file are looked at once per export, and the index
 //! would carry them for 38,681 rows to answer for 61.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -58,23 +58,110 @@ pub fn my_tags(conn: &Connection) -> Result<Vec<MyTagRow>> {
         .collect())
 }
 
+/// An identity column (`djmdProperty.DBID`, a cloud property's `ID`) as the
+/// positive whole number it names, whatever SQLite storage class holds it
+/// (#774), or `None` when the column is NULL.
+///
+/// An id is ownership: a stick's manifest and sync record are matched to the
+/// library by it, and 0 means "no id" to every one of those matches. So a
+/// value that is present must be read exactly or refused; it is never
+/// rounded, clamped or defaulted into 0, which would let two libraries with
+/// damaged ids own each other's sticks.
+///
+/// | stored | read as |
+/// |---|---|
+/// | NULL | `None` |
+/// | integer 1..=max | itself |
+/// | real, integral, 1..2^53 (exclusive) | that integer |
+/// | text or blob, UTF-8, ASCII digits only after trimming ASCII whitespace, optionally followed by `.0`s, 1..=max | that number (leading zeros allowed) |
+/// | 0, negative, fractional, NaN/inf, a real of 2^53 or more, above `max` | refused |
+/// | empty or blank text/blob, signs, exponents, separators, non-UTF-8 | refused |
+fn identity(value: rusqlite::types::ValueRef<'_>, max: u64) -> std::result::Result<Option<u64>, String> {
+    use rusqlite::types::ValueRef;
+    /// A real of 2^53 or more cannot be trusted: 2^53 + 1 rounds to 2^53, so
+    /// 2^53 itself may be a different id's rounding and every larger real
+    /// is a multiple of 2 or more. Only reals below it name one id.
+    const AMBIGUOUS: f64 = 9_007_199_254_740_992.0;
+    let n = match value {
+        ValueRef::Null => return Ok(None),
+        ValueRef::Integer(v) => u64::try_from(v).map_err(|_| format!("holds the negative number {v}"))?,
+        ValueRef::Real(v) => {
+            if !v.is_finite() || v.fract() != 0.0 || !(0.0..AMBIGUOUS).contains(&v) {
+                return Err(format!("holds the real {v}, which is not a whole id"));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked whole and below 2^53")]
+            let n = v as u64;
+            n
+        }
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            let spelled = std::str::from_utf8(bytes).map_err(|_| "holds bytes that are not UTF-8".to_owned())?;
+            let digits = spelled.trim_matches(|c: char| c.is_ascii_whitespace());
+            // A real kept as text by a text-affinity column spells `1234.0`.
+            let digits = match digits.split_once('.') {
+                Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+                _ => digits,
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("holds {spelled:?}, which is not a whole number"));
+            }
+            digits.parse::<u64>().map_err(|_| format!("holds {digits}, which is out of range"))?
+        }
+    };
+    match n {
+        0 => Err("holds 0, which names no library".to_owned()),
+        n if n > max => Err(format!("holds {n}, above the largest id {max}")),
+        n => Ok(Some(n)),
+    }
+}
+
+/// Reads the first row of `sql` as an identity; `Ok(None)` when no row or a NULL.
+fn read_identity(conn: &Connection, sql: &str, column: &str, max: u64) -> Result<u64> {
+    let read = conn
+        .query_row(sql, [], |r| Ok(identity(r.get_ref(0)?, max)))
+        .optional()?;
+    match read {
+        None | Some(Ok(None)) => Ok(0),
+        Some(Ok(Some(id))) => Ok(id),
+        Some(Err(why)) => Err(crate::DbError::Schema(format!(
+            "{column} {why}; refusing to treat this library as owner of a USB"
+        ))),
+    }
+}
+
+/// Largest library id: a SQLite INTEGER. Every stick column that carries it
+/// (`masterDbId`) is one, and matching binds it as one, so a larger id could
+/// only ever be clamped into another library's.
+const MAX_DB_ID: u64 = i64::MAX as u64;
+
 /// `djmdProperty.DBID`, the library's own id, which a stick's sync record
-/// names so rekordbox knows which library synced it. 0 when the row is
-/// missing or not a number.
+/// names so rekordbox knows which library synced it.
+///
+/// 0 only when the library has no id: no `djmdProperty` table, no row, or a
+/// NULL. A stored value that is not a positive whole number up to
+/// `i64::MAX` is an error, not 0 (see [`identity`]).
 pub fn db_id(conn: &Connection) -> Result<u64> {
     if !has_table(conn, "djmdProperty") {
         return Ok(0);
     }
-    let id: Option<String> = conn
-        .query_row("SELECT DBID FROM djmdProperty LIMIT 1", [], |r| r.get(0))
-        .optional()?
-        .flatten();
-    Ok(id.and_then(|id| id.parse().ok()).unwrap_or(0))
+    read_identity(conn, "SELECT DBID FROM djmdProperty LIMIT 1", "djmdProperty.DBID", MAX_DB_ID)
+}
+
+/// [`db_id`] for a caller that acts as the library's owner: a library with no
+/// id owns nothing, so it is an error, never 0. Anything that writes to a
+/// stick, or keeps a record to be matched to this library later, asks here;
+/// 0 would match every other library without an id and every stick row or
+/// manifest written without one (#774).
+pub fn owner_db_id(conn: &Connection) -> Result<u64> {
+    match db_id(conn)? {
+        0 => Err(crate::DbError::Conflict("This library has no id, so it cannot own a USB or a record about one.".to_owned())),
+        id => Ok(id),
+    }
 }
 
 /// What rekordbox 7 calls the library's cloud database id: the `ID` of the
 /// live `djmdCloudProperty` row whose `Reserved1` is `SyncService`, or 0 when
-/// there is none.
+/// there is none. A stored id that is not a positive whole number within 32
+/// bits is an error, as for [`db_id`].
 ///
 /// [OBS static, rekordbox 7.2.19 arm64] `AppSyncDBController::getCloudDBID`
 /// (`0x100a4a040`) returns the id of the property
@@ -89,15 +176,15 @@ pub fn cloud_db_id(conn: &Connection) -> Result<u32> {
     if !has_table(conn, "djmdCloudProperty") {
         return Ok(0);
     }
-    let id: Option<String> = conn
-        .query_row(
-            "SELECT ID FROM djmdCloudProperty WHERE Reserved1 = 'SyncService' AND COALESCE(rb_local_deleted, 0) = 0 LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(id.and_then(|id| id.parse().ok()).unwrap_or(0))
+    // A value above `u32::MAX` is refused, not truncated: the sync record
+    // holds 32 bits.
+    let id = read_identity(
+        conn,
+        "SELECT ID FROM djmdCloudProperty WHERE Reserved1 = 'SyncService' AND COALESCE(rb_local_deleted, 0) = 0 LIMIT 1",
+        "djmdCloudProperty.ID",
+        u64::from(u32::MAX),
+    )?;
+    Ok(u32::try_from(id).unwrap_or(0))
 }
 
 /// When each of `ids`' entries last changed, as milliseconds since the
@@ -120,33 +207,46 @@ pub fn cloud_db_id(conn: &Connection) -> Result<u32> {
 /// can set the value against a stick rekordbox made to tell whether the
 /// library's playlist changed since.
 ///
-/// A playlist with no entries, or with one whose time does not read, is
-/// left out: there is nothing to compare.
-pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<HashMap<u64, u64>> {
+/// A playlist with no entries, or with a relevant time that cannot be
+/// parsed, has no latest change. Invalid SQLite storage is reported
+/// separately so export can protect a matching foreign device playlist.
+pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<PlaylistEntryChanges> {
     let mut out: HashMap<u64, u64> = HashMap::new();
     if !has_table(conn, "djmdSongPlaylist") {
-        return Ok(out);
+        return Ok(PlaylistEntryChanges::default());
     }
+    let mut invalid_storage = BTreeSet::new();
     let mut unreadable: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
     for chunk in ids.chunks(900) {
         let marks = vec!["?"; chunk.len()].join(",");
         let mut stmt = conn.prepare(&format!(
-            "SELECT PlaylistID, COALESCE(rb_local_deleted, 0), created_at, updated_at FROM djmdSongPlaylist
+            // An entry is live only where the flag equals 0, as the library
+            // loader's `rb_local_deleted = 0` has it, whatever the storage
+            // class: a flag that is a fraction, text or a blob is removed,
+            // not a failure of every playlist that holds an entry (#834).
+            "SELECT PlaylistID, CASE WHEN COALESCE(rb_local_deleted, 0) = 0 THEN 0 ELSE 1 END, created_at, updated_at FROM djmdSongPlaylist
              WHERE PlaylistID IN ({marks})"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            let time = |column: usize| {
+                Ok::<_, rusqlite::Error>(match r.get_ref(column)?.as_str_or_null() {
+                    Ok(stamp) => (stamp.and_then(rbl_core::time::parse_millis), false),
+                    Err(_) => (None, true),
+                })
+            };
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, time(2)?, time(3)?))
         })?;
-        let time = |stamp: Option<&str>| stamp.and_then(rbl_core::time::parse_millis);
         for row in rows {
-            let (playlist, deleted, created, updated) = row?;
+            let (playlist, deleted, (created, invalid_created), (updated, invalid_updated)) = row?;
             let Ok(playlist) = playlist.trim().parse::<u64>() else { continue };
-            let updated = time(updated.as_deref());
+            if invalid_created || invalid_updated {
+                invalid_storage.insert(playlist);
+            }
             let at = if deleted {
                 updated
             } else {
-                time(created.as_deref()).zip(updated).map(|(created, updated)| created.max(updated))
+                created.zip(updated).map(|(created, updated)| created.max(updated))
             };
             match at {
                 Some(at) => {
@@ -160,13 +260,22 @@ pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<HashMa
         }
     }
     out.retain(|playlist, _| !unreadable.contains(playlist));
-    Ok(out)
+    Ok(PlaylistEntryChanges { latest: out, invalid_storage })
+}
+
+#[derive(Debug, Default)]
+pub struct PlaylistEntryChanges {
+    pub latest: HashMap<u64, u64>,
+    /// Playlist IDs with a timestamp column that cannot be read as optional UTF-8 text.
+    pub invalid_storage: BTreeSet<u64>,
 }
 
 /// What one exported track needs that the index does not hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackExtras {
     pub metadata: rbl_core::ExportMetadata,
+    /// The stored (`MasterDBID`, `MasterSongID`), where either zero uses the local value.
+    pub master_origin: Option<(u32, u32)>,
     pub cues: Vec<rbl_anlz::cues::ExportCue>,
     /// Other places the file may be, after `FolderPath`: the local copy of a
     /// cloud-synced track (`rb_LocalFolderPath`) and where it was imported
@@ -218,6 +327,33 @@ fn whole(value: rusqlite::types::ValueRef<'_>) -> i64 {
     }
 }
 
+/// A whole number from a column that may hold an integer, a real or text, or
+/// `None` when it holds no number: NULL, a blob or text that is not one
+/// (#834). For a column whose absence has its own meaning, such as no colour.
+fn number(value: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Text(t) => std::str::from_utf8(t)
+            .ok()
+            .and_then(|t| t.trim().parse().ok()),
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        other => Some(whole(other)),
+    }
+}
+
+/// Text from a column that may hold text, a blob or a number, as the library
+/// index reads it, so a row the library loads does not stop the export
+/// (#834); `None` for NULL.
+fn text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => None,
+        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Integer(v) => Some(v.to_string()),
+        ValueRef::Real(v) => Some(v.to_string()),
+    }
+}
+
 /// A column that is a count, position or small code, as an unsigned type:
 /// a negative value reads as 0 and one beyond `largest` as `largest`, rather
 /// than failing the query (#781: a cue `InMsec` of -121 stopped every sync).
@@ -232,24 +368,33 @@ fn unsigned<T: TryFrom<i64> + Default>(value: rusqlite::types::ValueRef<'_>, lar
 pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String, TrackExtras>> {
     let mut out: HashMap<String, TrackExtras> = HashMap::with_capacity(ids.len());
     let tagged = has_table(conn, "djmdSongMyTag");
-    // Older/minimal schemas may lack this optional refinement. Inspect once,
-    // not per row, and keep unrelated SQL failures observable.
-    let has_file_type: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('djmdContent') WHERE name='FileType' COLLATE NOCASE)",
-        [], |row| row.get(0),
+    // Older/minimal schemas may lack optional metadata columns. Inspect once
+    // so unavailable columns do not prevent exporting the rest of the row.
+    let (has_file_type, has_master_db, has_master_song): (bool, bool, bool) = conn.query_row(
+        "SELECT COALESCE(MAX(name='FileType' COLLATE NOCASE),0),
+                COALESCE(MAX(name='MasterDBID' COLLATE NOCASE),0),
+                COALESCE(MAX(name='MasterSongID' COLLATE NOCASE),0)
+         FROM pragma_table_info('djmdContent')",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let file_type = if has_file_type { "FileType" } else { "NULL" };
+    let master_db = if has_master_db { "MasterDBID" } else { "NULL" };
+    let master_song = if has_master_song { "MasterSongID" } else { "NULL" };
     for chunk in ids.chunks(900) {
         let marks = vec!["?"; chunk.len()].join(",");
         let params = rusqlite::params_from_iter(chunk.iter());
         let mut stmt = conn.prepare(&format!(
-            "SELECT ID, rb_LocalFolderPath, OrgFolderPath, TrackNo, DiscNo, BitDepth, DJPlayCount, Analysed, HotCueAutoLoad, DateCreated, ISRC, ContentLink, {file_type} FROM djmdContent WHERE ID IN ({marks})"
+            "SELECT ID, rb_LocalFolderPath, OrgFolderPath, TrackNo, DiscNo, BitDepth, DJPlayCount, Analysed, HotCueAutoLoad, DateCreated, ISRC, ContentLink, {file_type}, {master_db}, {master_song} FROM djmdContent WHERE ID IN ({marks})"
         ))?;
         let rows = stmt.query_map(params, |r| {
+            let master_db = u32::try_from(whole(r.get_ref(13)?)).unwrap_or(0);
+            let master_song = u32::try_from(whole(r.get_ref(14)?)).unwrap_or(0);
+            let origin = (master_db, master_song);
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                text(r.get_ref(0)?).unwrap_or_default(),
+                text(r.get_ref(1)?).unwrap_or_default(),
+                text(r.get_ref(2)?).unwrap_or_default(),
+                (origin != (0, 0)).then_some(origin),
                 rbl_core::ExportMetadata {
                     audio_file_type: (whole(r.get_ref(12)?) == 6).then_some(6),
                     track_number: unsigned(r.get_ref(3)?, i64::from(u32::MAX)),
@@ -257,9 +402,9 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                     bit_depth: unsigned(r.get_ref(5)?, i64::from(u16::MAX)),
                     play_count: unsigned(r.get_ref(6)?, i64::from(u32::MAX)),
                     analysed: unsigned(r.get_ref(7)?, i64::from(u32::MAX)),
-                    hot_cue_auto_load: r.get::<_, Option<String>>(8)?.is_some_and(|v| v == "on"),
-                    date_created: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                    isrc: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    hot_cue_auto_load: text(r.get_ref(8)?).is_some_and(|v| v == "on"),
+                    date_created: text(r.get_ref(9)?).unwrap_or_default(),
+                    isrc: text(r.get_ref(10)?).unwrap_or_default(),
                     // A NULL link exports as rekordbox exports an
                     // in-memory 0 (#640).
                     content_link: rbl_core::device_content_link(
@@ -269,8 +414,9 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             ))
         })?;
         for row in rows {
-            let (id, local, org, metadata) = row?;
+            let (id, local, org, master_origin, metadata) = row?;
             let extras = out.entry(id).or_default();
+            extras.master_origin = master_origin;
             extras.metadata = metadata;
             for path in [local, org] {
                 if !path.is_empty() && !extras.alternate_paths.contains(&path) {
@@ -297,13 +443,13 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                 )
             };
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                text(r.get_ref(0)?).unwrap_or_default(),
                 AnalysisFacts {
-                    analysis_path: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    analysis_path: text(r.get_ref(1)?).unwrap_or_default(),
                     bpm_x100: count(2)?,
                     length_sec: count(3)?,
-                    key: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    artwork_path: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    key: text(r.get_ref(4)?).unwrap_or_default(),
+                    artwork_path: text(r.get_ref(5)?).unwrap_or_default(),
                 },
             ))
         })?;
@@ -325,8 +471,8 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             ))?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 let kind: u8 = unsigned(r.get_ref(1)?, i64::from(u8::MAX));
-                let color = r.get::<_, Option<i64>>(4)?.unwrap_or(255);
-                let end = r.get::<_, Option<i64>>(3)?.unwrap_or(-1);
+                let color = number(r.get_ref(4)?).unwrap_or(255);
+                let end = number(r.get_ref(3)?).unwrap_or(-1);
                 let beats: u32 = unsigned(r.get_ref(8)?, i64::from(u32::MAX));
                 // Negative in some libraries (#781, -121): the track's start.
                 let time_ms: u32 = unsigned(r.get_ref(2)?, i64::from(u32::MAX));
@@ -344,8 +490,8 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                             0
                         },
                         color_code: unsigned(r.get_ref(5)?, i64::from(u8::MAX)),
-                        comment: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                        active_loop: kind == 4 || r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+                        comment: text(r.get_ref(6)?).unwrap_or_default(),
+                        active_loop: kind == 4 || number(r.get_ref(7)?).is_some_and(|on| on != 0),
                         loop_numerator: u16::try_from(beats >> 16).unwrap_or(0),
                         loop_denominator: u16::try_from(beats & 0xffff).unwrap_or(0),
                     },
@@ -410,7 +556,117 @@ fn loop_end(start_ms: u32, stored_end: i64, beat_loop_size: u32, bpm_x100: u32) 
 mod tests {
     use rusqlite::Connection;
 
-    use super::{cloud_db_id, playlist_entries_changed, track_extras, AnalysisFacts};
+    use super::{cloud_db_id, db_id, owner_db_id, playlist_entries_changed, track_extras, AnalysisFacts};
+
+    fn library_with(decl: &str, stored: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE djmdProperty (DBID {decl});
+             INSERT INTO djmdProperty VALUES ({stored});
+             CREATE TABLE djmdCloudProperty (ID {decl}, Reserved1 TEXT, rb_local_deleted INTEGER);
+             INSERT INTO djmdCloudProperty VALUES ({stored}, 'SyncService', 0);"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// #774: a legitimate id reads whatever class holds it, so no estimate or
+    /// sync stops with "Invalid column type" before a stick is looked at.
+    #[test]
+    fn a_library_id_in_any_numeric_class_reads_as_its_number() {
+        for (decl, stored, expected) in [
+            ("TEXT", "'1234'", 1234_u64),
+            ("TEXT", "' 1234\n'", 1234),
+            ("TEXT", "'0001234'", 1234),
+            ("TEXT", "x'31323334'", 1234),
+            ("BLOB", "x'2031323334'", 1234),
+            ("", "1234", 1234),
+            ("INTEGER", "1234", 1234),
+            ("", "1234.0", 1234),
+            ("TEXT", "'1234.0'", 1234),
+            ("TEXT", "'1234.000'", 1234),
+            ("TEXT", "x'313233342e30'", 1234),
+            ("", "4294967295", 4_294_967_295),
+            ("TEXT", "'4294967295'", 4_294_967_295),
+        ] {
+            let conn = library_with(decl, stored);
+            assert_eq!(db_id(&conn).unwrap(), expected, "DBID {decl} {stored}");
+            assert_eq!(u64::from(cloud_db_id(&conn).unwrap()), expected, "cloud ID {decl} {stored}");
+        }
+        // The largest SQLite integer is a library id, not a cloud id. A real
+        // names its integer only below 2^53 (2^53 + 1 rounds to 2^53).
+        let conn = library_with("TEXT", "'9223372036854775807'");
+        assert_eq!(db_id(&conn).unwrap(), i64::MAX as u64);
+        assert!(cloud_db_id(&conn).is_err());
+        let conn = library_with("", "9007199254740991.0");
+        assert_eq!(db_id(&conn).unwrap(), 9_007_199_254_740_991);
+        // An INTEGER above 2^53 is exact.
+        let conn = library_with("", "9007199254740993");
+        assert_eq!(db_id(&conn).unwrap(), 9_007_199_254_740_993);
+    }
+
+    /// No id is 0: no table, no row, NULL. Anything else present that is not
+    /// a positive whole number is refused, never 0, because 0 is the "no id"
+    /// every manifest/record ownership match treats as unowned or legacy.
+    #[test]
+    fn a_present_library_id_that_is_not_a_whole_number_is_refused_not_zero() {
+        let none = Connection::open_in_memory().unwrap();
+        assert_eq!(db_id(&none).unwrap(), 0);
+        assert_eq!(cloud_db_id(&none).unwrap(), 0);
+        let null = library_with("", "NULL");
+        assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
+        null.execute_batch("DELETE FROM djmdProperty; DELETE FROM djmdCloudProperty").unwrap();
+        assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
+        // Reading no id is not an error, but acting as its owner is.
+        assert!(owner_db_id(&none).is_err() && owner_db_id(&null).is_err());
+        assert_eq!(owner_db_id(&library_with("", "7")).unwrap(), 7);
+
+        for (decl, stored) in [
+            ("", "0"),
+            ("", "0.0"),
+            ("TEXT", "'0'"),
+            ("TEXT", "''"),
+            ("TEXT", "'   '"),
+            ("BLOB", "x''"),
+            ("", "-5"),
+            ("TEXT", "'-5'"),
+            ("TEXT", "'+5'"),
+            ("", "12.5"),
+            ("TEXT", "'12.5'"),
+            ("TEXT", "'12.'"),
+            ("TEXT", "'.0'"),
+            ("TEXT", "'0.0'"),
+            ("TEXT", "'1.2.0'"),
+            ("TEXT", "'1e3'"),
+            ("TEXT", "'1,234'"),
+            ("TEXT", "'abc'"),
+            ("TEXT", "'12abc'"),
+            ("", "x'fffe'"),
+            ("", "x'3132ff'"),
+            ("", "x'3100'"),
+            ("", "9.3e18"),
+            ("", "1e300"),
+            ("", "-0.5"),
+            ("TEXT", "'18446744073709551616'"),
+            // Above i64::MAX no stick column could hold it, and matching
+            // would clamp it into i64::MAX's owner.
+            ("TEXT", "'9223372036854775808'"),
+            ("TEXT", "'18446744073709551615'"),
+            // 2^53 and above: a real there may be another id rounded.
+            ("", "9007199254740992.0"),
+            ("", "1e16"),
+        ] {
+            let conn = library_with(decl, stored);
+            assert!(db_id(&conn).is_err(), "DBID {decl} {stored} must be refused");
+            assert!(cloud_db_id(&conn).is_err(), "cloud ID {decl} {stored} must be refused");
+        }
+        // Over 32 bits is a valid library id but not a cloud id.
+        for stored in ["4294967296", "'4294967296'", "x'34323934393637323936'"] {
+            let conn = library_with("", stored);
+            assert_eq!(db_id(&conn).unwrap(), 4_294_967_296);
+            assert!(cloud_db_id(&conn).is_err(), "cloud ID {stored}");
+        }
+    }
 
     /// The times are #309's scratch library's: `P309`'s entries as
     /// rekordbox left them after three syncs (`updated_at` equal to
@@ -434,14 +690,77 @@ mod tests {
                 ('8', '2026-10-12 23:06:12.000 +00:00', '2026-10-12 23:06:12.000 +00:00', 0);",
         )
         .unwrap();
-        let changed = playlist_entries_changed(&conn, &[3_498_738_517, 5, 6, 7, 8, 9]).unwrap();
+        let changes = playlist_entries_changed(&conn, &[3_498_738_517, 5, 6, 7, 8, 9]).unwrap();
+        assert!(changes.invalid_storage.is_empty());
+        let timestamps = changes.latest;
         let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
-        assert_eq!(changed.get(&3_498_738_517), Some(&1_791_846_371_399), "the record's Timestamp");
-        assert_eq!(changed.get(&5), Some(&at("2026-10-12 23:40:00.000 +00:00")), "a removal in the middle moves it");
-        assert_eq!(changed.get(&6), Some(&at("2026-10-12 23:41:00.000 +00:00")), "so does removing the newest entry");
-        assert_eq!(changed.get(&7), Some(&(1_791_846_371_399 - 2 * 3_600_000)), "an older row's local offset");
-        assert!(!changed.contains_key(&8), "a time with no offset is not guessed at");
-        assert!(!changed.contains_key(&9), "no entries");
+        assert_eq!(timestamps.get(&3_498_738_517), Some(&1_791_846_371_399), "the record's Timestamp");
+        assert_eq!(timestamps.get(&5), Some(&at("2026-10-12 23:40:00.000 +00:00")), "a removal in the middle moves it");
+        assert_eq!(timestamps.get(&6), Some(&at("2026-10-12 23:41:00.000 +00:00")), "so does removing the newest entry");
+        assert_eq!(timestamps.get(&7), Some(&(1_791_846_371_399 - 2 * 3_600_000)), "an older row's local offset");
+        assert!(!timestamps.contains_key(&8), "a time with no offset is not guessed at");
+        assert!(!timestamps.contains_key(&9), "no entries");
+    }
+
+    #[test]
+    fn unreadable_entry_times_only_omit_the_affected_playlist_timestamp() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdSongPlaylist (
+                PlaylistID TEXT, created_at DATETIME, updated_at DATETIME, rb_local_deleted INTEGER
+             );",
+        )
+        .unwrap();
+        let empty = playlist_entries_changed(&conn, &[1]).unwrap();
+        assert!(empty.latest.is_empty() && empty.invalid_storage.is_empty());
+
+        conn.execute_batch(
+            "INSERT INTO djmdSongPlaylist VALUES
+                ('1', '2026-10-12 23:06:11.399 +00:00', 1791846371399, 0),
+                ('1', '2026-10-12 23:18:03.154 +00:00', '2026-10-12 23:18:03.154 +00:00', 0),
+                ('2', x'FF', '2026-10-12 23:06:11.399 +00:00', 0),
+                ('3', '2026-10-12 23:06:11.399 +00:00', '2026-10-12 23:06:11.399 +00:00', 0),
+                ('4', 1791846371399, '2026-10-12 23:18:03.154 +00:00', 1),
+                ('5', '2026-10-12 23:06:11.399 +00:00', '2026-10-12 23:06:11.399 +00:00', 'invalid'),
+                ('6', CAST(x'FF' AS TEXT), NULL, 0),
+                ('7', NULL, '2026-10-12 23:06:11.399 +00:00', 0);",
+        )
+        .unwrap();
+        let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4, 6, 7]).unwrap();
+        assert_eq!(changes.invalid_storage, [1, 2, 4, 6].into());
+        let timestamps = changes.latest;
+        assert_eq!(timestamps.len(), 2);
+        assert_eq!(timestamps.get(&3), Some(&1_791_846_371_399));
+        assert_eq!(timestamps.get(&4), Some(&1_791_847_083_154));
+    }
+
+    /// #834: an entry whose `rb_local_deleted` is stored as a fraction, text
+    /// or a blob is not live to the library loader (`rb_local_deleted = 0`),
+    /// which loads the playlist regardless. The export read rejected the
+    /// column's storage class and so stopped the estimate and sync of every
+    /// playlist with entries; such an entry now counts as removed.
+    #[test]
+    fn an_entry_flag_of_any_storage_class_does_not_stop_the_playlist_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdSongPlaylist (
+                PlaylistID TEXT, created_at TEXT, updated_at TEXT, rb_local_deleted TINYINT(1)
+             );
+             INSERT INTO djmdSongPlaylist VALUES
+                ('1', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:00:00.000 +00:00', 0),
+                ('1', '2026-10-12 23:01:00.000 +00:00', '2026-10-12 23:05:00.000 +00:00', 'invalid'),
+                ('2', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:06:00.000 +00:00', 1.5),
+                ('3', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:07:00.000 +00:00', x'00ff'),
+                ('4', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:00:00.000 +00:00', NULL);",
+        )
+        .unwrap();
+        let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4]).unwrap();
+        let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
+        let timestamps = changes.latest;
+        assert_eq!(timestamps.get(&1), Some(&at("2026-10-12 23:05:00.000 +00:00")), "the odd flag is a removal");
+        assert_eq!(timestamps.get(&2), Some(&at("2026-10-12 23:06:00.000 +00:00")));
+        assert_eq!(timestamps.get(&3), Some(&at("2026-10-12 23:07:00.000 +00:00")));
+        assert_eq!(timestamps.get(&4), Some(&at("2026-10-12 23:00:00.000 +00:00")), "NULL stays live");
     }
 
     #[test]
@@ -659,6 +978,63 @@ mod tests {
             (0, 0, 0, 0),
             "negative counts read as none"
         );
+    }
+
+    /// #834: the library index reads any storage class in these columns, so
+    /// a track whose cue holds a fraction or text where rekordbox writes an
+    /// integer, or whose text column holds a blob, loads and can be put in a
+    /// playlist. The export read rejected the same row and stopped every
+    /// estimate and sync of a playlist holding it. It reads as a value now.
+    #[test]
+    fn a_row_the_library_loads_does_not_stop_the_export_for_its_storage_class() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdContent (
+                ID TEXT PRIMARY KEY, rb_LocalFolderPath TEXT, OrgFolderPath TEXT,
+                TrackNo INTEGER, DiscNo INTEGER, BitDepth INTEGER, DJPlayCount INTEGER,
+                Analysed INTEGER, HotCueAutoLoad TEXT, DateCreated TEXT, ISRC TEXT, ContentLink INTEGER, BPM INTEGER,
+                AnalysisDataPath TEXT, Length INTEGER, KeyID TEXT, ImagePath TEXT
+             );
+             CREATE TABLE djmdCue (
+                ContentID TEXT, Kind INTEGER, InMsec INTEGER, OutMsec INTEGER,
+                Color INTEGER, ColorTableIndex INTEGER, Comment TEXT, ActiveLoop INTEGER,
+                BeatLoopSize INTEGER, rb_local_deleted INTEGER
+             );
+             INSERT INTO djmdContent (ID, BPM, rb_LocalFolderPath, HotCueAutoLoad, ISRC, AnalysisDataPath)
+                VALUES ('9', 12800, CAST('/Music/a.mp3' AS BLOB), CAST('on' AS BLOB), X'00', CAST('/PIONEER/a.DAT' AS BLOB));
+             INSERT INTO djmdCue VALUES
+                ('9', 0, 1000, 'none', 'n/a', 0, CAST('Drop' AS BLOB), 'x', 0, 0),
+                ('9', 4, 2000, 2500.5, 2.5, 0, '', 0, 0, 0),
+                ('9', 1, 3000, -1, -1, 21, '', 1.5, 0, 0);",
+        )
+        .unwrap();
+
+        let extras = track_extras(&conn, &["9".to_owned()]).unwrap();
+        let track = &extras["9"];
+        assert_eq!(track.alternate_paths, ["/Music/a.mp3"]);
+        assert!(track.metadata.hot_cue_auto_load);
+        assert_eq!(
+            track.analysis.as_ref().unwrap().analysis_path,
+            "/PIONEER/a.DAT"
+        );
+        let cue = |at: u32| track.cues.iter().find(|cue| cue.time_ms == at).unwrap();
+        assert_eq!(track.cues.len(), 3, "no cue is dropped for its storage");
+        assert_eq!(
+            (
+                cue(1000).loop_time_ms,
+                cue(1000).color_id,
+                cue(1000).active_loop,
+                cue(1000).comment.as_str()
+            ),
+            (None, 0, false, "Drop"),
+            "unreadable text is no end, no colour and no Active Loop"
+        );
+        assert_eq!(
+            (cue(2000).loop_time_ms, cue(2000).color_id),
+            (Some(2500), 3),
+            "a fraction is its whole part"
+        );
+        assert!(cue(3000).active_loop, "an ActiveLoop of 1.5 is on");
     }
 
     #[test]

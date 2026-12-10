@@ -7,6 +7,8 @@ use std::{
     path::Path,
 };
 
+mod track_ids;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     #[serde(default)]
@@ -74,6 +76,15 @@ pub struct HistorySource {
 }
 
 impl HistorySource {
+    /// The ordinal rewrite witness is only needed for an observed sparse stream.
+    #[must_use]
+    pub fn is_sparse(&self) -> bool {
+        self.format == HistoryFormat::OneLibrary && self.has_ordered_ordinals()
+            && self.plays.iter().enumerate().any(|(index, play)| {
+                i64::try_from(index + 1).ok() != play.ordinal
+            })
+    }
+
     #[must_use]
     pub fn has_ordered_ordinals(&self) -> bool {
         self.plays.iter().all(|play| play.ordinal.is_some_and(|n| n >= 0))
@@ -112,6 +123,12 @@ pub struct Snapshot {
     pub legacy: Option<Library>,
     pub one: Option<Library>,
     pub identity: BTreeMap<u32, (u64, u64)>,
+    /// Read from live Device Library rows for the first-sync overwrite check.
+    #[serde(skip)]
+    pub legacy_identity: BTreeMap<u32, (u64, u64)>,
+    /// Only set on a first-sync view. Other readers see the raw catalog IDs.
+    #[serde(skip)]
+    pub(crate) legacy_track_ids: BTreeMap<u32, u32>,
     pub history: Vec<History>,
     #[serde(default)]
     pub legacy_history: Vec<History>,
@@ -125,8 +142,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub legacy_background: u8,
 }
+/// Every query in this file reads the device, so a failure is a read failure.
 fn sql(e: impl std::fmt::Display) -> ExportError {
-    ExportError::OneLibrary(e.to_string())
+    ExportError::OneLibraryRead(e.to_string())
 }
 
 /// Ordinals belong to a logical read, not to the entire database. Keep rejected
@@ -175,20 +193,42 @@ impl Snapshot {
         Self::read_at(root, crate::export_root_name(root)?)
     }
     pub fn read_at(root: &Path, name: &str) -> Result<Self> {
-        let (mut snapshot, histories) = Self::read_with_history(root, name, false)?;
+        Self::read_snapshot(root, name, None)
+    }
+
+    /// The independent catalogs on an unmanaged device may have allocated
+    /// different numeric track IDs. The first export needs one namespace.
+    pub(crate) fn read_for_first_sync(root: &Path, db_id: u64) -> Result<Self> {
+        Self::read_snapshot(root, crate::export_root_name(root)?, Some(db_id))
+    }
+
+    fn read_snapshot(root: &Path, name: &str, first_sync_db_id: Option<u64>) -> Result<Self> {
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false, first_sync_db_id)?;
         snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
         Ok(snapshot)
     }
 
     pub fn read_history_import(root: &Path) -> Result<Vec<HistoryImport>> {
-        let (_, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true)?;
-        Ok(histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
-            let mut sources = entry.sources.into_iter();
-            Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
-        }).collect())
+        Self::read_history_import_with_snapshot(root).map(|(_, sessions)| sessions)
     }
 
-    fn read_with_history(root: &Path, name: &str, preserve_sources: bool) -> Result<(Self, Vec<ReadHistory>)> {
+    /// Read the unmerged track catalogs and history source records together.
+    /// Histories are returned separately; the snapshot supplies each format's
+    /// track rows and master identities without borrowing its sibling's IDs.
+    pub fn read_history_import_with_snapshot(root: &Path) -> Result<(Self, Vec<HistoryImport>)> {
+        Self::read_history_import_at(root, crate::export_root_name(root)?)
+    }
+
+    pub(crate) fn read_history_import_at(root: &Path, name: &str) -> Result<(Self, Vec<HistoryImport>)> {
+        let (snapshot, histories) = Self::read_with_history(root, name, true, None)?;
+        let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
+            let mut sources = entry.sources.into_iter();
+            Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
+        }).collect();
+        Ok((snapshot, sessions))
+    }
+
+    fn read_with_history(root: &Path, name: &str, preserve_sources: bool, first_sync_db_id: Option<u64>) -> Result<(Self, Vec<ReadHistory>)> {
         let dir = root.join(name).join("rekordbox");
         let mut out = Self::default();
         let mut legacy_history = Vec::new();
@@ -203,6 +243,9 @@ impl Snapshot {
         }
         if !preserve_sources {
             out.legacy_history = legacy_history.iter().map(|entry| entry.history.clone()).collect();
+        }
+        if let Some(db_id) = first_sync_db_id {
+            track_ids::align(&mut out, root, db_id, &mut legacy_history, &history)?;
         }
         // Merge histories by full session contents. Equal numeric IDs alone
         // are insufficient when the stick was used by both generations of player.
@@ -222,6 +265,10 @@ impl Snapshot {
         }
         history.sort_by_key(|entry| entry.history.id);
         Ok((out, history))
+    }
+
+    pub(crate) fn legacy_track_id(&self, raw: u32) -> u32 {
+        self.legacy_track_ids.get(&raw).copied().unwrap_or(raw)
     }
     pub fn merged_library(&self) -> Option<Library> {
         self.merged_library_above(0)
@@ -271,14 +318,21 @@ impl Snapshot {
     /// On a stick never synced from here there is no record of which of its
     /// two databases is right, so a track or playlist they describe
     /// differently stops the sync: carrying one version would silently drop
-    /// the other. A row the selection rewrites is the exception. It ends up
-    /// in both databases as the library has it, whatever either said before,
-    /// as rekordbox's export overwrites a device track it already holds
+    /// the other. A row the selection rewrites is the exception when both
+    /// formats refer to the same recording. It ends up in both databases as
+    /// the library has it, as rekordbox's export overwrites a track it holds
     /// (`DatabaseMediator::overwrite_export`, #331).
     pub fn check_baseline_except(&self, previous: Option<&Manifest>, db_id: u64, rewritten: &Rewritten) -> Result<()> {
+        self.check_baseline_except_at(previous, db_id, rewritten, None)
+    }
+
+    pub(crate) fn check_baseline_except_at(
+        &self, previous: Option<&Manifest>, db_id: u64, rewritten: &Rewritten, destination: Option<&Path>,
+    ) -> Result<()> {
         if previous.and_then(|m| m.baseline.as_ref()).is_none() {
             if let (Some(a), Some(b)) = (&self.legacy, &self.one) {
-                match first_difference(a, b, rewritten) {
+                match first_difference(a, b, rewritten, |legacy, one| self.track_identity_conflict(legacy, one, destination)) {
+                    Some(Difference::TrackIdentity(id, detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, {detail} for track ID {id}, so this first sync stopped before changing anything. Reconcile the two device libraries in rekordbox before syncing again."))),
                     Some(Difference::Track(detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, differ on {detail}, so this first sync stopped before changing anything. Include that track in this sync if it is in your library, or delete it from the USB in rekordbox, then sync again."))),
                     Some(Difference::Playlist(detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, differ on {detail}, so this first sync stopped before changing anything. Delete that playlist from the USB in rekordbox, then sync again."))),
                     None => {}
@@ -287,22 +341,58 @@ impl Snapshot {
         }
         if let Some(previous) = previous {
             if let Some(baseline) = &previous.baseline {
-                if self
-                    .identity
-                    .iter()
-                    .any(|(id, owner)| baseline.identity.get(id).is_some_and(|old| old != owner))
-                {
+                let changed = self.identity.iter().find_map(|(id, owner)| {
+                    baseline.identity.get(id).filter(|old| *old != owner).map(|old| (*id, old, owner))
+                });
+                if let Some((track_id, old, owner)) = changed {
+                    // The refusal text is a translation key, so the cause goes to
+                    // the log: which USB track, and whether its owner IDs were
+                    // blanked or now name another recording (#720).
+                    let change = track_ids::owner_change(*old, *owner);
+                    tracing::warn!(track_id, change, "USB track identity changed since the last sync");
                     return Err(ExportError::Conflict("rekordbox changed the device track identities. Reconcile this device before reusing its previous selection.".into()));
                 }
             }
             if previous.db_id != db_id
                 && (!previous.tracks.is_empty() || !previous.playlists.is_empty())
             {
+                // The refusal text is a translation key, so which owner the
+                // stick names goes to the log (#842).
+                tracing::warn!(
+                    check = "manifest_owner_differs_from_selected_master",
+                    detail = %ownership_detail(previous, db_id),
+                    "USB refused: its RBXport manifest belongs to another master library"
+                );
                 return Err(ExportError::Conflict("This USB belongs to a different or older unverified master library. Import its contents in rekordbox before changing its ownership.".into()));
             }
         }
         Ok(())
     }
+    fn track_identity_conflict(&self, legacy: &Track, one: &Track, destination: Option<&Path>) -> Option<&'static str> {
+        let owners = self.legacy_identity.get(&legacy.id).zip(self.identity.get(&one.id));
+        if owners.is_some_and(|(&legacy, &one)| track_ids::conflicting_owners(legacy, one)) {
+            return Some("record conflicting master IDs");
+        }
+
+        let legacy_path = legacy.path.trim_start_matches('/');
+        let one_path = one.path.trim_start_matches('/');
+        if legacy_path.is_empty() || one_path.is_empty() || legacy_path == one_path {
+            return None;
+        }
+        // Missing files and path or identity errors only leave the comparison
+        // unknown. They do not invalidate a track the collection can rewrite.
+        let root = destination?;
+        let legacy_file = crate::checked_under(root, legacy_path).ok()?;
+        let one_file = crate::checked_under(root, one_path).ok()?;
+        if legacy_file.is_file() && one_file.is_file()
+            && rbl_core::durable::same_root(&legacy_file, &one_file).is_ok_and(|same| !same)
+        {
+            Some("point to different audio paths")
+        } else {
+            None
+        }
+    }
+
     pub fn check_changes(&self, previous: Option<&Manifest>, next: &Self) -> Result<()> {
         self.check_changes_except(previous, next, &BTreeSet::new())
     }
@@ -550,6 +640,7 @@ pub(crate) fn track_differences(a: &Track, b: &Track) -> Vec<&'static str> {
 /// What [`first_difference`] found, described for a message.
 #[derive(Debug, PartialEq, Eq)]
 enum Difference {
+    TrackIdentity(u32, &'static str),
     /// "the artist of track 'X'"
     Track(String),
     /// "playlist 'Y'"
@@ -557,11 +648,22 @@ enum Difference {
 }
 
 /// The first track or playlist both databases hold but describe differently,
-/// leaving out what `rewritten` names.
-fn first_difference(legacy: &Library, one: &Library, rewritten: &Rewritten) -> Option<Difference> {
+/// leaving out metadata differences for tracks and playlists `rewritten` names.
+fn first_difference(
+    legacy: &Library,
+    one: &Library,
+    rewritten: &Rewritten,
+    identity_conflict: impl Fn(&Track, &Track) -> Option<&'static str>,
+) -> Option<Difference> {
     let tracks: BTreeMap<u32, &Track> = one.tracks.iter().map(|t| (t.id, t)).collect();
-    for track in legacy.tracks.iter().filter(|t| !rewritten.tracks.contains(&t.id)) {
+    for track in &legacy.tracks {
         let Some(other) = tracks.get(&track.id) else { continue };
+        if let Some(detail) = identity_conflict(track, other) {
+            return Some(Difference::TrackIdentity(track.id, detail));
+        }
+        if rewritten.tracks.contains(&track.id) {
+            continue;
+        }
         let differ = track_differences(track, other);
         if !differ.is_empty() {
             return Some(Difference::Track(format!("the {} of track '{}'", differ.join(", "), track.title)));
@@ -688,6 +790,9 @@ fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistor
         .table(PageType::Tracks)
         .map(|t| parsed.track_rows(t))
         .unwrap_or_default();
+    out.legacy_identity.extend(tracks.iter().map(|t| {
+        (t.id, (u64::from(t.master_db_id), u64::from(t.master_content_id)))
+    }));
     let entries = parsed
         .table(PageType::PlaylistEntries)
         .map(|t| parsed.playlist_entries(t))
@@ -771,6 +876,64 @@ fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistor
     Ok(())
 }
 /// The `OneLibrary` (`exportLibrary.db`) side of [`Snapshot::read_at`].
+/// The My Tags in a catalog, with the positions the sync works in.
+fn read_my_tags(conn: &rusqlite::Connection) -> Result<Vec<crate::SourceMyTag>> {
+    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
+    let tags = tags
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(1)?, crate::SourceMyTag {
+                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                seq: 0,
+                name: r.get(2)?,
+                attribute: r.get(3)?,
+                parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+            }))
+        })
+        .map_err(|error| read_error("myTag", error))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| read_error("myTag", error))?;
+    // [OBS] Rekordbox 7.2.19 orders USB My Tags by signed sequenceNo and
+    // includes a row with -1 ahead of zero. Shift only those sibling groups
+    // so that the existing unsigned positions retain the same relative order.
+    let shifted_groups: BTreeSet<_> = tags.iter()
+        .filter(|(sequence, _)| *sequence == -1)
+        .map(|(_, tag)| tag_group(tag))
+        .collect();
+    let tags = tags.into_iter()
+        .map(|(sequence, mut tag)| {
+            let shift = i64::from(shifted_groups.contains(&tag_group(&tag)));
+            tag.seq = sequence.checked_add(shift).and_then(|position| u32::try_from(position).ok())
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, sequence))?;
+            Ok(tag)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| read_error("myTag", error))?;
+    Ok(tags)
+}
+
+/// The My Tags committed to the `exportLibrary.db` at `path` (with any
+/// `-wal` beside it), read from a private copy so that nothing on the device
+/// is created, locked or written. `Ok(None)` when no catalog is there.
+pub(crate) fn my_tags_read_only(path: &Path) -> Result<Option<Vec<crate::SourceMyTag>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let copy = tempfile::tempdir()?;
+    let target = copy.path().join("exportLibrary.db");
+    std::fs::write(&target, bytes)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::read(&wal) {
+        Ok(frames) => std::fs::write(copy.path().join("exportLibrary.db-wal"), frames)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let db = rbl_onelibrary::ExportLibrary::open_read_only(&target).map_err(sql)?;
+    read_my_tags(db.connection()).map(Some)
+}
+
 fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     let db = rbl_onelibrary::ExportLibrary::open_read_only(path).map_err(sql)?;
     let conn = db.connection();
@@ -784,9 +947,15 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
         )));
     }
     // CAST so a numerically typed value reads too; NULL becomes empty.
-    let version: Option<String> = conn
-        .query_row("SELECT CAST(dbVersion AS TEXT) FROM property LIMIT 1", [], |r| r.get(0))
-        .map_err(sql)?;
+    let version: Option<Option<String>> = rusqlite::OptionalExtension::optional(
+        conn.query_row("SELECT CAST(dbVersion AS TEXT) FROM property LIMIT 1", [], |r| r.get(0)),
+    )
+    .map_err(sql)?;
+    let Some(version) = version else {
+        return Err(ExportError::Conflict(
+            "The device's OneLibrary catalog is incomplete: the property table in PIONEER/rekordbox/exportLibrary.db has no row, so its schema version cannot be read. The device was left unchanged. A read-only copy of that file (with any exportLibrary.db-wal beside it) shows whether the catalog was cut short.".into(),
+        ));
+    };
     let version = version.unwrap_or_default();
     // A sync rebuilds the database, so a version other than ours is safe only
     // when rekordbox is known to write it and every table and column is one
@@ -797,7 +966,7 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
     if !known || !differences.is_empty() {
         let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
         return Err(ExportError::Conflict(format!(
-            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged.",
+            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged. RBXport only rewrites a catalog whose version and every table and column it knows. A read-only copy of PIONEER/rekordbox/exportLibrary.db (and export.pdb) shows which rekordbox version wrote it.",
             rbl_onelibrary::build::DB_VERSION,
         )));
     }
@@ -892,20 +1061,7 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
             .map_err(sql)?;
         history.push(ReadHistory::new(h, HistoryFormat::OneLibrary, plays, preserve_sources));
     }
-    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
-    out.my_tags = tags
-        .query_map([], |r| {
-            Ok(crate::SourceMyTag {
-                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                seq: r.get(1)?,
-                name: r.get(2)?,
-                attribute: r.get(3)?,
-                parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-            })
-        })
-        .map_err(|error| read_error("myTag", error))?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|error| read_error("myTag", error))?;
+    out.my_tags = read_my_tags(conn)?;
     let mut tags = conn
         .prepare(
             "SELECT content_id, myTag_id FROM myTag_content ORDER BY content_id, myTag_id",
@@ -1045,11 +1201,11 @@ pub fn analysis_hash(files: &[(String, Vec<u8>)]) -> u64 {
 /// before publication so a late cue edit cannot be overwritten unnoticed.
 pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<String, Option<crate::incremental::FileRevision>>> {
     let mut files = BTreeMap::new();
-    for t in snapshot
-        .merged_library()
-        .as_ref()
-        .into_iter()
-        .flat_map(|l| &l.tracks)
+    let merged = snapshot.merged_library();
+    // If IDs were aligned on this first sync, a matching Classic row might
+    // still name a different analysis path. Stamp it as well before rewriting.
+    let legacy = snapshot.legacy.iter().filter(|_| !snapshot.legacy_track_ids.is_empty());
+    for t in merged.iter().chain(legacy).flat_map(|library| &library.tracks)
     {
         if t.analysis.is_empty() {
             continue;
@@ -1059,12 +1215,29 @@ pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<Strin
                 .with_extension(extension)
                 .to_string_lossy()
                 .into_owned();
-            let path = crate::checked_under(root, &relative)?;
-            let stamp = crate::incremental::revision(&path)?;
-            files.insert(relative, stamp);
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(relative) {
+                let path = crate::checked_under(root, entry.key())?;
+                entry.insert(crate::incremental::revision(&path)?);
+            }
         }
     }
     Ok(files)
+}
+
+/// The last four hex digits of a master library ID: enough to tell two
+/// libraries apart in a log without recording the ID itself. 0 reads as
+/// "none", the value of a manifest that records no owner.
+fn short_id(id: u64) -> String {
+    if id == 0 { "none".to_owned() } else { format!("..{:04x}", id & 0xffff) }
+}
+
+/// Describes why a stick's manifest does not belong to the selected master
+/// library, for the log only (#842).
+fn ownership_detail(previous: &Manifest, db_id: u64) -> String {
+    format!(
+        "manifest owner {}, selected library {}, manifest lists {} tracks and {} playlists; the stick was last synced by another RBXport library, or by rekordbox from a master RBXport has not seen",
+        short_id(previous.db_id), short_id(db_id), previous.tracks.len(), previous.playlists.len()
+    )
 }
 
 #[cfg(test)]
@@ -1163,5 +1336,270 @@ mod my_tag_position_tests {
             got.iter().map(|t| (t.id, t.seq)).collect::<Vec<_>>(),
             vec![(11, 1), (13, 2), (31, 1)]
         );
+    }
+
+    #[test]
+    fn sync_preserves_a_device_tag_with_minus_one_position() {
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let audio = source.path().join("track.mp3");
+        std::fs::write(&audio, [7_u8; 128]).unwrap();
+        let tracks = [crate::SourceTrack {
+            id: 1,
+            title: "Track".into(),
+            source_path: audio,
+            my_tags: vec![11],
+            ..Default::default()
+        }];
+        let playlists = [crate::SourcePlaylist {
+            id: 1,
+            name: "Playlist".into(),
+            track_indices: vec![0],
+            ..Default::default()
+        }];
+        let mut library_tags = tags(1);
+        library_tags.extend([tag(2, 2, "Mood", 1, 0), tag(21, 1, "Dark", 0, 2)]);
+        let root = stick.path();
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let run = || crate::export_with_options(
+            root, &tracks, &playlists, &library_tags,
+            &crate::ExportOptions { sync: Some(&sync), ..Default::default() },
+            &mut |_| {},
+        );
+        assert!(run().unwrap().verified);
+        let manifest = Manifest::load(root).unwrap();
+        let content = manifest.tracks[0].export_id;
+        std::fs::remove_file(Manifest::path(root)).unwrap();
+
+        let database = root.join("PIONEER/rekordbox/exportLibrary.db");
+        let write = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        write.execute(
+            "INSERT INTO myTag (myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (19, -2, 'Device only', 0, 1)", [],
+        ).unwrap();
+        drop(write);
+        let before = std::fs::read(&database).unwrap();
+        assert!(run().unwrap_err().to_string().contains("Integer -2 out of range"));
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+
+        let write = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        write.execute("UPDATE myTag SET sequenceNo=-1 WHERE myTag_id=19", []).unwrap();
+        drop(write);
+        let after = run().unwrap();
+        assert!(after.verified);
+        let snapshot = Snapshot::read(root).unwrap();
+        let positions = snapshot.my_tags.iter().map(|tag| (tag.id, tag.seq)).collect::<Vec<_>>();
+        assert_eq!(positions, vec![(1, 0), (2, 1), (11, 1), (12, 2), (19, 0), (21, 0)]);
+        assert_eq!(snapshot.tag_memberships[&content], vec![11]);
+        let repeat = run().unwrap();
+        assert!(repeat.verified);
+        assert_eq!(repeat.bytes_copied, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod first_sync_rewrite_tests {
+    use super::*;
+    use rbl_pdb::{build::FileBuilder, rows::{track_row, TrackInput}, PageType, Pdb};
+
+    const DEVICE: u32 = 19;
+    const DB: u64 = 42;
+    const CONTENT: u64 = 3;
+
+    fn check_rewrite(legacy: &TrackInput) -> Result<()> {
+        check_rewrite_at(legacy, None)
+    }
+
+    fn check_rewrite_at(legacy: &TrackInput, destination: Option<&Path>) -> Result<()> {
+        let (before, rewritten) = rewrite_fixture(legacy);
+        before.check_baseline_except_at(None, DB, &rewritten, destination)
+    }
+
+    fn rewrite_fixture(legacy: &TrackInput) -> (Snapshot, Rewritten) {
+        let mut builder = FileBuilder::new(4096);
+        builder.add_table(0, &[track_row(legacy)]);
+        let bytes = builder.finish();
+        let pdb = Pdb::parse(&bytes).unwrap();
+        let decoded = pdb.track_rows(pdb.table(PageType::Tracks).unwrap());
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            (decoded[0].id, decoded[0].master_db_id, decoded[0].master_content_id),
+            (DEVICE, legacy.master_db_id, legacy.master_content_id)
+        );
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut before = Snapshot {
+            identity: BTreeMap::from([(DEVICE, (DB, CONTENT))]),
+            one: Some(Library {
+                tracks: vec![Track {
+                    id: DEVICE,
+                    title: "Selected recording".into(),
+                    path: "/Contents/selected.mp3".into(),
+                    analysis: "/PIONEER/USBANLZ/P001/selected/ANLZ0000.DAT".into(),
+                    bpm: 12000,
+                    comment: "OneLibrary edit".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        read_legacy_into(&mut before, file.path(), &mut Vec::new(), false).unwrap();
+        assert!(matches!(first_difference(
+            before.legacy.as_ref().unwrap(),
+            before.one.as_ref().unwrap(),
+            &Rewritten::default(),
+            |_, _| None,
+        ), Some(Difference::Track(_))));
+
+        let selected = [crate::SourceTrack { id: CONTENT, ..Default::default() }];
+        let rewritten = crate::reconcile::rewritten(None, &before, None, &selected, &[], DB);
+        (before, rewritten)
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_a_device_id_shared_by_distinct_recordings() {
+        let result = check_rewrite(&TrackInput {
+            id: DEVICE,
+            master_db_id: 76,
+            master_content_id: 85,
+            title: "Separate recording".into(),
+            file_path: "/Contents/separate.mp3".into(),
+            analyze_path: "/PIONEER/USBANLZ/P001/separate/ANLZ0000.DAT".into(),
+            tempo_x100: 9800,
+            ..Default::default()
+        });
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("conflicting master IDs")),
+            "{result:?}"
+        );
+    }
+
+    fn same_recording() -> TrackInput {
+        TrackInput {
+            id: DEVICE,
+            master_db_id: 42,
+            master_content_id: 3,
+            title: "Selected recording".into(),
+            file_path: "/Contents/selected.mp3".into(),
+            analyze_path: "/PIONEER/USBANLZ/P001/selected/ANLZ0000.DAT".into(),
+            tempo_x100: 12000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_a_master_conflict_even_with_the_same_audio_path() {
+        let mut track = same_recording();
+        track.master_content_id = 85;
+        let result = check_rewrite(&track);
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("conflicting master IDs")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_distinct_audio_even_with_the_same_master() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        std::fs::write(contents.join("separate.mp3"), b"another file").unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/separate.mp3".into();
+        let result = check_rewrite_at(&track, Some(root.path()));
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("different audio paths")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_metadata_update_of_the_same_recording() {
+        check_rewrite(&same_recording()).unwrap();
+
+        let mut track = same_recording();
+        track.master_content_id = 0;
+        track.file_path = "Contents/selected.mp3".into();
+        check_rewrite(&track).unwrap();
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_paths_verified_to_name_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        std::fs::hard_link(contents.join("selected.mp3"), contents.join("alias.mp3")).unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/alias.mp3".into();
+        check_rewrite_at(&track, Some(root.path())).unwrap();
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_a_missing_old_path_for_the_same_master() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/missing.mp3".into();
+        let (before, rewritten) = rewrite_fixture(&track);
+        before.check_baseline_except_at(None, DB, &rewritten, Some(root.path())).unwrap();
+        before.check_baseline_except(None, DB, &rewritten).unwrap();
+        assert!(matches!(
+            before.check_baseline(None, DB),
+            Err(ExportError::Conflict(detail)) if detail.contains("differ on") && detail.contains("file path")
+        ));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ownership_diagnostic_tests {
+    use super::*;
+
+    fn manifest(db_id: u64, tracks: usize) -> Manifest {
+        let track = serde_json::json!({
+            "export_id": 1, "library_id": 42, "source": "/a.mp3", "audio": "/Contents/a.mp3",
+            "anlz_dir": "", "analysis": 0, "size": 1, "modified": 0, "copy_stamp": null,
+        });
+        serde_json::from_value(serde_json::json!({
+            "version": 2, "written": "", "db_id": db_id,
+            "tracks": vec![track; tracks],
+            "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+        })).unwrap()
+    }
+
+    #[test]
+    fn ids_are_truncated_in_the_log() {
+        assert_eq!(short_id(0), "none");
+        assert_eq!(short_id(0x1234_5678_9abc_def0), "..def0");
+    }
+
+    #[test]
+    fn the_detail_names_both_owners_and_the_manifest_contents() {
+        let detail = ownership_detail(&manifest(0x1111_2222, 2), 0xabcd_ef01);
+        assert!(detail.contains("manifest owner ..2222"), "{detail}");
+        assert!(detail.contains("selected library ..ef01"), "{detail}");
+        assert!(detail.contains("2 tracks and 1 playlists"), "{detail}");
+        assert!(!detail.contains("11112222") && !detail.contains("abcdef01"), "{detail}");
+        assert!(ownership_detail(&manifest(0, 0), 7).contains("manifest owner none"));
+    }
+
+    #[test]
+    fn the_ownership_guard_still_refuses_another_masters_manifest_and_only_that() {
+        let snapshot = Snapshot::default();
+        let refused = snapshot.check_baseline(Some(&manifest(1, 1)), 2);
+        assert!(matches!(refused, Err(ExportError::Conflict(ref m))
+            if m.starts_with("This USB belongs to a different or older unverified master library.")), "{refused:?}");
+        // A stick with no manifest, the same owner, or a manifest listing nothing is accepted.
+        snapshot.check_baseline(None, 2).unwrap();
+        snapshot.check_baseline(Some(&manifest(2, 1)), 2).unwrap();
+        let mut empty = manifest(1, 0);
+        empty.playlists.clear();
+        snapshot.check_baseline(Some(&empty), 2).unwrap();
     }
 }

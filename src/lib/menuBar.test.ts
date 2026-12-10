@@ -50,7 +50,7 @@ describe("menuBarEnabled", () => {
     // was on another machine, so Reload Tag and Show in Explorer were greyed
     // too; for a file that is there they are live [OBS static: 0x4003 and
     // 0x400d test `isValidMediaPath`].
-    expect(enabled(LIST, { selected: 1, rows: [{ missing: false }] }, "allTracks")).toEqual([
+    expect(enabled(LIST, { selected: 1, rows: [{ missing: false }], anyAnalysisUnlocked: true }, "allTracks")).toEqual([
       "analysis-lock", "analysis-lock-on", "analyze-track",
       "create-folder", "create-intelligent-playlist", "create-playlist",
       "reload-tag", "remove-from-collection", "show-in-finder",
@@ -93,13 +93,13 @@ describe("menuBarEnabled", () => {
   });
 
   it("takes rows never fetched to be present", () => {
-    expect(enabled(LIST, { selected: 3, rows: [{ missing: true }] }, "allTracks")).toContain("analyze-track");
+    expect(enabled(LIST, { selected: 3, rows: [{ missing: true }], anyAnalysisUnlocked: true }, "allTracks")).toContain("analyze-track");
   });
 
   it("offers Analyze Track in the focused sub-browser", () => {
     const out = menuBarEnabled({
       focus: { pane: "list", side: "sub" },
-      lists: { sub: { source: "collection", selected: 1, rows: [{}], loose: false } },
+      lists: { sub: { source: "collection", selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: true } },
       trees: {},
       has: () => true,
     });
@@ -107,15 +107,15 @@ describe("menuBarEnabled", () => {
     expect(out["remove-from-collection"]).toBe(true);
   });
 
-  it("finds scoped Analyze Track and global Sort Items in the real registry", () => {
+  it("finds scoped Analyze Track and Sort Items in the real registry", () => {
     const releaseAnalyze = registerCommand("analyseSelection", () => true, "main");
-    const releaseSort = registerCommand("sortItems", () => true);
+    const releaseSort = registerCommand("sortItems", () => true, "main");
     const has = (action: Parameters<typeof hasCommand>[0], side?: Parameters<typeof hasCommand>[1]) =>
       side === undefined ? hasCommand(action) : hasCommand(action, side);
     try {
       const input = {
         focus: LIST,
-        lists: { main: { source: "collection" as const, selected: 1, rows: [{}], loose: false } },
+        lists: { main: { source: "collection" as const, selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: true } },
         trees: { main: { kind: "folder" as const, hasChildren: true } },
         has,
       };
@@ -148,22 +148,53 @@ describe("menuBarEnabled", () => {
   });
 
   it("offers a folder's items", () => {
-    // rekordbox-playlist-menu-folder.png: Create x3, Delete Playlist, and Sort
-    // Items live; Renumber greyed. rekordbox also offers file export on a
-    // folder; what it writes is not known, so it is greyed here.
+    // rekordbox-playlist-menu-folder.png: Create x3, Delete Playlist, Sort
+    // Items and Export a playlist to a file live; Renumber greyed.
     expect(enabled(TREE, null, "folder")).toEqual([
       "create-folder", "create-intelligent-playlist", "create-playlist", "delete-playlist",
-      "sort-items",
+      "export-playlist-file", "export-playlist-m3u8", "export-playlist-txt", "sort-items",
     ]);
+  });
+
+  it("enables Export Playlist on the Playlists heading only with a device and something under it", () => {
+    const sticks = [{ id: "E:/", name: "USB" }];
+    const on = (hasChildren: boolean, devices: typeof sticks) =>
+      menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "collection", hasChildren, devices } }, has: () => true })["export-playlist"];
+    expect(on(true, sticks)).toBe(true);
+    expect(on(true, [])).toBe(false);
+    expect(on(false, sticks)).toBe(false);
+    for (const kind of ["history", "histories", "devicePlaylist"] as const) {
+      expect(menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren: true, devices: sticks } }, has: () => true })["export-playlist"]).toBe(false);
+    }
+  });
+
+  it("enables Export Playlist on a History session with a device, not on a year or month (#513)", () => {
+    // Stock rekordbox enables it for a history list with a device connected
+    // [OBS static, TreeViewer::isActiveCommand @0x10155c434, 7.2.19].
+    // Physical-device behavior is UNKNOWN.
+    const sticks = [{ id: "E:/", name: "USB" }];
+    const on = (historySession: boolean | undefined, devices: typeof sticks, kind: "history" | "playlist" = "history") =>
+      menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren: false, historySession, devices } }, has: () => true })["export-playlist"];
+    expect(on(true, sticks)).toBe(true);
+    expect(on(true, [])).toBe(false);
+    expect(on(false, sticks)).toBe(false);
+    expect(on(undefined, sticks)).toBe(false);
+    // Ordinary playlist behavior is unchanged, and the file exports stay off for a history.
+    expect(on(undefined, sticks, "playlist")).toBe(true);
+    const out = menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "history", hasChildren: false, historySession: true, devices: sticks } }, has: () => true });
+    expect(out["export-playlist-txt"]).toBe(false);
+    expect(out["export-playlist-m3u8"]).toBe(false);
   });
 
   it("offers Sort Items on the Playlists heading", () => {
     // rekordbox-playlist-menu-playlists-root.png also has Delete Playlist and
-    // Export live there; not known what they do, so greyed here.
+    // Export live there; its root behavior remains outside this change.
     // rekordbox-playlist-menu-collection-list-focused.png: Create x3; the
     // Playlists heading's Sort Items command also has a selected root.
     const create = ["create-folder", "create-intelligent-playlist", "create-playlist"];
-    expect(enabled(TREE, null, "collection")).toEqual([...create, "sort-items"]);
+    expect(enabled(TREE, null, "collection")).toEqual([
+      ...create, "delete-playlist", "export-playlist-file", "export-playlist-m3u8", "export-playlist-txt", "sort-items",
+    ]);
     expect(enabled(LIST, { selected: 1, rows: [{}] }, "allTracks").filter((id) => id.startsWith("create"))).toEqual(create);
   });
 
@@ -176,7 +207,7 @@ describe("menuBarEnabled", () => {
     expect(enabled(TREE, null, "smartPlaylist")).not.toContain("renumber-track-order");
   });
 
-  it("greys Sort Items for an empty folder and without its unscoped command", () => {
+  it("greys Sort Items for an empty folder and without its scoped command", () => {
     const input = {
       focus: TREE,
       lists: {},
@@ -185,13 +216,29 @@ describe("menuBarEnabled", () => {
     };
     expect(menuBarEnabled(input)["sort-items"]).toBe(false);
     input.trees.main.hasChildren = true;
-    expect(menuBarEnabled({ ...input, has: (action, side) => action !== "sortItems" || side !== undefined })["sort-items"])
+    expect(menuBarEnabled({ ...input, has: (action, side) => action !== "sortItems" || side === undefined })["sort-items"])
       .toBe(false);
     expect(menuBarEnabled(input)["sort-items"]).toBe(true);
     expect(menuBarEnabled({ ...input, focus: null })["sort-items"]).toBe(false);
     expect(menuBarEnabled({ ...input, focus: { pane: "tree", side: "sub" }, trees: { sub: input.trees.main } })["sort-items"])
-      .toBe(false);
-    expect(menuBarItem("sort-items")).toMatchObject({ action: "sortItems", owner: "tree", writes: true, scope: "global" });
+      .toBe(true);
+    expect(menuBarItem("sort-items")).toMatchObject({ action: "sortItems", owner: "tree", writes: true });
+  });
+
+  it("offers file export on a folder and the heading with or without children, never history or devices", () => {
+    // [OBS static] TreeViewer::isActiveCommand @0x10155c434: isPlayList only.
+    const exports = (kind: TreeMenuState["kind"], hasChildren: boolean) => {
+      const out = menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren } }, has: () => true });
+      return [out["export-playlist-txt"], out["export-playlist-m3u8"], out["export-playlist-file"]];
+    };
+    for (const kind of ["playlist", "smartPlaylist", "folder", "collection"] as const) {
+      expect(exports(kind, true)).toEqual([true, true, true]);
+      expect(exports(kind, false)).toEqual([true, true, true]);
+    }
+    for (const kind of ["history", "histories", "device", "devicePlaylist", "deviceFolder", "allTracks", "explorer"] as const) {
+      expect(exports(kind, true)).toEqual([false, false, false]);
+    }
+    expect(menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "folder", hasChildren: false } }, has: (action) => action !== "exportPlaylistTxt" })["export-playlist-txt"]).toBe(false);
   });
 
   it("greys an item nothing on screen answers", () => {
@@ -305,4 +352,54 @@ it("enables native Off only for a known selected master lock, including a missin
   }
   expect(enabled(LIST, { source: "device", selected: 1, anyAnalysisLocked: true }, "allTracks")).not.toContain("analysis-lock-off");
   expect(enabled(LIST, { source: "folder", selected: 1, rows: [{}] }, "allTracks")).toContain("analysis-lock-off");
+});
+
+
+describe("Analyze Track and Analysis Lock On need an unlocked row [OBS static 0x1003dc540]", () => {
+  const both = ["analyze-track", "analysis-lock-on"];
+  const on = (list: Partial<ListMenuState>) => enabled(LIST, { selected: 1, rows: [{ missing: false }], ...list }, "allTracks");
+
+  it("greys both when every selected row is analysis-locked", () => {
+    const out = on({ anyAnalysisUnlocked: false, anyAnalysisLocked: true });
+    for (const id of both) expect(out).not.toContain(id);
+    expect(out).toContain("analysis-lock-off");
+  });
+
+  it("enables both for a mixed or an unlocked selection", () => {
+    for (const locked of [true, false]) {
+      const out = on({ selected: 2, rows: [{}, {}], anyAnalysisUnlocked: true, anyAnalysisLocked: locked });
+      for (const id of both) expect(out).toContain(id);
+    }
+  });
+
+  it("greys both while the lock state is pending", () => {
+    const out = on({});
+    for (const id of both) expect(out).not.toContain(id);
+  });
+
+  it("still greys both for a missing-only selection", () => {
+    const out = on({ rows: [{ missing: true }], anyAnalysisUnlocked: true });
+    for (const id of both) expect(out).not.toContain(id);
+  });
+
+  it("keeps the Explorer fallback and greys devices", () => {
+    const out = enabled(LIST, { source: "folder", selected: 1, rows: [{}] }, "allTracks");
+    for (const id of both) expect(out).toContain(id);
+    const stick = enabled(LIST, { source: "device", selected: 1, anyAnalysisUnlocked: true }, "allTracks");
+    for (const id of both) expect(stick).not.toContain(id);
+  });
+
+  it.each(["main", "sub"] as const)("answers the focused %s list", (side) => {
+    const state: ListMenuState = { source: "collection", selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: false };
+    const run = (anyAnalysisUnlocked: boolean) => menuBarEnabled({
+      focus: { pane: "list", side },
+      lists: { [side]: { ...state, anyAnalysisUnlocked } },
+      trees: {},
+      has: () => true,
+    });
+    expect(run(false)["analyze-track"]).toBe(false);
+    expect(run(false)["analysis-lock-on"]).toBe(false);
+    expect(run(true)["analyze-track"]).toBe(true);
+    expect(run(true)["analysis-lock-on"]).toBe(true);
+  });
 });

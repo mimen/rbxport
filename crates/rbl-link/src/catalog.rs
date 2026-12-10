@@ -20,7 +20,7 @@ use rbl_anlz::Anlz;
 use rbl_dbserver::catalog::{
     Analysis as Wanted, ArtistRole, ArtworkSize, Catalog, Edit, HotCueBank, HotCueBankCue, MyTag, Query, RootCategory, Row, Sort,
     TrackColumn,
-    TrackDetails, TrackScope, UsbCue,
+    LegacyTrackCue, TrackDetails, TrackScope, UsbCue,
 };
 use rbl_dbserver::item::TrackRow;
 use rbl_dbserver::keys;
@@ -52,7 +52,16 @@ pub trait Source: Send + Sync {
     /// capture its owner, association and share root together before file IO.
     fn analysis_file(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<PathBuf> {
         let relative = library.analysis_path.get(row as usize);
-        (!relative.is_empty()).then(|| rbl_anlz::resolve(&self.share_root(), relative))
+        if relative.is_empty() { return None; }
+        rbl_anlz::resolve(&self.share_root(), relative).ok()
+    }
+    /// The preview row and its file. Mutable sources can acquire both in one
+    /// snapshot so a metadata-only refresh cannot retire the row mid-lookup.
+    fn preview_target(&self, track: u32) -> Option<(Arc<Library>, rbl_index::Row, PathBuf)> {
+        let library = self.library()?;
+        let row = library.row_of_id(u64::from(track))?;
+        let path = self.analysis_file(&library, row)?;
+        Some((library, row, path))
     }
     fn key_notation(&self) -> KeyNotation {
         KeyNotation::Alphanumeric
@@ -96,6 +105,7 @@ pub trait Source: Send + Sync {
     fn hot_cue_banks(&self, _parent: Option<u32>) -> Vec<rbl_db::details::HotCueBank> { Vec::new() }
     fn hot_cue_bank_cues(&self, _bank: u32) -> Vec<rbl_db::details::HotCueBankCue> { Vec::new() }
     fn hot_cue_bank_track_ids(&self, _bank: u32) -> Vec<u32> { Vec::new() }
+    fn legacy_track_cues(&self, _track: u32) -> Option<Vec<rbl_db::details::LegacyTrackCue>> { None }
     /// The live `djmdMyTag` rows, categories and tags.
     fn my_tags(&self) -> Vec<rbl_db::export_info::MyTagRow> { Vec::new() }
     fn edit(&self, _edit: &Edit) -> bool {
@@ -169,15 +179,79 @@ struct AnalysisCache {
     entries: Vec<Arc<Parsed>>,
 }
 
+struct CapturedPreview {
+    epoch: u64,
+    path: PathBuf,
+}
+
 /// The three analysis files of one track, parsed, or `None` where absent.
 struct Parsed {
     library: Weak<Library>,
     row: rbl_index::Row,
     track: u64,
     path: PathBuf,
-    dat: Option<Anlz>,
-    ext: Option<Anlz>,
-    two_ex: Option<Anlz>,
+    dat: Option<Arc<Anlz>>,
+    ext: Option<Arc<Anlz>>,
+    two_ex: Option<Arc<Anlz>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preview {
+    Mono,
+    Rgb,
+    ThreeBand,
+}
+
+impl Preview {
+    fn requested(what: &Wanted) -> Option<Self> {
+        match what {
+            Wanted::WaveformPreview => Some(Self::Mono),
+            Wanted::Tag { fourcc, extension } => match (fourcc, extension) {
+                (b"PWV4", b"EXT") => Some(Self::Rgb),
+                (b"PWV6", b"2EX") => Some(Self::ThreeBand),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn available_in(self, file: Option<&Anlz>) -> bool {
+        let tag = match self {
+            Self::Mono => b"PWAV",
+            Self::Rgb => b"PWV4",
+            Self::ThreeBand => b"PWV6",
+        };
+        file.and_then(|file| file.section(tag)).is_some_and(|section| {
+            !section.payload.is_empty()
+                && (self == Self::Mono || blobs::complete_colour_preview(section))
+        })
+    }
+
+    fn prefer_usable(
+        self,
+        cached: Option<&Arc<Anlz>>,
+        read: Option<Arc<Anlz>>,
+    ) -> Option<Arc<Anlz>> {
+        if self.available_in(cached.map(Arc::as_ref)) || !self.available_in(read.as_deref()) {
+            cached.cloned().or(read)
+        } else {
+            read
+        }
+    }
+}
+
+impl Parsed {
+    fn file_for(&self, preview: Preview) -> Option<&Arc<Anlz>> {
+        match preview {
+            Preview::Mono => self.dat.as_ref(),
+            Preview::Rgb => self.ext.as_ref(),
+            Preview::ThreeBand => self.two_ex.as_ref(),
+        }
+    }
+
+    fn has_preview(&self, preview: Preview) -> bool {
+        preview.available_in(self.file_for(preview).map(Arc::as_ref))
+    }
 }
 
 /// A set of tracks players have added to history with the `0x3001`
@@ -1113,8 +1187,14 @@ impl IndexCatalog {
     }
 
     /// The parsed analysis files of a track, from the cache or the disk.
-    fn parsed(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<Arc<Parsed>> {
-        self.parsed_with_reader(library, row, |path| {
+    fn parsed(
+        &self,
+        library: &Arc<Library>,
+        row: rbl_index::Row,
+        preview: Option<Preview>,
+        captured: Option<CapturedPreview>,
+    ) -> Option<Arc<Parsed>> {
+        self.parsed_with_reader(library, row, preview, captured, |path| {
             std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok())
         })
     }
@@ -1123,38 +1203,91 @@ impl IndexCatalog {
         &self,
         library: &Arc<Library>,
         row: rbl_index::Row,
+        preview: Option<Preview>,
+        captured: Option<CapturedPreview>,
         read: impl Fn(&std::path::Path) -> Option<Anlz>,
     ) -> Option<Arc<Parsed>> {
         let owner = Arc::downgrade(library);
-        let epoch = {
+        let (epoch, cached) = {
             let mut cache = self.analysis.lock();
-            if let Some(at) = cache.entries.iter().position(|p| p.row == row && p.library.ptr_eq(&owner)) {
+            let cached = cache.entries.iter().position(|p| {
+                p.row == row && p.library.ptr_eq(&owner)
+                    && captured.as_ref().is_none_or(|target| cache.epoch == target.epoch && p.path == target.path)
+            });
+            if let Some(at) = cached.filter(|&at| preview.is_none_or(|preview| cache.entries[at].has_preview(preview))) {
                 let hit = cache.entries.remove(at);
                 cache.entries.push(Arc::clone(&hit));
                 return Some(hit);
             }
-            cache.epoch
+            (captured.as_ref().map_or(cache.epoch, |target| target.epoch),
+                cached.map(|at| Arc::clone(&cache.entries[at])))
         };
-        let dat_path = self.source.analysis_file(library, row)?;
+        let dat_path = match captured {
+            Some(target) => target.path,
+            None => self.source.analysis_file(library, row)?,
+        };
         let track = *library.ids.get(row as usize)?;
-        let parsed = Arc::new(Parsed {
+        // A missing colour tag only needs its own companion re-read on the
+        // same path. A cold entry or a changed path still loads all files.
+        let retry_from = cached.as_deref().filter(|cached| {
+            cached.path == dat_path && matches!(preview, Some(Preview::Rgb | Preview::ThreeBand))
+        });
+        let read_file = |path: &std::path::Path, kind| {
+            if let Some(cached) = retry_from {
+                let previous = cached.file_for(kind);
+                if preview == Some(kind) {
+                    return kind.prefer_usable(previous, read(path).map(Arc::new));
+                }
+                return previous.cloned();
+            }
+            read(path).map(Arc::new)
+        };
+        let dat = read_file(&dat_path, Preview::Mono);
+        if preview == Some(Preview::Mono) && dat.is_none() {
+            // A player browsing the playlist again must be able to recover
+            // from a temporarily unavailable DAT without a library reload.
+            // This reply has no use for the other files without its DAT.
+            return None;
+        }
+        let mut parsed = Parsed {
             library: owner,
             row,
-            dat: read(&dat_path),
-            ext: read(&rbl_anlz::sibling(&dat_path, "EXT")),
-            two_ex: read(&rbl_anlz::sibling(&dat_path, "2EX")),
+            dat,
+            ext: read_file(&rbl_anlz::sibling(&dat_path, "EXT"), Preview::Rgb),
+            two_ex: read_file(&rbl_anlz::sibling(&dat_path, "2EX"), Preview::ThreeBand),
             track,
             path: dat_path,
-        });
+        };
         let mut cache = self.analysis.lock();
         // A read already in flight may finish, but a reload or analysis
         // invalidation must prevent it from repopulating the cleared cache.
-        if cache.epoch == epoch {
-            if cache.entries.len() >= ANALYSIS_CACHE {
-                cache.entries.remove(0);
-            }
-            cache.entries.push(Arc::clone(&parsed));
+        if cache.epoch != epoch {
+            return Some(Arc::new(parsed));
         }
+        // A retry or concurrent miss may complete with only some of the files.
+        // Keep existing parses and fill gaps without creating duplicate entries.
+        if let Some(at) = cache.entries.iter().position(|p| {
+            p.row == row && p.library.ptr_eq(&parsed.library)
+        }) {
+            // A targeted retry must not displace a different path now
+            // published by another read of this row.
+            if retry_from.is_some() && cache.entries[at].path != parsed.path {
+                return Some(Arc::new(parsed));
+            }
+            let cached = cache.entries.remove(at);
+            if cached.path == parsed.path {
+                // Keep existing analysis unless the read supplies a preview
+                // that was missing from that file.
+                parsed.dat = Preview::Mono.prefer_usable(cached.dat.as_ref(), parsed.dat);
+                parsed.ext = Preview::Rgb.prefer_usable(cached.ext.as_ref(), parsed.ext);
+                parsed.two_ex = Preview::ThreeBand.prefer_usable(cached.two_ex.as_ref(), parsed.two_ex);
+            }
+        }
+        if cache.entries.len() >= ANALYSIS_CACHE {
+            cache.entries.remove(0);
+        }
+        let parsed = Arc::new(parsed);
+        cache.entries.push(Arc::clone(&parsed));
         Some(parsed)
     }
 
@@ -1479,24 +1612,38 @@ impl Catalog for IndexCatalog {
     }
 
     fn analysis(&self, track: u32, what: &Wanted) -> Option<Vec<u8>> {
-        let library = self.source.library()?;
-        let row = Self::row_of(&library, track)?;
+        let preview = Preview::requested(what);
+        let (library, row, captured) = if preview.is_some() {
+            // A reload during target acquisition must also prevent a late
+            // parse from refilling the invalidated cache.
+            let epoch = self.analysis.lock().epoch;
+            let (library, row, path) = self.source.preview_target(track)?;
+            (library, row, Some(CapturedPreview { epoch, path }))
+        } else {
+            let library = self.source.library()?;
+            let row = Self::row_of(&library, track)?;
+            (library, row, None)
+        };
         match what {
-            // [ASSUME] Preserve the existing VBR compatibility placeholder.
-            // Track-specific retrieval and unavailable/client behavior remain
-            // blocked in issue 13; this does not describe the track's cues.
-            Wanted::Vbr => Some(blobs::vbr_compatibility_blob()),
+            // VBR only needs the DAT. Keep the fallback read out of the
+            // shared cache so a missing or broken file can be repaired before
+            // the next VBR or grid request.
+            Wanted::Vbr => Some(self.source.analysis_file(&library, row)
+                .and_then(|path| Anlz::read(&path).ok())
+                .as_ref()
+                .and_then(blobs::vbr_blob)
+                .unwrap_or_else(blobs::vbr_compatibility_blob)),
             Wanted::ExtendedCueList => {
                 let cues: Vec<ExtendedCue> =
                     library.cues_of(row).iter().map(ExtendedCue::from).collect();
                 Some(blobs::extended_cues_blob(&cues).0)
             }
             _ => {
-                let parsed = self.parsed(&library, row)?;
+                let parsed = self.parsed(&library, row, preview, captured)?;
                 let analysis = Analysis {
-                    dat: parsed.dat.as_ref(),
-                    ext: parsed.ext.as_ref(),
-                    two_ex: parsed.two_ex.as_ref(),
+                    dat: parsed.dat.as_deref(),
+                    ext: parsed.ext.as_deref(),
+                    two_ex: parsed.two_ex.as_deref(),
                 };
                 match what {
                     Wanted::BeatGrid => analysis.beat_grid(),
@@ -1537,6 +1684,14 @@ impl Catalog for IndexCatalog {
             .collect()
     }
 
+    fn legacy_track_cues(&self, track: u32) -> Option<Vec<LegacyTrackCue>> {
+        let library = self.source.library()?;
+        Self::row_of(&library, track)?;
+        Some(self.source.legacy_track_cues(track)?.into_iter().map(|cue| LegacyTrackCue {
+            kind: cue.kind, in_ms: cue.in_ms, out_ms: cue.out_ms, mpeg_words: cue.mpeg_words,
+        }).collect())
+    }
+
     fn usb_cues(&self, track: u32) -> Vec<UsbCue> {
         let Some(library) = self.source.library() else { return Vec::new() };
         let Some(row) = Self::row_of(&library, track) else { return Vec::new() };
@@ -1556,7 +1711,7 @@ impl Catalog for IndexCatalog {
     fn grid_offset(&self, track: u32) -> i16 {
         let offset = || {
             let library = self.source.library()?;
-            let parsed = self.parsed(&library, Self::row_of(&library, track)?)?;
+            let parsed = self.parsed(&library, Self::row_of(&library, track)?, None, None)?;
             parsed.dat.as_ref()?.grid_offset()
         };
         offset().unwrap_or(0)
@@ -2913,6 +3068,67 @@ mod tests {
         fn details(&self, _id: &str) -> Option<rbl_db::details::TrackDetails> { None }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn link_track_info_paths_are_readable_after_file_exports_refresh() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        // Keep the fixture shallow enough that Music and Downloads are
+        // distinct three-component file export roots.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let audio = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rbl-deck/tests/fixtures/seek-noise.mp3");
+        let write_track = |relative: &str| -> &'static str {
+            let path = temp.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(&audio, &path).unwrap();
+            Box::leak(path.to_str().unwrap().to_owned().into_boxed_str())
+        };
+        let track = |id, path| TestTrack { id, path, ..TestTrack::default() };
+        let old = write_track("Music/original.mp3");
+        let initial = Arc::new(library_from(&[track(10, old)]));
+        let server = rbl_nfs::Server::new(crate::files::exports(&initial), 0, 0);
+        let source = Arc::new(AnalysisSource {
+            library: Mutex::new(initial),
+            root: temp.path().into(),
+        });
+        let catalog = Arc::new(IndexCatalog::new(source.clone(), Played::default()));
+        let mut session = rbl_dbserver::session::CatalogHandler::new(catalog).open();
+        session.handle(&setup_request(1));
+
+        let same_root = write_track("Music/imported.mp3");
+        let new_root = write_track("Downloads/imported.mp3");
+        let refreshed = Arc::new(library_from(&[
+            track(10, old), track(11, same_root), track(12, new_root),
+        ]));
+        *source.library.lock() = Arc::clone(&refreshed);
+
+        let request = |transaction, kind, args: &[u32]| {
+            Message::new(transaction, kind, args.iter().copied().map(Argument::Number).collect())
+        };
+        let context = 0x0101_0301;
+        let header = session.handle(&request(2, kind::TRACK_INFO, &[context, 12]));
+        assert_eq!(header[0].arguments[1], Argument::Number(7));
+        let rows = session.handle(&request(3, kind::RENDER, &[context, 0, 7, 0, 7, 0xc, 1, 0]));
+        assert_eq!(rows[5].arguments[3], Argument::String(new_root.to_owned()));
+
+        let lookup = |server: &rbl_nfs::Server, absolute: &str| -> Option<PathBuf> {
+            let (export, relative) = crate::files::split(absolute)?;
+            let exports = server.exports();
+            let tree = exports.get(&export)?;
+            tree.resolve(&relative).and_then(|node| tree.source(node))
+        };
+        assert_eq!(lookup(&server, old), Some(PathBuf::from(old)));
+        assert_eq!(lookup(&server, same_root), Some(PathBuf::from(same_root)));
+        assert_eq!(lookup(&server, new_root), None);
+
+        server.refresh_exports(crate::files::exports(&refreshed));
+        assert_eq!(lookup(&server, new_root), Some(PathBuf::from(new_root)));
+        assert_eq!(lookup(&server, old), Some(PathBuf::from(old)));
+        assert_eq!(lookup(&server, same_root), Some(PathBuf::from(same_root)));
+    }
+
     fn analysis_library(path: &str) -> Arc<Library> {
         let mut library = library_from(&[TestTrack { id: 10, ..TestTrack::default() }]);
         library.analysis_path = rbl_index::strings::StrColumn::default();
@@ -2921,9 +3137,534 @@ mod tests {
     }
 
     fn write_preview(root: &std::path::Path, path: &str, value: u8) {
-        let path = rbl_anlz::resolve(root, path);
+        let path = rbl_anlz::resolve(root, path).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, rbl_anlz::AnlzBuilder::new().waveform_preview(b"PWAV", &[value]).finish()).unwrap();
+    }
+
+    #[test]
+    fn playlist_preview_recovers_when_the_indexed_dat_becomes_readable() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        let root = tempfile::tempdir().unwrap();
+        let dat = root.path().join("track.DAT");
+        let aside = root.path().join("track.unavailable");
+        write_preview(root.path(), "/track.DAT", 9);
+        std::fs::rename(&dat, &aside).unwrap();
+
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library("/track.DAT")),
+            root: root.path().into(),
+        };
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+            Arc::new(source),
+            Played::default(),
+        ))).open();
+        session.handle(&setup_request(1));
+        let preview = |transaction| Message::new(
+            transaction,
+            kind::WAVEFORM_PREVIEW,
+            [0x0c03_0401, 0, 10, 0].into_iter().map(Argument::Number).collect(),
+        );
+        let missing = session.handle(&preview(2));
+        assert_eq!(missing[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(missing[0].arguments[1], Argument::Number(0x32));
+        // Another analysis request can have cached the missing DAT too.
+        session.handle(&Message::new(
+            3,
+            kind::BEAT_GRID,
+            [0x0c03_0401, 10].into_iter().map(Argument::Number).collect(),
+        ));
+
+        std::fs::rename(&aside, &dat).unwrap();
+        let restored = session.handle(&preview(4));
+        assert_eq!(restored[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(restored[0].arguments[1], Argument::Number(0));
+        assert_eq!(restored[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[9], &[])));
+
+        // Successful parses still use the cache on subsequent requests.
+        std::fs::remove_file(dat).unwrap();
+        let retained = session.handle(&preview(5));
+        assert_eq!(retained[0].arguments, restored[0].arguments);
+    }
+
+    #[test]
+    fn playlist_previews_recover_when_readable_dat_files_gain_waveforms() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut library = library_from(&[
+            TestTrack { id: 10, ..TestTrack::default() },
+            TestTrack { id: 11, ..TestTrack::default() },
+            TestTrack { id: 12, ..TestTrack::default() },
+        ]);
+        let playlist = add_playlist(&mut library, "Restored previews", &[0, 1, 2]);
+        let playlist = u32::try_from(library.playlists().ids[playlist]).unwrap();
+        let paths = ["/missing-preview.DAT", "/tiny-preview-only.DAT", "/empty-preview.DAT"];
+        let tiny_preview = [8; 100];
+        let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 500 }];
+        let write_dat = |path: &str, preview: Option<&[u8]>, tiny: &[u8]| {
+            let mut builder = rbl_anlz::AnlzBuilder::new();
+            builder.beat_grid(&beats);
+            if let Some(preview) = preview {
+                builder.waveform_preview(b"PWAV", preview);
+            }
+            if !tiny.is_empty() {
+                builder.waveform_preview(b"PWV2", tiny);
+            }
+            std::fs::write(rbl_anlz::resolve(root.path(), path).unwrap(), builder.finish()).unwrap();
+        };
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        for path in paths {
+            library.analysis_path.push(path);
+        }
+        write_dat(paths[0], None, &[]);
+        write_dat(paths[1], Some(&[]), &tiny_preview);
+        write_dat(paths[2], Some(&[]), &[]);
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::new(library)),
+            root: root.path().into(),
+        };
+        let catalog = Arc::new(IndexCatalog::new(Arc::new(source), Played::default()));
+        let query = Query::Tracks { scope: TrackScope::Playlist(playlist), sort: Sort::Default };
+        let track_ids = ids(&catalog.list(&query));
+        assert_eq!(track_ids, [10, 11, 12]);
+        let mut session = rbl_dbserver::session::CatalogHandler::new(catalog.clone()).open();
+        session.handle(&setup_request(1));
+        let request = |transaction, track| Message::new(
+            transaction,
+            kind::WAVEFORM_PREVIEW,
+            [0x0c03_0401, 0, track, 0].into_iter().map(Argument::Number).collect(),
+        );
+        assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
+        for (transaction, track) in (10..).zip(track_ids.iter().copied()) {
+            let replies = session.handle(&request(transaction, track));
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].transaction, transaction);
+            assert_eq!(replies[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+            assert_eq!(
+                replies[0].arguments,
+                [
+                    Argument::Number(u32::from(kind::WAVEFORM_PREVIEW)),
+                    Argument::Number(0x32),
+                    Argument::Number(0),
+                    Argument::Blob(Vec::new()),
+                ],
+                "track {track} must report an unavailable preview",
+            );
+        }
+
+        let repaired = [(9, tiny_preview.as_slice()), (7, &[][..]), (6, &[][..])];
+        for (path, (height, tiny)) in paths.into_iter().zip(repaired) {
+            write_dat(path, Some(&[height; 400]), tiny);
+        }
+        let restored: Vec<_> = ids(&catalog.list(&query)).into_iter()
+            .map(|id| session.handle(&request(20 + id, id))).collect();
+        for replies in &restored {
+            assert_eq!(replies[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        }
+        let previews: Vec<_> = restored.iter().map(|replies| &replies[0].arguments[1..]).collect();
+        let expected = repaired.map(|(height, tiny)| {
+            [
+                Argument::Number(0),
+                Argument::Number(if tiny.is_empty() { 804 } else { 904 }),
+                Argument::Blob(blobs::waveform_preview_blob(&[height; 400], tiny)),
+            ]
+        });
+        assert_eq!(previews, expected.each_ref(), "every row should recover");
+        for path in paths {
+            std::fs::remove_file(rbl_anlz::resolve(root.path(), path).unwrap()).unwrap();
+        }
+        for (id, replies) in track_ids.into_iter().zip(restored) {
+            assert_eq!(session.handle(&request(40 + id, id))[0].arguments, replies[0].arguments);
+        }
+        assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
+    }
+
+    #[test]
+    fn a_concurrent_read_without_dat_cannot_displace_a_recovered_preview() {
+        use std::{sync::mpsc, time::Duration};
+
+        let root = tempfile::tempdir().unwrap();
+        let library = analysis_library("/track.DAT");
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::clone(&library)),
+            root: root.path().into(),
+        };
+        let catalog = Arc::new(IndexCatalog::new(Arc::new(source), Played::default()));
+        let reader = Arc::clone(&catalog);
+        let (missed, waited) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            reader.parsed_with_reader(&library, 0, None, None, |path| {
+                if path.extension().is_some_and(|ext| ext == "DAT") {
+                    assert!(!path.exists());
+                    missed.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                None
+            }).unwrap()
+        });
+        waited.recv_timeout(Duration::from_secs(5)).unwrap();
+        write_preview(root.path(), "/track.DAT", 9);
+        let expected = Some(blobs::waveform_preview_blob(&[9], &[]));
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), expected);
+        resume.send(()).unwrap();
+        assert!(worker.join().unwrap().dat.is_some());
+        assert_eq!(catalog.analysis.lock().entries.len(), 1);
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), expected);
+    }
+
+    #[test]
+    fn colour_previews_recover_when_companions_gain_tags() {
+        #[derive(Debug)]
+        enum Initial {
+            Absent,
+            Tagless,
+            Empty,
+        }
+        for (fourcc, extension, stride) in [(*b"PWV4", *b"EXT", 6), (*b"PWV6", *b"2EX", 3)] {
+            for initial in [Initial::Absent, Initial::Tagless, Initial::Empty] {
+                let root = tempfile::tempdir().unwrap();
+                let dat = root.path().join("track.DAT");
+                let companion = rbl_anlz::sibling(&dat, std::str::from_utf8(&extension).unwrap());
+                let other_extension = if extension == *b"EXT" { "2EX" } else { "EXT" };
+                let other_path = rbl_anlz::sibling(&dat, other_extension);
+                std::fs::write(&other_path, rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish()).unwrap();
+                let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 500 }];
+                let mut builder = rbl_anlz::AnlzBuilder::new();
+                builder.beat_grid(&beats).waveform_preview(b"PWAV", &[9]);
+                std::fs::write(&dat, builder.finish()).unwrap();
+                match initial {
+                    Initial::Absent => {}
+                    Initial::Tagless => {
+                        std::fs::write(&companion, rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish()).unwrap();
+                    }
+                    Initial::Empty => {
+                        let mut builder = rbl_anlz::AnlzBuilder::new();
+                        builder.waveform_scroll(&fourcc, stride, &[]);
+                        std::fs::write(&companion, builder.finish()).unwrap();
+                    }
+                }
+
+                let library = analysis_library("/track.DAT");
+                let source = AnalysisSource {
+                    library: Mutex::new(Arc::clone(&library)),
+                    root: root.path().into(),
+                };
+                let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+                let preview = Wanted::Tag { fourcc, extension };
+                let other_tag = Wanted::Tag { fourcc: *b"PPTH", extension: other_extension.as_bytes().try_into().unwrap() };
+                let other = catalog.analysis(10, &other_tag).unwrap();
+                assert_eq!(catalog.analysis(10, &preview), None, "{preview:?}, {initial:?}");
+
+                // A failed retry reads only the intended companion. Simulate
+                // bounded-cache eviction while the retry is in flight.
+                std::fs::remove_file(&dat).unwrap();
+                std::fs::remove_file(other_path).unwrap();
+                catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), None, |path| {
+                    assert_eq!(path, companion);
+                    catalog.analysis.lock().entries.clear();
+                    None
+                }).unwrap();
+                assert_eq!(catalog.analysis(10, &preview), None, "{preview:?}, {initial:?}");
+                assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
+                assert_eq!(catalog.analysis(10, &other_tag), Some(other));
+
+                let mut builder = rbl_anlz::AnlzBuilder::new();
+                builder.waveform_scroll(&fourcc, stride, &[7; 24]);
+                let bytes = builder.finish();
+                let file = rbl_anlz::parse(&bytes).unwrap();
+                let expected = blobs::tag_blob(file.section(&fourcc).unwrap());
+                // A late failed read cannot replace a parallel usable result.
+                let recovered = catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), None, |path| {
+                    assert_eq!(path, companion);
+                    std::fs::write(&companion, &bytes).unwrap();
+                    assert_eq!(catalog.analysis(10, &preview), Some(expected.clone()), "{preview:?}, {initial:?}");
+                    None
+                }).unwrap();
+                assert!(recovered.has_preview(Preview::requested(&preview).unwrap()));
+
+                std::fs::remove_file(companion).unwrap();
+                assert_eq!(catalog.analysis(10, &preview), Some(expected));
+                assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "the same catalog is observed through each retry")]
+    fn nested_playlist_colour_previews_retry_empty_and_incomplete_tags_at_the_same_path() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        const CONTEXT: u32 = 0x0101_0301;
+        enum Geometry {
+            Empty,
+            Incomplete,
+            Complete,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut library = library_from(&[
+            TestTrack {
+                id: 10,
+                ..TestTrack::default()
+            },
+            TestTrack {
+                id: 20,
+                ..TestTrack::default()
+            },
+            TestTrack {
+                id: 30,
+                ..TestTrack::default()
+            },
+        ]);
+        let shows = add_folder(&mut library, "Shows");
+        let year = add_folder(&mut library, "2026");
+        let venue = add_folder(&mut library, "Venue");
+        let playlist_row = add_playlist(&mut library, "Colour previews", &[0, 1, 2]);
+        let mut tree = (*library.playlists()).clone();
+        for (parent, child) in [(shows, year), (year, venue), (venue, playlist_row)] {
+            tree.parent[child] = u32::try_from(parent).unwrap();
+        }
+        let ids =
+            [shows, year, venue, playlist_row].map(|row| u32::try_from(tree.ids[row]).unwrap());
+        library.set_playlists(tree);
+        let paths = ["/empty.DAT", "/incomplete.DAT", "/control.DAT"];
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        for path in paths {
+            library.analysis_path.push(path);
+            write_preview(root.path(), path, 9);
+        }
+
+        let modes = [
+            (kind::ANLZ_TAG, *b"PWV4", *b"EXT", 6, 12),
+            (kind::ANLZ_TAG_2EX, *b"PWV6", *b"2EX", 3, 8),
+        ];
+        let write_colour = |path: &str, mode, geometry, value| {
+            let (_, tag, extension, stride, header_size): (u16, [u8; 4], [u8; 3], u32, usize) =
+                mode;
+            let dat = rbl_anlz::resolve(root.path(), path).unwrap();
+            let file = rbl_anlz::sibling(&dat, std::str::from_utf8(&extension).unwrap());
+            let payload = vec![value; stride as usize * 1200];
+            let mut builder = rbl_anlz::AnlzBuilder::new();
+            match geometry {
+                Geometry::Empty => {
+                    builder.waveform_scroll(&tag, stride, &[]);
+                }
+                Geometry::Incomplete => {
+                    let mut header = vec![0; header_size];
+                    let (width, count) = if tag == *b"PWV4" {
+                        (stride - 1, 1200_u32)
+                    } else {
+                        (stride, 1201_u32)
+                    };
+                    header[..4].copy_from_slice(&width.to_be_bytes());
+                    header[4..8].copy_from_slice(&count.to_be_bytes());
+                    builder.copy_section(&rbl_anlz::Section::new(&tag, header, payload));
+                }
+                Geometry::Complete => {
+                    builder.waveform_scroll(&tag, stride, &payload);
+                }
+            }
+            let bytes = builder.finish();
+            std::fs::write(file, &bytes).unwrap();
+            let analysis = rbl_anlz::parse(&bytes).unwrap();
+            blobs::tag_blob(analysis.section(&tag).unwrap())
+        };
+        let controls = modes.map(|mode| write_colour(paths[2], mode, Geometry::Complete, 19));
+        for mode in modes {
+            write_colour(paths[0], mode, Geometry::Empty, 0);
+            write_colour(paths[1], mode, Geometry::Incomplete, 3);
+        }
+
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::new(library)),
+            root: root.path().into(),
+        };
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+            Arc::new(source),
+            Played::default(),
+        )))
+        .open();
+        session.handle(&setup_request(1));
+        let request = |transaction, kind, args: &[u32]| {
+            Message::new(
+                transaction,
+                kind,
+                args.iter().copied().map(Argument::Number).collect(),
+            )
+        };
+
+        let mut visit = |mut transaction, repaired: Option<&[[Vec<u8>; 2]; 2]>| {
+            let mut send = |command, args: &[u32]| {
+                transaction += 1;
+                let replies = session.handle(&request(transaction, command, args));
+                assert!(replies.iter().all(|reply| reply.transaction == transaction));
+                replies
+            };
+            let menu_ids = |items: Vec<Message>| -> Vec<u32> {
+                items
+                    .into_iter()
+                    .filter(|row| row.kind == kind::MENU_ITEM)
+                    .map(|row| {
+                        let Argument::Number(id) = row.arguments[1] else {
+                            panic!("missing menu ID")
+                        };
+                        id
+                    })
+                    .collect()
+            };
+            let mut folder = 0;
+            for child in ids {
+                let selected = send(kind::PLAYLIST_MENU, &[CONTEXT, 0, folder, 1]);
+                assert_eq!(selected[0].arguments[1], Argument::Number(1));
+                let displayed = send(kind::RENDER, &[CONTEXT, 0, 1, 0, 1, 0xc, 1, 0]);
+                assert_eq!(menu_ids(displayed), [child]);
+                folder = child;
+            }
+            let selected = send(kind::PLAYLIST_MENU, &[CONTEXT, 0, folder, 0]);
+            assert_eq!(selected[0].arguments[1], Argument::Number(3));
+            let displayed = send(kind::RENDER, &[CONTEXT, 0, 3, 0, 3, 0xc, 1, 0]);
+            let tracks = menu_ids(displayed);
+            assert_eq!(tracks, [10, 20, 30]);
+            for (row, id) in tracks.into_iter().enumerate() {
+                let mono = send(kind::WAVEFORM_PREVIEW, &[CONTEXT, 0, id, 0]);
+                assert_eq!(mono[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+                assert_eq!(mono[0].arguments[1], Argument::Number(0));
+                assert_eq!(
+                    mono[0].arguments[3],
+                    Argument::Blob(blobs::waveform_preview_blob(&[9], &[]))
+                );
+
+                for (index, (command, tag, extension, _, _)) in modes.into_iter().enumerate() {
+                    let replies = send(
+                        command,
+                        &[
+                            CONTEXT,
+                            id,
+                            u32::from_le_bytes(tag),
+                            u32::from_le_bytes([extension[0], extension[1], extension[2], 0]),
+                        ],
+                    );
+                    assert_eq!(replies.len(), 1);
+                    let wire = replies[0].encode();
+                    let (reply, consumed) = Message::decode(&wire).unwrap();
+                    assert_eq!(consumed, wire.len());
+                    assert_eq!(reply.kind, kind::ANLZ_TAG_REPLY);
+                    let preview = if row == 2 {
+                        Some(&controls[index])
+                    } else {
+                        repaired.map(|set| &set[row][index])
+                    };
+                    let data = preview.cloned().unwrap_or_default();
+                    assert_eq!(
+                        reply.arguments,
+                        [
+                            Argument::Number(u32::from(command)),
+                            Argument::Number(if preview.is_some() { 0 } else { 0x32 }),
+                            Argument::Number(u32::try_from(data.len()).unwrap()),
+                            Argument::Blob(data),
+                            Argument::Number(u32::from(preview.is_some())),
+                        ],
+                        "track {id}, tag {tag:?}",
+                    );
+                }
+            }
+        };
+        visit(10, None);
+        let repaired = [(0, 7), (1, 8)].map(|(row, value)| {
+            modes.map(|mode| write_colour(paths[row], mode, Geometry::Complete, value))
+        });
+        visit(40, Some(&repaired));
+        visit(70, Some(&repaired));
+    }
+
+    #[test]
+    fn preview_recovery_preserves_cached_companions() {
+        let root = tempfile::tempdir().unwrap();
+        let ext = root.path().join("track.EXT");
+        let two_ex = root.path().join("track.2EX");
+        std::fs::write(&ext, rbl_anlz::AnlzBuilder::new().path("/ext.mp3").finish()).unwrap();
+        std::fs::write(&two_ex, rbl_anlz::AnlzBuilder::new().path("/2ex.mp3").finish()).unwrap();
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library("/track.DAT")),
+            root: root.path().into(),
+        };
+        let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        let tag = |extension| Wanted::Tag { fourcc: *b"PPTH", extension };
+        let ext_payload = catalog.analysis(10, &tag(*b"EXT")).unwrap();
+        let two_ex_payload = catalog.analysis(10, &tag(*b"2EX")).unwrap();
+        assert_ne!(ext_payload, two_ex_payload);
+
+        std::fs::remove_file(ext).unwrap();
+        std::fs::remove_file(two_ex).unwrap();
+        write_preview(root.path(), "/track.DAT", 9);
+        assert_eq!(
+            catalog.analysis(10, &Wanted::WaveformPreview),
+            Some(blobs::waveform_preview_blob(&[9], &[])),
+        );
+        assert_eq!(catalog.analysis(10, &tag(*b"EXT")), Some(ext_payload));
+        assert_eq!(catalog.analysis(10, &tag(*b"2EX")), Some(two_ex_payload));
+    }
+
+    #[test]
+    fn preview_recovery_does_not_mix_different_analysis_paths() {
+        struct PublishedAnalysis {
+            library: Arc<Library>,
+            dat: Mutex<PathBuf>,
+        }
+
+        impl Source for PublishedAnalysis {
+            fn library(&self) -> Option<Arc<Library>> { Some(Arc::clone(&self.library)) }
+            fn analysis_file(&self, _: &Arc<Library>, _: rbl_index::Row) -> Option<PathBuf> {
+                Some(self.dat.lock().clone())
+            }
+            fn share_root(&self) -> PathBuf { self.dat.lock().parent().unwrap().to_owned() }
+            fn details(&self, _: &str) -> Option<rbl_db::details::TrackDetails> { None }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("old.EXT"),
+            rbl_anlz::AnlzBuilder::new().path("/old.mp3").finish(),
+        ).unwrap();
+        let source = Arc::new(PublishedAnalysis {
+            library: analysis_library(""),
+            dat: Mutex::new(root.path().join("old.DAT")),
+        });
+        let catalog = IndexCatalog::new(source.clone(), Played::default());
+        let ext = Wanted::Tag { fourcc: *b"PPTH", extension: *b"EXT" };
+        assert!(catalog.analysis(10, &ext).is_some());
+
+        // The current path becomes visible just before cache invalidation.
+        write_preview(root.path(), "/new.DAT", 9);
+        *source.dat.lock() = root.path().join("new.DAT");
+        assert!(catalog.analysis(10, &Wanted::WaveformPreview).is_some());
+        assert_eq!(catalog.analysis(10, &ext), None);
+    }
+
+    #[test]
+    fn parsed_dat_without_preview_stays_cached_for_other_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let path = "/track.DAT";
+        std::fs::write(
+            rbl_anlz::resolve(root.path(), path).unwrap(),
+            rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish(),
+        ).unwrap();
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library(path)),
+            root: root.path().into(),
+        };
+        let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        let tag = Wanted::Tag { fourcc: *b"PPTH", extension: *b"DAT" };
+        let stored_path = catalog.analysis(10, &tag).unwrap();
+        std::fs::remove_file(rbl_anlz::resolve(root.path(), path).unwrap()).unwrap();
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
+        assert_eq!(catalog.analysis(10, &tag), Some(stored_path));
     }
 
     #[test]
@@ -2957,7 +3698,7 @@ mod tests {
         let (entered, waiting) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            reader.parsed_with_reader(&old, 0, |path| {
+            reader.parsed_with_reader(&old, 0, None, None, |path| {
                 let result = std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok());
                 if path.extension().is_some_and(|ext| ext == "DAT") {
                     entered.send(()).unwrap();
@@ -2969,7 +3710,7 @@ mod tests {
         waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         let current = if replace_library { analysis_library("/new.DAT") } else { source.library().unwrap() };
         write_preview(root.path(), current.analysis_path.get(0), 9);
-        let changed_file = rbl_anlz::resolve(root.path(), current.analysis_path.get(0));
+        let changed_file = rbl_anlz::resolve(root.path(), current.analysis_path.get(0)).unwrap();
         *source.library.lock() = current;
         // This must complete while file IO is paused, and must prevent its
         // already-started read from repopulating the cache afterward.
@@ -2993,6 +3734,39 @@ mod tests {
     #[test]
     fn a_late_missing_read_cannot_hide_analysis_after_same_library_invalidation() {
         preview_after_late_read(false, true);
+    }
+
+    #[test]
+    fn a_preview_target_captured_before_invalidation_cannot_refill_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        write_preview(root.path(), "/old.DAT", 2);
+        let old = analysis_library("/old.DAT");
+        let source = Arc::new(AnalysisSource {
+            library: Mutex::new(old.clone()),
+            root: root.path().into(),
+        });
+        let catalog = IndexCatalog::new(source, Played::default());
+        let captured = || CapturedPreview {
+            epoch: catalog.analysis.lock().epoch,
+            path: root.path().join("old.DAT"),
+        };
+        let before_reload = captured();
+        let before_reanalysis = captured();
+        catalog.forget_analysis();
+        let parsed = catalog.parsed(&old, 0, Some(Preview::Mono), Some(before_reload)).unwrap();
+        assert!(parsed.has_preview(Preview::Mono));
+        assert!(catalog.analysis.lock().entries.is_empty());
+
+        write_preview(root.path(), "/new.DAT", 9);
+        let current = CapturedPreview {
+            epoch: catalog.analysis.lock().epoch,
+            path: root.path().join("new.DAT"),
+        };
+        let newer = catalog.parsed(&old, 0, Some(Preview::Mono), Some(current)).unwrap();
+        let delayed = catalog.parsed(&old, 0, Some(Preview::Mono), Some(before_reanalysis)).unwrap();
+        assert_eq!(delayed.path, root.path().join("old.DAT"));
+        assert_eq!(newer.path, root.path().join("new.DAT"));
+        assert!(Arc::ptr_eq(&catalog.analysis.lock().entries[0], &newer));
     }
 
     #[test]
@@ -3043,14 +3817,119 @@ mod tests {
             if path.extension().is_some_and(|ext| ext == "DAT") { reads.fetch_add(1, Ordering::Relaxed); }
             None
         };
-        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), read); }
+        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), None, None, read); }
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE);
-        catalog.parsed_with_reader(&library, 0, read);
-        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), read);
-        catalog.parsed_with_reader(&library, 0, read);
+        catalog.parsed_with_reader(&library, 0, None, None, read);
+        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), None, None, read);
+        catalog.parsed_with_reader(&library, 0, None, None, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 1, "the touched row remains cached");
-        catalog.parsed_with_reader(&library, 1, read);
+        catalog.parsed_with_reader(&library, 1, None, None, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 2, "the oldest untouched row was evicted");
+    }
+
+    fn write_vbr_analysis(path: &std::path::Path, payload: &[u8], beats: &[rbl_anlz::Beat]) {
+        let section = rbl_anlz::Section::new(b"PVBR", vec![0; 4], payload.to_vec());
+        let dat = rbl_anlz::AnlzBuilder::new()
+            .path("/generated.mp3")
+            .copy_section(&section)
+            .beat_grid(beats)
+            .waveform_preview(b"PWAV", &[1; 400])
+            .waveform_preview(b"PWV2", &[1; 100])
+            .cue_lists(false)
+            .finish();
+        std::fs::write(path, dat).unwrap();
+    }
+
+    #[test]
+    fn link_vbr_reply_carries_track_specific_seek_data() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{Argument, GREETING, Message, kind, setup_request};
+
+        // Values from an ordinary XDJ-700 VBR upload. The reply layout and
+        // byte order come from rekordbox's GetVbrInf implementation.
+        let capture = include_bytes!("../../rbl-dbserver/tests/corpus/xdj700-save-vbr.bin");
+        let (saved, used) = Message::decode(capture).unwrap();
+        assert_eq!(used, capture.len());
+        assert_eq!(saved.kind, kind::SAVE_VBR);
+        let Argument::Blob(table) = &saved.arguments[3] else { panic!("missing captured VBR table") };
+        assert_eq!(table.len(), 1604);
+        assert!(table.iter().any(|&byte| byte != 0));
+        let disk_table: Vec<u8> = table.chunks_exact(4)
+            .flat_map(|word| word.iter().rev().copied())
+            .collect();
+        // A real stock CDJ-3000 download has an empty seek table with a
+        // nonzero sample count. Keep the complete recorded reply as the oracle.
+        let stock = include_bytes!("../../rbl-dbserver/tests/corpus/link-export.rekordbox.bin");
+        let (stock_messages, used) = Message::decode_all(&stock[GREETING.len()..]);
+        assert_eq!(used + GREETING.len(), stock.len());
+        let compact = stock_messages.iter().find(|msg| msg.kind == kind::VBR_REPLY).unwrap();
+        let Argument::Blob(compact_reply) = &compact.arguments[3] else { panic!("missing stock VBR reply") };
+        assert_eq!(compact_reply.len(), 1604);
+        assert!(compact_reply[..1600].iter().all(|&byte| byte == 0));
+        assert!(compact_reply[1600..].iter().any(|&byte| byte != 0));
+        let sample_count: Vec<u8> = compact_reply[1600..].iter().rev().copied().collect();
+        let zero = vec![0; 1604];
+
+        for (label, disk_section, expected) in [
+            ("full table", Some(disk_table.as_slice()), table.as_slice()),
+            ("compact count", Some(sample_count.as_slice()), compact_reply.as_slice()),
+            ("malformed table", Some(&disk_table[..1600]), zero.as_slice()),
+            ("missing DAT", None, zero.as_slice()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            if let Some(disk_section) = disk_section {
+                write_vbr_analysis(&root.path().join("track.DAT"), disk_section, &[]);
+            }
+            let source = AnalysisSource {
+                library: Mutex::new(analysis_library("/track.DAT")),
+                root: root.path().into(),
+            };
+            let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+                Arc::new(source), Played::default(),
+            ))).open();
+            session.handle(&setup_request(1));
+            let request = Message::new(2, kind::VBR, vec![Argument::Number(0x0c03_0401), Argument::Number(10)]);
+            let replies = session.handle(&request);
+            let response = Message::new(2, kind::VBR_REPLY, vec![
+                Argument::Number(u32::from(kind::VBR)), Argument::Number(0),
+                Argument::Number(1604), Argument::Blob(expected.to_vec()),
+            ]);
+            assert_eq!(replies.len(), 1, "{label}");
+            assert!(replies[0].encode() == response.encode(), "unexpected 4502 reply for {label}");
+        }
+    }
+
+    #[test]
+    fn vbr_fallback_leaves_later_vbr_and_beat_grid_reads_retryable() {
+        let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 250 }];
+        let samples = 44_100_u32;
+        let mut expected_vbr = vec![0; 1600];
+        expected_vbr.extend_from_slice(&samples.to_le_bytes());
+        let expected_grid = blobs::beat_grid_blob(&beats);
+
+        for unavailable in ["missing DAT", "broken DAT"] {
+            let root = tempfile::tempdir().unwrap();
+            let dat = root.path().join("track.DAT");
+            if unavailable == "broken DAT" {
+                std::fs::write(&dat, b"broken analysis").unwrap();
+            }
+            let source = AnalysisSource {
+                library: Mutex::new(analysis_library("/track.DAT")),
+                root: root.path().into(),
+            };
+            let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+            assert_eq!(catalog.analysis(10, &Wanted::Vbr).unwrap(), vec![0; 1604]);
+
+            let staged = root.path().join("staged.DAT");
+            write_vbr_analysis(&staged, &samples.to_be_bytes(), &beats);
+            std::fs::rename(staged, dat).unwrap();
+
+            let vbr = catalog.analysis(10, &Wanted::Vbr);
+            let grid = catalog.analysis(10, &Wanted::BeatGrid);
+            assert_eq!((vbr.as_deref(), grid.as_deref()),
+                (Some(expected_vbr.as_slice()), Some(expected_grid.as_slice())),
+                "analysis published after {unavailable}");
+        }
     }
 
     #[test]

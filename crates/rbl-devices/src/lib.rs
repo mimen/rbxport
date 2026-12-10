@@ -23,6 +23,8 @@ pub mod format;
 pub mod libraries;
 pub mod survey;
 
+mod external;
+
 pub use mounts::MountWatcher;
 
 use std::path::{Path, PathBuf};
@@ -88,18 +90,21 @@ pub fn list() -> Vec<Device> {
 /// same refresh: one costs tens of milliseconds, and up to seconds while a
 /// card reader wakes [OBS].
 fn devices_from(disks: &sysinfo::Disks) -> Vec<Device> {
-    let mut devices: Vec<Device> = disks
-        .list()
-        .iter()
-        .filter(|disk| is_offerable(disk.mount_point(), disk.is_removable()))
+    devices_from_entries(survey::entries_from(disks))
+}
+
+fn devices_from_entries(entries: Vec<survey::DiskEntry>) -> Vec<Device> {
+    let mut devices: Vec<Device> = entries
+        .into_iter()
+        .filter(|disk| offer_reason(&disk.mount_point, disk.external).is_ok())
         .map(|disk| Device {
-            name: display_name(disk.mount_point(), &disk.name().to_string_lossy()),
-            mount_point: disk.mount_point().to_owned(),
-            total_bytes: disk.total_space(),
-            free_bytes: disk.available_space(),
-            file_system: filesystem_name(disk.mount_point(), &disk.file_system().to_string_lossy()),
-            removable: disk.is_removable(),
-            volume_id: volume_id(disk.mount_point()),
+            name: display_name(&disk.mount_point, &disk.name),
+            total_bytes: disk.total_bytes,
+            free_bytes: disk.free_bytes,
+            file_system: filesystem_name(&disk.mount_point, &disk.file_system),
+            removable: disk.removable,
+            volume_id: volume_id(&disk.mount_point),
+            mount_point: disk.mount_point,
         })
         .collect();
     // The same volume can be reported twice when it is mounted more than once.
@@ -116,8 +121,9 @@ pub fn list_surveyed() -> (Vec<Device>, Vec<survey::DiskDecision>) {
         return (list(), Vec::new());
     }
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let decisions = survey::decide(&survey::entries_from(&disks), dirs::home_dir().as_deref());
-    (devices_from(&disks), decisions)
+    let entries = survey::entries_from(&disks);
+    let decisions = survey::decide(&entries, dirs::home_dir().as_deref());
+    (devices_from_entries(entries), decisions)
 }
 
 /// A directory standing in for a stick, with the free space of whatever it
@@ -156,45 +162,24 @@ pub fn volume_id(mount_point: &Path) -> String {
     format!("path:{}", mount_point.to_string_lossy())
 }
 
-/// Whether a volume should be offered as somewhere to export to.
-///
-/// `is_removable` alone is not enough: an external SSD, which is what a lot of
-/// people actually carry, reports false on every platform. The mount point is
-/// the better signal — macOS puts every non-boot volume under `/Volumes`,
-/// Linux desktop mount services use `/media` or `/run/media`, and on Windows
-/// anything that is not the system drive is a separate letter.
-fn is_offerable(mount_point: &Path, removable: bool) -> bool {
-    offer_reason(mount_point, removable).is_ok()
+/// A provider-qualified identifier for the mounted volume across remounts.
+/// Its scope is the current platform and host. Clones can share an identifier.
+#[must_use]
+pub fn persistent_volume_id(mount_point: &Path) -> Option<String> {
+    external::persistent_volume_id(mount_point)
 }
 
-/// [`is_offerable`] with its reason: `Ok` when offered, `Err` when skipped.
-/// The one place the decision is made, so the diagnostics cannot disagree
-/// with what the panel shows.
-fn offer_reason(mount_point: &Path, removable: bool) -> Result<&'static str, &'static str> {
-    if removable {
-        return Ok("reported removable");
-    }
-    let text = mount_point.to_string_lossy();
-    if text == "/" || text.starts_with("/System") || text.starts_with("/private") {
+/// The shared sync and diagnostic decision. A mounted path, file system
+/// label or removable flag alone does not establish physical media.
+fn offer_reason(mount_point: &Path, external: bool) -> Result<&'static str, &'static str> {
+    if mount_point == Path::new("/") || mount_point.starts_with("/System") || mount_point.starts_with("/private") {
         return Err("system or boot volume");
     }
-    if text.starts_with("/Volumes/") {
-        Ok("mounted under /Volumes")
-    } else if is_linux_mount_point(&text) {
-        Ok("mounted under a Linux mount directory")
-    } else if is_drive_root(&text) && !text.starts_with('C') {
-        Ok("non-system drive letter")
-    } else if is_drive_root(&text) {
-        Err("system or boot volume")
+    if external {
+        Ok("confirmed external storage")
     } else {
-        Err("not removable and not under a mount directory")
+        Err("not confirmed as physical external storage")
     }
-}
-
-/// The paths used by the common Linux desktop mount services. `/mnt` is also
-/// conventional for a volume mounted explicitly by its owner.
-fn is_linux_mount_point(path: &str) -> bool {
-    path.starts_with("/media/") || path.starts_with("/run/media/") || path.starts_with("/mnt/")
 }
 
 /// The name to show. A mount point's last component is the volume name on
@@ -233,7 +218,7 @@ fn is_drive_root(text: &str) -> bool {
 pub fn inspect(mount_point: &Path) -> Option<DeviceExport> {
     match inspect_now(mount_point) {
         Inspection::Found(found) => Some(found),
-        Inspection::Empty | Inspection::Busy => None,
+        Inspection::Empty | Inspection::Busy | Inspection::AccessDenied | Inspection::Unreadable => None,
     }
 }
 
@@ -245,6 +230,44 @@ pub enum Inspection {
     Found(DeviceExport),
     /// An export is writing to it, so its contents are not readable yet.
     Busy,
+    /// The operating system refuses this app the volume's contents: on macOS
+    /// the Removable Volumes privacy permission was declined, elsewhere the
+    /// account cannot open it. Nothing on it can be read or written, so it
+    /// must not be reported as a stick holding no export (#803).
+    AccessDenied,
+    /// Looking at the volume failed for a reason that is neither a refusal nor
+    /// an ordinary absence (an I/O error opening the write lock or reading the
+    /// export's files). Whether it holds an export is unknown, so it must not
+    /// be reported as holding none.
+    Unreadable,
+}
+
+/// A failure while looking at a volume: a refusal by the OS is
+/// [`Inspection::AccessDenied`], anything else [`Inspection::Unreadable`].
+fn failed(e: &std::io::Error) -> Inspection {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { Inspection::AccessDenied } else { Inspection::Unreadable }
+}
+
+/// Whether the operating system refuses this app the contents of the volume at
+/// `mount_point`. The volume is listed from what the OS already knows, which
+/// needs no permission, so a drive the user declined access to is still
+/// listed and looks empty unless this is asked. Only a refusal to open the
+/// root counts; a volume that is missing or fails for any other reason is not
+/// "denied".
+#[must_use]
+pub fn access_denied(mount_point: &Path) -> bool {
+    matches!(std::fs::read_dir(mount_point), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// What to tell the user when [`access_denied`] is true: what refused, and
+/// where that is changed.
+#[must_use]
+pub const fn access_denied_message() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh."
+    } else {
+        "RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh."
+    }
 }
 
 /// [`inspect`] that never waits on a writer. An export holds the stick's
@@ -253,37 +276,51 @@ pub enum Inspection {
 /// ended (#798).
 #[must_use]
 pub fn inspect_now(mount_point: &Path) -> Inspection {
+    if access_denied(mount_point) { return Inspection::AccessDenied; }
     // Discovery is read-only. Recover pending publications only during an explicit operation.
     let _lease = match rbl_core::durable::try_read_lease(mount_point) {
         Ok(lease) => lease,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Inspection::Busy,
-        Err(_) => return Inspection::Empty,
+        Err(e) => return failed(&e),
     };
-    inspect_leased(mount_point).map_or(Inspection::Empty, Inspection::Found)
+    inspect_leased(mount_point)
 }
 
-fn inspect_leased(mount_point: &Path) -> Option<DeviceExport> {
-    if rbl_export::recovery_pending(mount_point) { return None; }
+/// What the volume holds, read under its lease. No export (no database, one
+/// still being recovered, or one that does not parse) is [`Inspection::Empty`];
+/// a file that should be there but cannot be read is not.
+fn inspect_leased(mount_point: &Path) -> Inspection {
+    if rbl_export::recovery_pending(mount_point) { return Inspection::Empty; }
     // `PIONEER` or `.PIONEER`: rekordbox 7 can write the export hidden.
     let pdb = settings::export_root(mount_point).join("rekordbox/export.pdb");
-    if !pdb.is_file() {
-        return None;
+    match std::fs::metadata(&pdb) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Inspection::Empty,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Inspection::Empty,
+        Err(e) => return failed(&e),
     }
+    match read_export(mount_point, &pdb) {
+        Ok(Some(found)) => Inspection::Found(found),
+        Ok(None) => Inspection::Empty,
+        Err(e) => failed(&e),
+    }
+}
 
+fn read_export(mount_point: &Path, pdb: &Path) -> std::io::Result<Option<DeviceExport>> {
     if let Some(manifest) = rbl_export::Manifest::load(mount_point) {
         // Playlists are not in the manifest — it exists to decide what to
         // copy — so they still come from the database.
-        return Some(DeviceExport {
+        return Ok(Some(DeviceExport {
             tracks: manifest.tracks.len(),
-            playlists: count_playlists(&pdb),
+            playlists: count_playlists(pdb)?,
             ours: true,
             written: manifest.written,
-        });
+        }));
     }
 
-    let bytes = std::fs::read(&pdb).ok()?;
-    let parsed = rbl_pdb::Pdb::parse(&bytes).ok()?;
-    Some(DeviceExport {
+    let bytes = std::fs::read(pdb)?;
+    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return Ok(None) };
+    Ok(Some(DeviceExport {
         tracks: parsed
             .table(rbl_pdb::PageType::Tracks)
             .map_or(0, |table| parsed.track_rows(table).len()),
@@ -292,15 +329,15 @@ fn inspect_leased(mount_point: &Path) -> Option<DeviceExport> {
             .map_or(0, |table| parsed.playlist_nodes(table).len()),
         ours: false,
         written: String::new(),
-    })
+    }))
 }
 
-fn count_playlists(pdb: &Path) -> usize {
-    let Ok(bytes) = std::fs::read(pdb) else { return 0 };
-    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return 0 };
-    parsed
+fn count_playlists(pdb: &Path) -> std::io::Result<usize> {
+    let bytes = std::fs::read(pdb)?;
+    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return Ok(0) };
+    Ok(parsed
         .table(rbl_pdb::PageType::PlaylistTree)
-        .map_or(0, |table| parsed.playlist_nodes(table).len())
+        .map_or(0, |table| parsed.playlist_nodes(table).len()))
 }
 
 fn filesystem_name(path: &Path, raw: &str) -> String {
@@ -359,31 +396,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fat_variant_is_read_from_the_volume_type() {
-        assert_eq!(fat_variant("MS-DOS (FAT32)"), Some("FAT32"));
-        assert_eq!(fat_variant("MS-DOS (FAT16)"), Some("FAT16"));
-        assert_eq!(fat_variant("ExFAT"), None);
-        assert_eq!(fat_variant("Mac OS Extended (Journaled)"), None);
+    fn system_volumes_are_never_sync_destinations() {
+        for mount in ["/", "/System/Volumes/Data", "/private/var/vm"] {
+            assert_eq!(offer_reason(Path::new(mount), true), Err("system or boot volume"));
+        }
     }
 
     #[test]
-    fn the_boot_volume_is_never_an_export_destination() {
-        assert!(!is_offerable(Path::new("/"), false));
-        assert!(!is_offerable(Path::new("/System/Volumes/Data"), false));
-        assert!(!is_offerable(Path::new("/private/var/vm"), false));
-        assert!(!is_offerable(Path::new("C:\\"), false));
-    }
-
-    #[test]
-    fn an_external_volume_is_offered_even_when_it_says_it_is_not_removable() {
-        // Which is what an external SSD reports, and people do carry those.
-        assert!(is_offerable(Path::new("/Volumes/SAMSUNG T7"), false));
-        assert!(is_offerable(Path::new("/media/chris/SAMSUNG T7"), false));
-        assert!(is_offerable(Path::new("/run/media/chris/SAMSUNG T7"), false));
-        assert!(is_offerable(Path::new("/mnt/SAMSUNG T7"), false));
-        assert!(is_offerable(Path::new("E:\\"), false));
-        // And anything the OS does call removable, wherever it is mounted.
-        assert!(is_offerable(Path::new("/mnt/stick"), true));
+    fn only_confirmed_external_storage_is_offered() {
+        for mount in ["/Volumes/Google Drive", "/mnt/music", r"E:\", "/Volumes/SAMSUNG T7"] {
+            assert!(offer_reason(Path::new(mount), false).is_err(), "{mount}");
+            assert!(offer_reason(Path::new(mount), true).is_ok(), "{mount}");
+        }
     }
 
     #[test]

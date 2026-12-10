@@ -88,6 +88,7 @@
 //! recoverable by undo. See [`Unsupported`].
 
 pub mod auto_gain;
+pub mod mapped_paths;
 
 use std::path::{Path, PathBuf};
 
@@ -117,7 +118,7 @@ pub const ANALYSED_BY_THIS_APP: i64 = ANALYSED_FULL;
 /// RBX-imported track (0x2c0600). A NULL `ContentLink` suppresses its browser
 /// preview even when all analysis files exist. Preserve existing values:
 /// the other bits also describe states unrelated to our analysis.
-const CONTENT_LINK_LOCAL: i64 = 0x002c_0600;
+pub use rbl_core::CONTENT_LINK_LOCAL;
 
 /// What [`Writer::set_analysis`] registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +357,14 @@ pub fn analysis_data_path(conn: &Connection, content: &str) -> Result<String> {
     }
 }
 
+/// Admission for a play-history write bound to a specific USB receipt.
+#[derive(Clone, Copy)]
+pub enum UsbHistoryWrite {
+    Create,
+    Existing,
+    Append { existing_prefix: usize },
+}
+
 /// A guarded write session.
 ///
 /// Holds the library open read-write. Every action is one immediate
@@ -369,6 +378,19 @@ pub struct Writer {
     backup_dir: PathBuf,
     backup_taken: bool,
     automatic_backups: bool,
+}
+
+/// One rating [`Writer::restore_ratings`] puts back, with what the earlier
+/// [`Writer::set_ratings`] left in the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingRestore {
+    pub id: String,
+    /// The stars to put back.
+    pub stars: u8,
+    /// The stars the row must still hold.
+    pub written_stars: u8,
+    /// The USN the row must still carry.
+    pub written_usn: i64,
 }
 
 /// What one action changed. Returned so a caller can report it and a test can
@@ -432,6 +454,8 @@ pub struct ImportedPlaylist {
     /// The collection tracks the import made for the files it was given
     /// ([`DeviceEntry::File`]), each once, with its file.
     pub added: Vec<(String, PathBuf)>,
+    /// Collection tracks reused for file entries, with the resolved copy path.
+    pub reused: Vec<(String, PathBuf)>,
 }
 
 /// One entry of a playlist imported from a device: a track the collection
@@ -474,6 +498,8 @@ pub fn device_import_name(name: &str, siblings: &[String]) -> String {
 pub struct PlaylistDeletion {
     pub playlist_ids: Vec<String>,
     pub membership_ids: Vec<String>,
+    // A heading deletion rechecks this whole forest before Redo.
+    heading_roots: Vec<String>,
 }
 
 /// What replacing a same-named list removed, so the caller can say so.
@@ -666,6 +692,37 @@ impl PlaylistTrackRemoval {
     }
 }
 
+/// The tracks one Merge in the Duplicated File Manager soft-deleted, the
+/// playlist memberships that went with them, and each affected playlist's
+/// live rows with their `TrackNo` before. Undo brings exactly these rows back
+/// and gives every row the number it had; Redo takes them off again. The
+/// files on disk are never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackDeletion {
+    tracks: Vec<String>,
+    memberships: Vec<String>,
+    playlists: Vec<(String, Vec<(String, i64)>)>,
+}
+
+impl TrackDeletion {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// The tracks the edit removed.
+    #[must_use]
+    pub fn tracks(&self) -> &[String] {
+        &self.tracks
+    }
+
+    /// How many playlist entries went with the tracks.
+    #[must_use]
+    pub fn memberships(&self) -> usize {
+        self.memberships.len()
+    }
+}
+
 /// The list a [`ListRemoval`] took rows off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemovalList {
@@ -820,6 +877,43 @@ impl MyTagOrder {
     }
 }
 
+/// A run of My Tag siblings, `(parent, [(id, Seq)])`, as read.
+type MyTagRuns = Vec<(String, Vec<(String, Option<i64>)>)>;
+
+/// One My Tag dragged to a place in its own category or in another: the
+/// source and destination runs (one run when they are the same) with every
+/// sibling's exact `Seq` before and after, so Undo puts back the parents and
+/// the numbers that were there, gaps and all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyTagMove {
+    tag: String,
+    /// The run the tag left, and the run it entered (equal for a reorder).
+    from: String,
+    to: String,
+    before: MyTagRuns,
+    after: MyTagRuns,
+}
+
+impl MyTagMove {
+    /// The move left every row's parent and `Seq` as it was.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.before == self.after
+    }
+
+    /// The tag that moved.
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// The category the tag was in, and the one it is in now.
+    #[must_use]
+    pub fn categories(&self) -> (&str, &str) {
+        (&self.from, &self.to)
+    }
+}
+
 /// The My Tag set before and after one information-panel edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackTagEdit {
@@ -859,6 +953,93 @@ struct TrackLink {
     content: String,
     before: [Value; 3],
     after: [Value; 3],
+    /// The analysis files whose `PPTH` the run renamed with the file (#454);
+    /// empty for a run that kept the file's name.
+    ppth: Vec<PpthEdit>,
+}
+
+/// One analysis file's `PPTH` before and after a manual Relocate that
+/// changed the audio file's name.
+#[derive(Debug, Clone, PartialEq)]
+struct PpthEdit {
+    file: PathBuf,
+    before: String,
+    after: String,
+}
+
+/// The last component of a stored path, in either separator.
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// `ppth` with its file name replaced by `name`, keeping whatever precedes
+/// it (the share tree's `?/`, or nothing) as rekordbox left it.
+fn renamed_ppth(ppth: &str, name: &str) -> String {
+    match ppth.rfind(['/', '\\']) {
+        Some(at) => format!("{}{name}", &ppth[..=at]),
+        None => name.to_owned(),
+    }
+}
+
+/// The `.DAT`, `.EXT` and `.2EX` of a track's analysis that exist and carry
+/// a `PPTH`, each paired with the `PPTH` it gets for audio file `name`.
+/// `.3EX` has no `PPTH` and is never touched.
+fn ppth_plan(share_root: &Path, analysis: Option<&str>, name: &str) -> Vec<PpthEdit> {
+    let Some(analysis) = analysis.filter(|a| !a.is_empty()) else { return Vec::new() };
+    let Ok(dat) = rbl_anlz::resolve(share_root, analysis) else { return Vec::new() };
+    ["DAT", "EXT", "2EX"]
+        .iter()
+        .filter_map(|extension| {
+            let file = rbl_anlz::sibling(&dat, extension);
+            let before = rbl_anlz::Anlz::read(&file).ok()?.path()?;
+            let after = renamed_ppth(&before, name);
+            (before != after).then_some(PpthEdit { file, before, after })
+        })
+        .collect()
+}
+
+/// Writes `want` as the `PPTH` of `file`, every other section as it was.
+/// `false` when it already says so (or the file is gone), writing nothing.
+fn set_ppth(file: &Path, want: &str) -> Result<bool> {
+    let Ok(anlz) = rbl_anlz::Anlz::read(file) else { return Ok(false) };
+    if anlz.path().as_deref() == Some(want) {
+        return Ok(false);
+    }
+    rbl_core::durable::write(file, &anlz.with_path(want))?;
+    Ok(true)
+}
+
+/// Moves every file of `edits` to its `after` (or, for `undo`, its
+/// `before`) `PPTH`; if one fails, the ones already moved are put back.
+fn apply_ppth<'a>(edits: impl IntoIterator<Item = &'a PpthEdit>, undo: bool) -> Result<()> {
+    let mut done: Vec<(&PpthEdit, &str)> = Vec::new();
+    for edit in edits {
+        let (want, was) = if undo { (&edit.before, &edit.after) } else { (&edit.after, &edit.before) };
+        match set_ppth(&edit.file, want) {
+            Ok(true) => done.push((edit, was.as_str())),
+            Ok(false) => {}
+            Err(error) => {
+                for (edit, was) in done.into_iter().rev() {
+                    let _ = set_ppth(&edit.file, was);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Windows path as rekordbox stores `FolderPath` (7.2.14 Windows, #454):
+/// forward slashes and an uppercase drive letter, `C:/Users/…`. Anything
+/// that does not start with a drive letter is returned as it is.
+#[must_use]
+pub fn rekordbox_folder_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
+        format!("{}{}", path[..1].to_ascii_uppercase(), path[1..].replace('\\', "/"))
+    } else {
+        path.to_owned()
+    }
 }
 
 /// Every link one Relocate, Relocate by location or Auto Relocate run
@@ -1024,7 +1205,32 @@ impl Writer {
     /// Fails if rekordbox is running, or if this is the real library under
     /// `RBXPORT_TEST` — both enforced by [`Library::open`].
     pub fn open(location: crate::LibraryLocation, backup_dir: impl Into<PathBuf>) -> Result<Self> {
-        let library = Library::open(location, OpenMode::ReadWrite)?;
+        Self::with_library(Library::open(location, OpenMode::ReadWrite)?, backup_dir)
+    }
+
+    /// Opens a fresh guarded connection, reusing only the encryption key.
+    pub fn open_cached(
+        location: crate::LibraryLocation,
+        backup_dir: impl Into<PathBuf>,
+        cache: &mut crate::WriteKeyCache,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
+        let library = Library::open_inner(location, OpenMode::ReadWrite, Some(cache), expected_file)?;
+        Self::with_library(library, backup_dir)
+    }
+
+    #[cfg(test)]
+    fn open_counting(
+        location: crate::LibraryLocation, backup_dir: PathBuf, allow_running: bool,
+        running: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let library = Library::open_guarded(
+            location, OpenMode::ReadWrite, None, None, false, allow_running, running,
+        )?;
+        Self::with_library(library, backup_dir)
+    }
+
+    fn with_library(library: Library, backup_dir: impl Into<PathBuf>) -> Result<Self> {
         if let crate::SchemaSupport::Degraded { missing } = &library.schema().support {
             return Err(DbError::WriteRefused(format!(
                 "the schema is missing {}; writes are disabled rather than guessed",
@@ -1178,15 +1384,21 @@ impl Writer {
         self.creation(id, parent, before)
     }
 
-    /// [`Self::create_smart_playlist`], keeping what Undo needs (#500).
+    /// [`Self::create_smart_playlist`], at `index` among `parent`'s children
+    /// when one is given (appended otherwise), keeping what Undo needs
+    /// (#500, #513).
     pub fn create_smart_playlist_with_undo(
         &mut self,
         name: &str,
         parent: &str,
+        index: Option<usize>,
         smart_list: impl FnOnce(&str) -> String,
     ) -> Result<(String, PlaylistCreation)> {
         let before = children_with_seq(self.library.connection(), parent)?;
         let id = self.create_smart_playlist(name, parent, smart_list)?;
+        if index.is_some() {
+            self.move_to(&id, parent, index)?;
+        }
         self.creation(id, parent, before)
     }
 
@@ -1676,6 +1888,34 @@ impl Writer {
         Ok((changed, deletion))
     }
 
+    /// Deletes only the confirmed local root children and their confirmed
+    /// descendants, in one transaction and one existing deletion history.
+    /// A new root sibling is left alone; a changed subtree refuses atomically.
+    pub fn delete_playlist_children_with_undo(
+        &mut self, roots: &[String], expected: &[String],
+    ) -> Result<(Changed, PlaylistDeletion)> {
+        if roots.is_empty() && expected.is_empty() {
+            return Ok((Changed { rows: 0, usn: 0 }, PlaylistDeletion::default()));
+        }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_heading_forest(&tx, roots, expected)?;
+        let mut all = PlaylistDeletion { heading_roots: roots.to_vec(), ..PlaylistDeletion::default() };
+        let mut changed = Changed { rows: 0, usn: 0 };
+        for root in roots {
+            let (part, deletion) = tombstone_subtree(&tx, root, &stamp)?;
+            changed.rows += part.rows;
+            changed.usn = part.usn;
+            all.playlist_ids.extend(deletion.playlist_ids);
+            all.membership_ids.extend(deletion.membership_ids);
+        }
+        set_counter(&tx, changed.usn)?;
+        tx.commit()?;
+        Ok((changed, all))
+    }
+
     /// Restores exactly the rows made into tombstones by a deletion.
     pub fn restore_playlist(&mut self, deletion: &PlaylistDeletion) -> Result<Changed> {
         self.set_playlist_deletion(deletion, false)
@@ -1698,6 +1938,18 @@ impl Writer {
         let to = i64::from(deleted);
         let mut rows = 0;
         let mut usn = 0;
+
+        if deleted && !deletion.heading_roots.is_empty() {
+            validate_heading_forest(&tx, &deletion.heading_roots, &deletion.playlist_ids)?;
+            let expected: std::collections::HashSet<_> = deletion.membership_ids.iter().cloned().collect();
+            let mut actual = std::collections::HashSet::new();
+            for playlist in &deletion.playlist_ids {
+                actual.extend(live_members(&tx, playlist)?);
+            }
+            if actual != expected {
+                return Err(DbError::Conflict("the confirmed playlist tracks have changed".into()));
+            }
+        }
 
         // Foreign-key order even though the reference schema does not enforce
         // it: children disappear first and return only after their playlist.
@@ -2408,6 +2660,17 @@ impl Writer {
     /// appears twice in the playlist; a file the collection already holds is
     /// used as it is.
     pub fn import_device_playlist_entries(&mut self, name: &str, entries: &[DeviceEntry]) -> Result<ImportedPlaylist> {
+        self.import_device_playlist_with(name, entries, |_, _| Ok(()))
+    }
+
+    /// Lets the caller persist analysis recovery intent for the new rows
+    /// before they become visible. A failed callback rolls back the import.
+    pub fn import_device_playlist_with(
+        &mut self,
+        name: &str,
+        entries: &[DeviceEntry],
+        before_commit: impl FnOnce(&Connection, &[(String, PathBuf)]) -> Result<()>,
+    ) -> Result<ImportedPlaylist> {
         let files: Vec<PathBuf> = entries
             .iter()
             .filter_map(|e| match e {
@@ -2430,6 +2693,7 @@ impl Writer {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (outcomes, _) = insert_files(&tx, &mut self.rng, &files, &stored_paths, tags, &stamp)?;
         let mut added: Vec<(String, PathBuf)> = Vec::new();
+        let mut reused = Vec::new();
         let mut made = outcomes.into_iter().zip(&files);
         let mut contents: Vec<String> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2440,7 +2704,10 @@ impl Writer {
                         added.push((content.clone(), file.clone()));
                         contents.push(content);
                     }
-                    Some((ImportOutcome::Existing(content), _)) => contents.push(content),
+                    Some((ImportOutcome::Existing(content), file)) => {
+                        reused.push((content.clone(), file.clone()));
+                        contents.push(content);
+                    }
                     Some((ImportOutcome::Refused(reason), file)) => {
                         return Err(DbError::WriteRefused(format!("{} could not be imported: {reason}", file.display())));
                     }
@@ -2494,9 +2761,10 @@ impl Writer {
             )?;
         }
         set_counter(&tx, usn)?;
+        before_commit(&tx, &added)?;
         tx.commit()?;
         self.import_covers(added.iter().map(|(content, _)| content.as_str()));
-        Ok(ImportedPlaylist { id, name, tracks: contents.len(), added })
+        Ok(ImportedPlaylist { id, name, tracks: contents.len(), added, reused })
     }
 
     /// Removes tracks from a playlist and closes the gaps in `TrackNo`.
@@ -3014,15 +3282,8 @@ impl Writer {
         let folder = &stored.folder;
         // The library's own device: `djmdProperty` names it, and every one of
         // the 645 rows rekordbox 7 imported on this machine carries the pair.
-        let (master_db, device): (Option<String>, Option<String>) = self
-            .library
-            .connection()
-            .query_row("SELECT DBID, DeviceID FROM djmdProperty LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap_or((None, None));
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let (master_db, device) = library_device(self.library.connection())?;
+        let file_name = stored.file_name(path);
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3070,6 +3331,50 @@ impl Writer {
     /// One commit covers the batch. A database error, unlike a refused file,
     /// stops the batch and nothing in it is kept.
     pub fn import_files(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
+        let outcomes = self.import_file_rows(paths)?;
+        self.import_covers(outcomes.iter().filter_map(added_import_id));
+        Ok(outcomes)
+    }
+
+    /// Commits the import batch, returning any artwork work to do after
+    /// releasing the caller's edit lock. Without a bound database identity,
+    /// keep the original synchronous behavior.
+    pub fn import_files_deferring_artwork(&mut self, paths: &[PathBuf]) -> Result<(Vec<ImportOutcome>, Option<ImportCoverBatch>)> {
+        let Some(file) = self.library.opened_file() else {
+            return self.import_files(paths).map(|outcomes| (outcomes, None));
+        };
+        let outcomes = self.import_file_rows(paths)?;
+        let location = self.library.location();
+        let mut batch = ImportCoverBatch {
+            file,
+            master_db: location.master_db.clone(),
+            share_root: location.share_root.clone(),
+            sources: Vec::new(),
+        };
+        for id in outcomes.iter().filter_map(added_import_id) {
+            match self.import_cover_source(id) {
+                Ok(Some(source)) => batch.sources.push(source),
+                Ok(None) => {},
+                Err(error) => tracing::warn!(content = id, %error, "could not read embedded artwork source"),
+            }
+        }
+        Ok((outcomes, Some(batch)))
+    }
+
+    fn import_cover_source(&self, id: &str) -> Result<Option<ImportCoverSource>> {
+        let row: Option<(String, String)> = self.library.connection().query_row(
+            "SELECT UUID, FolderPath FROM djmdContent
+               WHERE ID = ?1 AND rb_local_deleted = 0 AND COALESCE(ImagePath, '') = ''",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        row.map(|(uuid, stored_path)| {
+            let path = PathBuf::from(self.real_path(&stored_path));
+            let revision = CoverMediaRevision::at(&path)?;
+            Ok(ImportCoverSource { id: id.to_owned(), path, revision, stored_path, uuid })
+        }).transpose()
+    }
+
+    fn import_file_rows(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
         let paths: Vec<PathBuf> = paths.iter().map(|p| normalized(p)).collect();
         let tags = read_tags_parallel(&paths);
         let stored_paths = import_paths(&self.library, &paths);
@@ -3083,17 +3388,17 @@ impl Writer {
             set_counter(&tx, usn)?;
         }
         tx.commit()?;
-        self.import_covers(outcomes.iter().filter_map(|outcome| match outcome {
-            ImportOutcome::Added(id) => Some(id.as_str()),
-            _ => None,
-        }));
         Ok(outcomes)
     }
 
     fn import_covers<'a>(&mut self, contents: impl Iterator<Item = &'a str>) {
+        // Tracks from the same album often carry byte-identical cover art.
+        // Reuse its encoding within this batch while publishing each track's
+        // own files and keeping its independent guarded database update.
+        let mut last_cover = None;
         for content in contents {
             // A damaged cover must not make an otherwise usable file fail import.
-            if let Err(error) = self.import_artwork(content) {
+            if let Err(error) = self.import_artwork_with_cover(content, &mut last_cover) {
                 tracing::warn!(content, %error, "could not import embedded artwork");
             }
         }
@@ -3511,6 +3816,41 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// Clears all the displayed rows in a duplicated hot cue slot as one edit.
+    pub fn clear_duplicate_hot_cue(&mut self, content: &str, kind: u8, mut expected: Vec<String>) -> Result<CueRevision> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0)",
+            [content], |row| row.get(0),
+        )?;
+        if !live {
+            return Err(DbError::WriteRefused(format!("{content} is not a live track")));
+        }
+        let before = cue_rows_where(&tx, "ContentID = ?1", content)?;
+        let mut slot: Vec<_> = before.iter().filter(|row| row.hot_kind() == Some(kind))
+            .map(|row| row.id.as_str()).collect();
+        slot.sort_unstable();
+        expected.sort_unstable();
+        if slot.len() < 2 || slot.iter().copied().ne(expected.iter().map(String::as_str)) {
+            return Err(DbError::Conflict("the track's cues have changed since".into()));
+        }
+        let usn = next_usn(&tx)?;
+        let stamp = time::now();
+        for cue in slot {
+            tx.execute(
+                "UPDATE djmdCue SET rb_local_deleted = 1, rb_local_usn = ?1, updated_at = ?2
+                 WHERE ID = ?3 AND rb_local_deleted = 0",
+                params![usn, stamp, cue],
+            )?;
+        }
+        set_counter(&tx, usn)?;
+        let after = cue_rows_where(&tx, "ContentID = ?1", content)?;
+        let revision = CueRevision::between(content, &before, &after);
+        tx.commit()?;
+        Ok(revision)
+    }
+
     /// Sets or clears a memory loop as its track's Active Loop, the loop a
     /// player engages by itself when playback reaches it.
     ///
@@ -3756,6 +4096,80 @@ impl Writer {
         // else across 38,681 rows [OBS]; the multiples of 51 are the XML
         // export's scale, not the database's.
         self.touch_content(content, "Rating", &Value::Integer(i64::from(stars)))
+    }
+
+    /// Sets several tracks' ratings in one transaction: either every track
+    /// takes its stars or none does. Each row gets its own USN, as
+    /// [`Self::set_rating`] gives it, and those USNs are returned in order so
+    /// a caller can later tell whether anything touched a row since.
+    ///
+    /// A track listed twice, or one the library no longer holds, refuses the
+    /// whole call rather than writing part of it.
+    pub fn set_ratings(&mut self, ratings: &[(String, u8)]) -> Result<Vec<i64>> {
+        if let Some((_, stars)) = ratings.iter().find(|(_, stars)| *stars > 5) {
+            return Err(DbError::WriteRefused(format!("{stars} is not a rating between 0 and 5")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some((id, _)) = ratings.iter().find(|(id, _)| !seen.insert(id.as_str())) {
+            return Err(DbError::WriteRefused(format!("track {id} is listed twice")));
+        }
+        if ratings.is_empty() { return Ok(Vec::new()); }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut usns = Vec::with_capacity(ratings.len());
+        for (id, stars) in ratings {
+            let usn = next_usn(&tx)?;
+            let rows = tx.execute(
+                "UPDATE djmdContent SET Rating = ?1, rb_local_usn = ?2, updated_at = ?3
+                 WHERE ID = ?4 AND rb_local_deleted = 0",
+                params![i64::from(*stars), usn, stamp, id],
+            )?;
+            if rows != 1 {
+                return Err(DbError::WriteRefused(format!("track {id} is not in the library")));
+            }
+            set_counter(&tx, usn)?;
+            usns.push(usn);
+        }
+        tx.commit()?;
+        Ok(usns)
+    }
+
+    /// Puts back the stars [`Self::set_ratings`] replaced, for each row that
+    /// still holds exactly what that call wrote (its stars and its USN).
+    /// A row anything has touched since is left as it is, and its id is
+    /// returned, so a rollback never overwrites a later edit.
+    pub fn restore_ratings(&mut self, rows: &[RatingRestore]) -> Result<Vec<String>> {
+        if let Some(row) = rows.iter().find(|row| row.stars > 5 || row.written_stars > 5) {
+            return Err(DbError::WriteRefused(format!("{} is not a rating between 0 and 5", row.stars.max(row.written_stars))));
+        }
+        if rows.is_empty() { return Ok(Vec::new()); }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut left = Vec::new();
+        for row in rows {
+            let current = tx.query_row(
+                "SELECT COALESCE(Rating, 0), rb_local_usn FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                [&row.id],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<i64>>(1)?)),
+            ).optional()?;
+            let Some(current) = current else { continue };
+            if current != (u32::from(row.written_stars), Some(row.written_usn)) {
+                left.push(row.id.clone());
+                continue;
+            }
+            let usn = next_usn(&tx)?;
+            tx.execute(
+                "UPDATE djmdContent SET Rating = ?1, rb_local_usn = ?2, updated_at = ?3 WHERE ID = ?4",
+                params![i64::from(row.stars), usn, stamp, row.id],
+            )?;
+            set_counter(&tx, usn)?;
+        }
+        tx.commit()?;
+        Ok(left)
     }
 
     /// [`Self::set_rating`] as an edit to undo; a track already at `stars`
@@ -4609,6 +5023,45 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// Renames track colour `id` (1 to 8): its `djmdColor.Commnt`, which
+    /// rekordbox shows for the colour everywhere and writes to every stick it
+    /// seeds (Preferences › Advanced › Browse › Color). An empty name puts
+    /// the stock one back, as `COLOR_NAMES` has it; a NULL or empty
+    /// `Commnt` already reads as that.
+    pub fn set_color_name(&mut self, id: u8, name: &str) -> Result<Changed> {
+        self.prepare()?;
+        let Some(stock) = usize::from(id).checked_sub(1).and_then(|at| crate::COLOR_NAMES.get(at)) else {
+            return Err(DbError::WriteRefused(format!("no track colour {id}")));
+        };
+        let name = match name.trim() {
+            "" => *stock,
+            trimmed => trimmed,
+        };
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<Option<String>> = tx.query_row(
+            "SELECT Commnt FROM djmdColor WHERE ID = ?1 AND rb_local_deleted = 0",
+            params![id.to_string()],
+            |r| r.get(0),
+        ).optional()?;
+        let Some(current) = current else {
+            return Err(DbError::WriteRefused(format!("no track colour {id}")));
+        };
+        if current.as_deref() == Some(name) {
+            return Ok(Changed { rows: 0, usn: 0 });
+        }
+        let usn = next_usn(&tx)?;
+        let rows = tx.execute(
+            "UPDATE djmdColor SET Commnt = ?1, rb_local_usn = ?2, updated_at = ?3
+             WHERE ID = ?4 AND rb_local_deleted = 0",
+            params![name, usn, stamp, id.to_string()],
+        )?;
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(Changed { rows, usn })
+    }
+
     /// Puts one run of My Tag siblings in the order given: every category,
     /// or every tag of one category, each named once. Nothing else changes:
     /// no row is made, deleted, renamed or given another parent, and no
@@ -4691,6 +5144,101 @@ impl Writer {
             return Err(DbError::Conflict("the order of those My Tags has changed since".to_owned()));
         }
         let changed = write_my_tag_seqs(&tx, expected, target, &stamp)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Drags one tag to `index` (counted from 0 among the destination's
+    /// other tags; past the end is the end) of `category`, which may be the
+    /// tag's own category or another.
+    ///
+    /// rekordbox's drop is `BrowseMyTagView::itemDroppedMyTag` @0x10066f618
+    /// calling `DatabaseIF::moveMyTag(id, parent, seq)` (7.2.19 arm64,
+    /// static analysis), which is both a reorder and a change of category.
+    /// The moved row takes the destination as `ParentID`; the destination
+    /// and, when it differs, the source are left numbered `Seq` 1..N with
+    /// only the rows whose parent or number changed written, each with an
+    /// update number of its own, as [`Self::reorder_my_tags_with_undo`] does.
+    /// [UNKNOWN] whether rekordbox renumbers the source run or leaves its
+    /// gap: closing it up is what `Move` does within one run, so it is
+    /// done across two. Memberships (`djmdSongMyTag`) name the tag's id and
+    /// are not touched.
+    ///
+    /// Refused, writing nothing: a category or a missing, deleted tag; a
+    /// destination that is not a live category; a destination already
+    /// holding [`MY_TAG_LIMIT`] tags or a tag of the same name (the rename
+    /// rule, as two siblings may not share a name).
+    pub fn move_my_tag_with_undo(&mut self, tag: &str, category: &str, index: usize) -> Result<(Changed, MyTagMove)> {
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let from = my_tag_run_of(&tx, tag)?;
+        if from == ROOT {
+            return Err(DbError::WriteRefused(format!("My Tag {tag} is a category: only a tag moves between categories")));
+        }
+        if my_tag_run_of(&tx, category).ok().as_deref() != Some(ROOT) {
+            return Err(DbError::WriteRefused(format!("no My Tag category {category}")));
+        }
+        let source = my_tag_run(&tx, &from)?;
+        let destination = if from == category { source.clone() } else { my_tag_run(&tx, category)? };
+        let mut others: Vec<String> = destination.iter().filter(|(id, _)| id != tag).map(|(id, _)| id.clone()).collect();
+        if from != category {
+            if others.len() >= MY_TAG_LIMIT {
+                return Err(DbError::WriteRefused(format!("a My Tag category holds at most {MY_TAG_LIMIT} tags")));
+            }
+            let taken: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM djmdMyTag
+                 WHERE ParentID = ?1 AND rb_local_deleted = 0 AND Attribute = 0
+                   AND COALESCE(Name, '') = (SELECT COALESCE(Name, '') FROM djmdMyTag WHERE ID = ?2)",
+                params![category, tag],
+                |r| r.get(0),
+            )?;
+            if taken > 0 {
+                return Err(DbError::WriteRefused(MY_TAG_NAME_TAKEN.to_owned()));
+            }
+        }
+        others.insert(index.min(others.len()), tag.to_owned());
+        let numbered = |ids: Vec<String>| -> Vec<(String, Option<i64>)> { ids.into_iter().zip((1_i64..).map(Some)).collect() };
+        let (before, after) = if from == category {
+            (vec![(from.clone(), source)], vec![(from.clone(), numbered(others))])
+        } else {
+            let rest: Vec<String> = source.iter().filter(|(id, _)| id != tag).map(|(id, _)| id.clone()).collect();
+            (
+                vec![(from.clone(), source), (category.to_owned(), destination)],
+                vec![(from.clone(), numbered(rest)), (category.to_owned(), numbered(others))],
+            )
+        };
+        let edit = MyTagMove { tag: tag.to_owned(), from, to: category.to_owned(), before, after };
+        let changed = write_my_tag_move(&tx, &edit.before, &edit.after, &stamp)?;
+        tx.commit()?;
+        Ok((changed, edit))
+    }
+
+    /// Puts a dragged tag back where it was, refused as a
+    /// [`DbError::Conflict`] unless both runs are still exactly as the move
+    /// left them.
+    pub fn undo_my_tag_move(&mut self, edit: &MyTagMove) -> Result<Changed> {
+        self.step_my_tag_move(edit, true)
+    }
+
+    /// Drags the tag again, as [`Self::undo_my_tag_move`] does the other way.
+    pub fn redo_my_tag_move(&mut self, edit: &MyTagMove) -> Result<Changed> {
+        self.step_my_tag_move(edit, false)
+    }
+
+    fn step_my_tag_move(&mut self, edit: &MyTagMove, undo: bool) -> Result<Changed> {
+        self.prepare()?;
+        let (expected, target) = if undo { (&edit.after, &edit.before) } else { (&edit.before, &edit.after) };
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (parent, run) in expected {
+            if my_tag_run(&tx, parent)? != *run {
+                return Err(DbError::Conflict("the order of those My Tags has changed since".to_owned()));
+            }
+        }
+        let changed = write_my_tag_move(&tx, expected, target, &stamp)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -4844,6 +5392,198 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// Recognizes an unchanged or deleted USB receipt after its mount changes.
+    /// This can only return a no-op. A prefix cannot authorize new plays.
+    pub fn verify_usb_history_repeat(
+        &mut self, source_uuid: &str, alternate_uuid: &str, tracks: &[String],
+    ) -> Result<usize> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id, deleted) = find_usb_history_receipt(&tx, source_uuid, alternate_uuid)?
+            .ok_or_else(usb_history_conflict)?;
+        if deleted {
+            return Ok(0);
+        }
+        let previous: Vec<String> = tx.prepare(
+            "SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo",
+        )?.query_map([id], |row| row.get(0))?.collect::<std::result::Result<_,_>>()?;
+        if tracks == previous.as_slice() {
+            Ok(0)
+        } else {
+            Err(usb_history_conflict())
+        }
+    }
+
+    /// Reads the native local update counter for history recovery.
+    pub fn usb_history_update_count(&self) -> Result<i64> {
+        registry_counter(self.library.connection())
+    }
+
+    /// Imports the matched occurrences of a session whose source identity
+    /// the caller verified. An unmatched slot retains any prior desktop row.
+    /// A slot may add a row only when the caller permits its first insertion.
+    /// Each new row and its track play count are written in the same transaction.
+    /// Before changing any rows, the callback receives the current registry
+    /// counter, the reserved play USN, and the actual (slot UUID, content ID)
+    /// pairs this transaction will add. For an existing session it also
+    /// receives the parent ID and its prior local USN.
+    pub fn import_matched_usb_history(
+        &mut self,
+        name: &str,
+        source_uuid: &str,
+        alternate_uuid: &str,
+        slots: &[(String, Option<String>, bool)],
+        mode: UsbHistoryWrite,
+        before_commit: impl FnOnce(i64, i64, &[(String, String)], Option<(&str, Option<i64>)>) -> Result<()>,
+    ) -> Result<usize> {
+        let positions: std::collections::HashMap<_, _> = slots.iter()
+            .enumerate()
+            .map(|(index, (uuid, _, _))| (uuid.as_str(), index))
+            .collect();
+        if positions.len() != slots.len() || positions.contains_key("") {
+            return Err(usb_history_conflict());
+        }
+
+        self.prepare()?;
+        let candidate = self.unused_id("djmdHistory")?;
+        let stamp = time::now();
+        let created = time::local_stamp();
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = match find_usb_history_receipt(&tx, source_uuid, alternate_uuid)? {
+            Some((_, true)) => return Ok(0),
+            Some((id, false)) => Some(id),
+            None if matches!(mode, UsbHistoryWrite::Create) => None,
+            None => return Err(usb_history_conflict()),
+        };
+
+        let mut existing = vec![None; slots.len()];
+        if let Some(id) = &session {
+            let mut plays = tx.prepare(
+                "SELECT ID, TrackNo, ContentID, UUID, rb_local_deleted FROM djmdSongHistory
+                 WHERE HistoryID=?1 ORDER BY TrackNo, ID",
+            )?;
+            let mut rows = plays.query([id])?;
+            // An import always creates at least one play. A now-empty live
+            // session cannot show which plays a previous writer removed.
+            let mut row = rows.next()?.ok_or_else(usb_history_conflict)?;
+            let mut last_live = None;
+            loop {
+                let uuid: Option<String> = row.get(3)?;
+                let index = uuid.as_deref().and_then(|uuid| positions.get(uuid)).copied()
+                    .ok_or_else(usb_history_conflict)?;
+                let content: Option<String> = row.get(2)?;
+                if existing[index].is_some() || content.is_none()
+                    || slots[index].1.as_ref().is_some_and(|matched| Some(matched) != content.as_ref())
+                {
+                    return Err(usb_history_conflict());
+                }
+                let deleted: i64 = row.get(4)?;
+                let position: Option<i64> = row.get(1)?;
+                if deleted == 0 {
+                    let position = position.filter(|position| *position > 0).ok_or_else(usb_history_conflict)?;
+                    if last_live.is_some_and(|(previous_index, previous_position)| {
+                        index <= previous_index || position <= previous_position
+                    }) {
+                        return Err(usb_history_conflict());
+                    }
+                    last_live = Some((index, position));
+                }
+                existing[index] = Some((row.get::<_, String>(0)?, position, deleted != 0));
+                let Some(next) = rows.next()? else { break; };
+                row = next;
+            }
+        }
+
+        if let UsbHistoryWrite::Append { existing_prefix } = mode {
+            if !existing.get(..existing_prefix).is_some_and(|rows| {
+                rows.iter().all(|row| matches!(row, Some((_, _, false))))
+            }) {
+                return Err(usb_history_conflict());
+            }
+        }
+
+        let mut updates = Vec::new();
+        let mut additions = Vec::new();
+        let mut position = 0_i64;
+        for ((uuid, matched, may_insert), existing) in slots.iter().zip(existing) {
+            match existing {
+                Some((_, _, true)) => (),
+                Some((id, old, false)) => {
+                    position += 1;
+                    if old != Some(position) {
+                        updates.push((id, position));
+                    }
+                }
+                None => {
+                    let Some(content) = matched.as_ref().filter(|_| *may_insert) else { continue; };
+                    if !content_exists(&tx, content)? {
+                        return Err(DbError::WriteRefused("USB history contains an unknown track".into()));
+                    }
+                    position += 1;
+                    additions.push((content, uuid, position));
+                }
+            }
+        }
+        if additions.is_empty() {
+            return Ok(0);
+        }
+        if session.is_none() && find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+            return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
+        }
+        let before = registry_counter(&tx)?;
+        // History rows are outside the USN scan, so creation of a new
+        // receipt and its first plays share this transaction's update number.
+        let mut usn = next_usn(&tx)?;
+        let planned: Vec<_> = additions.iter().map(|(content, uuid, _)| {
+            (uuid.as_str().to_owned(), content.as_str().to_owned())
+        }).collect();
+        let parent_before = if let Some(id) = session.as_deref() {
+            let parent_usn: Option<i64> = tx.query_row(
+                "SELECT rb_local_usn FROM djmdHistory WHERE ID=?1",
+                [id], |row| row.get(0),
+            )?;
+            Some((id, parent_usn))
+        } else {
+            None
+        };
+        if let Some((_, Some(previous))) = parent_before {
+            usn = usn.max(previous.checked_add(1)
+                .ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?);
+        }
+        before_commit(before, usn, &planned, parent_before)?;
+        let session = if let Some(id) = session {
+            tx.execute(
+                "UPDATE djmdHistory SET rb_local_usn=?1, updated_at=?2 WHERE ID=?3",
+                params![usn, stamp, id],
+            )?;
+            id
+        } else {
+            insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
+        };
+        for (id, position) in updates {
+            tx.execute(
+                "UPDATE djmdSongHistory SET TrackNo=?1, rb_local_usn=?2, updated_at=?3 WHERE ID=?4",
+                params![position, usn, stamp, id],
+            )?;
+        }
+        let count = additions.len();
+        for (content, uuid, position) in additions {
+            let id = self.rng.uuid4();
+            insert_usb_history_play(&tx, &session, content, position, (&id, uuid), usn, &stamp)?;
+            // Match the USB history count limit while retaining any higher
+            // count already in the desktop collection.
+            tx.execute(
+                "UPDATE djmdContent SET DJPlayCount = COALESCE(DJPlayCount, 0) + 1,
+                    rb_local_usn = ?1, updated_at = ?2
+                 WHERE ID = ?3 AND rb_local_deleted = 0 AND COALESCE(DJPlayCount, 0) < 65535",
+                params![usn, stamp, content],
+            )?;
+        }
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Imports a USB session once, preserving order and repeated plays.
     pub fn import_usb_history(&mut self, name: &str, source_uuid: &str, tracks: &[String]) -> Result<usize> {
         self.prepare()?;
@@ -4853,22 +5593,41 @@ impl Writer {
         let ids: Vec<_> = tracks.iter().map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx.query_row("SELECT ID FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=0", [source_uuid], |r| r.get(0)).optional()?;
-        let session = match existing {
-            Some(id) => id,
-            None => history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?,
+        let session = if let Some(id) = existing { id } else {
+            // The desktop's exact import receipt survives a soft delete.
+            let deleted: bool = tx.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM djmdHistory WHERE UUID=?1 AND Attribute=0 AND rb_local_deleted=1
+                 )",
+                [source_uuid], |row| row.get(0),
+            )?;
+            if deleted { return Ok(0); }
+            // A name match cannot distinguish a desktop history from one
+            // an older import reused without creating a receipt.
+            if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+                return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
+            }
+            insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
         };
-        let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
             .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
-        if !tracks.starts_with(&previous_tracks) {
-            return Err(DbError::WriteRefused("This USB history changed since its last import; it was left unchanged.".into()));
+        if tracks == previous_tracks.as_slice() { return Ok(0); }
+        // Removing plays compacts live positions. A matching live prefix can
+        // therefore omit an earlier import the user deliberately removed.
+        let has_removed_plays: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted<>0)",
+            [&session], |row| row.get(0),
+        )?;
+        if has_removed_plays || !tracks.starts_with(&previous_tracks) {
+            return Err(DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into()));
         }
-        if previous_tracks.len() == tracks.len() { return Ok(0); }
         let mut count = 0;
         let usn = next_usn(&tx)?;
-        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(usize::try_from(previous.max(0)).map_err(|_| DbError::WriteRefused("history length exceeds this platform".into()))?) {
+        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(previous_tracks.len()) {
             if !content_exists(&tx, content)? { return Err(DbError::WriteRefused("USB history contains an unknown track".into())); }
-            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, i64::try_from(index + 1).map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?, uuid, usn, stamp])?;
+            let position = i64::try_from(index + 1)
+                .map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?;
+            insert_usb_history_play(&tx, &session, content, position, (&id, &uuid), usn, &stamp)?;
             count += 1;
         }
         set_counter(&tx, usn)?;
@@ -5040,7 +5799,7 @@ impl Writer {
         let uuid = self.rng.uuid4();
         let bucket = uuid.get(..3).unwrap_or("000").to_owned();
         let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative);
+        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
         write_artwork_sizes(&target, &bytes)?;
         self.touch_content(content, "ImagePath", &Value::Text(relative))
     }
@@ -5056,6 +5815,10 @@ impl Writer {
     /// Import a file's embedded cover only when the track has no artwork.
     /// Read the current database row so a stale index cannot replace custom art.
     pub fn import_artwork(&mut self, content: &str) -> Result<bool> {
+        self.import_artwork_with_cover(content, &mut None)
+    }
+
+    fn import_artwork_with_cover(&mut self, content: &str, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>) -> Result<bool> {
         self.prepare()?;
         let (stored_path, image): (String, Option<String>) = self.library.connection().query_row(
             "SELECT FolderPath, ImagePath FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
@@ -5066,20 +5829,43 @@ impl Writer {
         }
         let path = self.real_path(&stored_path);
         let Some(relative) = save_embedded_cover(
-            Path::new(&path), &self.library.location().share_root, &mut self.rng,
+            Path::new(&path), &self.library.location().share_root, &mut self.rng, last_cover,
         )? else {
             return Ok(false);
         };
-        // Only publish the cover if the source and destination still match
-        // the row we read before decoding and writing the image.
+        self.register_import_cover(&relative, content, &stored_path, None)
+    }
+
+    /// Publishes one prepared cover through a fresh guarded writer.
+    pub fn publish_import_cover(&mut self, pending: PreparedImportCover<'_>) -> Result<bool> {
+        let location = self.library.location();
+        let source = pending.source;
+        if self.library.opened_file() != Some(pending.batch.file)
+            || !pending.batch.matches_library(location)
+            || self.import_cover_source(&source.id)?.as_ref() != Some(source)
+        {
+            return Ok(false);
+        }
+        self.prepare()?;
+        let relative = pending.cover.write(&self.library.location().share_root, &mut self.rng)?;
+        if !pending.batch.matches_library(self.library.location()) || !source.revision.matches(&source.path) {
+            return Ok(false);
+        }
+        self.register_import_cover(&relative, &source.id, &source.stored_path, Some(&source.uuid))
+    }
+
+    fn register_import_cover(&mut self, relative: &str, content: &str, stored_path: &str, uuid: Option<&str>) -> Result<bool> {
+        // Only publish the path if the source still matches and no other
+        // edit assigned custom artwork in the meantime.
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let usn = next_usn(&tx)?;
         let changed = tx.execute(
             "UPDATE djmdContent SET ImagePath = ?1, rb_local_usn = ?2, updated_at = ?3
-               WHERE ID = ?4 AND FolderPath = ?5 AND COALESCE(ImagePath, '') = '' AND rb_local_deleted = 0",
-            params![relative, usn, stamp, content, stored_path],
+               WHERE ID = ?4 AND FolderPath = ?5 AND (?6 IS NULL OR UUID = ?6)
+                   AND COALESCE(ImagePath, '') = '' AND rb_local_deleted = 0",
+            params![relative, usn, stamp, content, stored_path, uuid],
         )?;
         if changed > 0 {
             set_counter(&tx, usn)?;
@@ -5105,7 +5891,7 @@ impl Writer {
         let uuid = self.rng.uuid4();
         let bucket = uuid.get(..3).unwrap_or("000").to_owned();
         let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative);
+        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
         write_artwork_sizes(&target, &bytes)?;
         self.touch_playlist(playlist, "ImagePath", &Value::Text(relative))
     }
@@ -5201,7 +5987,7 @@ impl Writer {
             [content], |r| r.get::<_, bool>(0),
         ).optional()?.unwrap_or(false);
         if needs_cover {
-            match save_embedded_cover(Path::new(&path), &share_root, &mut self.rng) {
+            match save_embedded_cover(Path::new(&path), &share_root, &mut self.rng, &mut None) {
                 Ok(Some(relative)) => fields.push(("ImagePath", Value::Text(relative))),
                 Ok(None) => {}
                 Err(error) => tracing::warn!(content, %error, "could not reload embedded artwork"),
@@ -5253,13 +6039,13 @@ impl Writer {
             "SELECT AnalysisDataPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| r.get(0))?;
         let mut next_path = None;
         if let Some(relative) = relative.filter(|p| !p.is_empty()) {
-            let dat = rbl_anlz::resolve(&location.share_root, &relative);
+            let dat = rbl_anlz::resolve(&location.share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
             // An unreadable existing grid must not silently become a mismatched BPM.
             let anlz = rbl_anlz::Anlz::read(&dat).map_err(|e| DbError::WriteRefused(e.to_string()))?;
             if let Some(beats) = anlz.beat_grid().filter(|b| !b.is_empty()) {
                 let retimed = retime(&beats, bpm_x100);
                 let path = format!("/PIONEER/USBANLZ/{}/{uuid}/ANLZ0000.DAT", &uuid[..3]);
-                let target = rbl_anlz::resolve(&location.share_root, &path);
+                let target = rbl_anlz::resolve(&location.share_root, &path).map_err(|e| DbError::WriteRefused(e.to_string()))?;
                 let dir = target.parent().ok_or_else(|| DbError::WriteRefused("invalid analysis path".into()))?;
                 rbl_core::durable::create_dir_all(dir)?;
                 let primary = rbl_anlz::Anlz { header_extra: anlz.header_extra, sections: anlz.sections.into_iter().filter(|s| s.tag != rbl_core::FourCc::new(b"PQT2")).collect() };
@@ -5399,6 +6185,7 @@ impl Writer {
         }
         let mapping = preserve_name.then(|| self.library.drive_mapping()).flatten();
         self.prepare()?;
+        let share_root = self.library.location().share_root.clone();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let usn = next_usn(&tx)?;
         let stamp = time::now();
@@ -5410,6 +6197,20 @@ impl Writer {
                 continue;
             }
             let Some(before) = link_of(&tx, content)? else { continue };
+            let mut ppth = Vec::new();
+            if preserve_name {
+                // Rekordbox renames the analysis files' `PPTH` with the file
+                // and leaves them untouched when the name stays [OBS 7.2.14
+                // Windows, #454].
+                let new_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if matches!(&before[0], Value::Text(old) if base_name(old) != new_name) {
+                    let analysis: Option<String> = tx
+                        .query_row("SELECT AnalysisDataPath FROM djmdContent WHERE ID = ?1", params![content], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    ppth = ppth_plan(&share_root, analysis.as_deref(), &new_name);
+                }
+            }
             let name = if preserve_name {
                 before[1].clone()
             } else {
@@ -5423,7 +6224,9 @@ impl Writer {
                 params![content, SPECIAL_PATH_LINKS], |row| row.get::<_, bool>(0),
             )?;
             let folder = if ordinary {
-                stored_file_path(path, mapping.as_ref())?
+                // rekordbox stores a manually relocated Windows path as
+                // `C:/Users/…` [OBS 7.2.14 Windows, #454].
+                rekordbox_folder_path(&stored_file_path(path, mapping.as_ref())?)
             } else {
                 path.to_string_lossy().into_owned()
             };
@@ -5433,11 +6236,16 @@ impl Writer {
                 Value::Text(crate::file_id::column(path)),
             ];
             rows += write_link(&tx, content, &after, usn, &stamp)?;
-            links.push(TrackLink { content: content.clone(), before, after });
+            links.push(TrackLink { content: content.clone(), before, after, ppth });
         }
         set_counter(&tx, usn)?;
-        tx.commit()?;
-        Ok((Changed { rows, usn }, TrackRelocation { links }))
+        let relocation = TrackRelocation { links };
+        apply_ppth(relocation.links.iter().flat_map(|link| &link.ppth), false)?;
+        if let Err(error) = tx.commit() {
+            let _ = apply_ppth(relocation.links.iter().flat_map(|link| &link.ppth), true);
+            return Err(error.into());
+        }
+        Ok((Changed { rows, usn }, relocation))
     }
 
     /// Puts back every link `edit` changed, in one transaction, last first.
@@ -5481,7 +6289,12 @@ impl Writer {
             rows += write_link(&tx, &link.content, if undo { &link.before } else { &link.after }, usn, &stamp)?;
         }
         set_counter(&tx, usn)?;
-        tx.commit()?;
+        let ppth = || edit.links.iter().flat_map(|link| &link.ppth);
+        if undo { apply_ppth(ppth().collect::<Vec<_>>().into_iter().rev(), true)? } else { apply_ppth(ppth(), false)? }
+        if let Err(error) = tx.commit() {
+            let _ = apply_ppth(ppth(), !undo);
+            return Err(error.into());
+        }
         Ok(Changed { rows, usn })
     }
 
@@ -5524,6 +6337,130 @@ impl Writer {
             params![usn, stamp, content],
         )?;
         set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(Changed { rows, usn })
+    }
+
+    /// [`Writer::delete_tracks`], keeping the rows it soft-deleted and each
+    /// affected playlist's numbering, so the removal can be undone. Tracks
+    /// that are not live are left out of the edit.
+    pub fn delete_tracks_with_undo(&mut self, contents: &[String]) -> Result<(Changed, TrackDeletion)> {
+        let conn = self.library.connection();
+        let mut live = Vec::new();
+        let mut memberships = Vec::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for content in contents {
+            let found: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                params![content],
+                |r| r.get(0),
+            )?;
+            if found == 0 || live.contains(content) {
+                continue;
+            }
+            live.push(content.clone());
+            let mut stmt = conn.prepare(
+                "SELECT ID, PlaylistID FROM djmdSongPlaylist WHERE ContentID = ?1 AND rb_local_deleted = 0",
+            )?;
+            let rows = stmt
+                .query_map(params![content], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, playlist) in rows {
+                memberships.push(id);
+                affected.insert(playlist);
+            }
+        }
+        let mut playlists = Vec::new();
+        for playlist in affected {
+            let numbered = numbered_members(conn, &playlist)?;
+            playlists.push((playlist, numbered));
+        }
+        let edit = TrackDeletion { tracks: live.clone(), memberships, playlists };
+        let changed = self.delete_tracks(&live)?;
+        Ok((changed, edit))
+    }
+
+    pub fn undo_track_deletion(&mut self, edit: &TrackDeletion) -> Result<Changed> {
+        self.set_track_deletion(edit, false)
+    }
+
+    pub fn redo_track_deletion(&mut self, edit: &TrackDeletion) -> Result<Changed> {
+        self.set_track_deletion(edit, true)
+    }
+
+    fn set_track_deletion(&mut self, edit: &TrackDeletion, deleted: bool) -> Result<Changed> {
+        if edit.is_empty() {
+            return Err(DbError::WriteRefused("empty track-deletion history".to_owned()));
+        }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Every track must be where the history left it, and every affected
+        // playlist must hold what the history left in it, in that order, or
+        // a membership added or moved since would be lost or numbered twice.
+        for content in &edit.tracks {
+            let state: Option<i64> = tx
+                .query_row("SELECT rb_local_deleted FROM djmdContent WHERE ID = ?1", params![content], |r| r.get(0))
+                .optional()?;
+            if state != Some(i64::from(!deleted)) {
+                return Err(DbError::Conflict("the library's tracks have changed since".to_owned()));
+            }
+        }
+        for (playlist, before) in &edit.playlists {
+            let expected: Vec<&String> = before
+                .iter()
+                .map(|(id, _)| id)
+                .filter(|id| deleted || !edit.memberships.contains(id))
+                .collect();
+            if !live_members(&tx, playlist)?.iter().eq(expected) {
+                return Err(DbError::Conflict("the playlist's tracks have changed since".to_owned()));
+            }
+        }
+        let mut rows = 0;
+        let mut usn = next_usn(&tx)?;
+        let mut next = usn;
+        let take = |next: &mut i64| -> Result<i64> {
+            let used = *next;
+            *next = used.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?;
+            Ok(used)
+        };
+        for membership in &edit.memberships {
+            let used = take(&mut next)?;
+            rows += tx.execute(
+                "UPDATE djmdSongPlaylist SET rb_local_deleted = ?1, rb_local_usn = ?2,
+                    updated_at = ?3 WHERE ID = ?4 AND rb_local_deleted = ?5",
+                params![i64::from(deleted), used, stamp, membership, i64::from(!deleted)],
+            )?;
+        }
+        if deleted {
+            for (playlist, _) in &edit.playlists {
+                renumber_from(&tx, playlist, &stamp, &mut next)?;
+            }
+        } else {
+            for (_, before) in &edit.playlists {
+                for (membership, track_no) in before {
+                    let used = take(&mut next)?;
+                    rows += tx.execute(
+                        "UPDATE djmdSongPlaylist SET TrackNo = ?1, rb_local_usn = ?2, updated_at = ?3
+                         WHERE ID = ?4 AND rb_local_deleted = 0",
+                        params![track_no, used, stamp, membership],
+                    )?;
+                }
+            }
+        }
+        for content in &edit.tracks {
+            let used = take(&mut next)?;
+            rows += tx.execute(
+                "UPDATE djmdContent SET rb_local_deleted = ?1, rb_local_usn = ?2, updated_at = ?3
+                 WHERE ID = ?4 AND rb_local_deleted = ?5",
+                params![i64::from(deleted), used, stamp, content, i64::from(!deleted)],
+            )?;
+        }
+        if next > usn {
+            usn = next - 1;
+            set_counter(&tx, usn)?;
+        }
         tx.commit()?;
         Ok(Changed { rows, usn })
     }
@@ -5712,10 +6649,30 @@ impl Writer {
     /// first: a row that names files that are not there is worse than files
     /// nothing names.
     pub fn set_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>) -> Result<Changed> {
+        self.write_analysis(content, analysis, false)
+    }
+
+    /// Registers freshly authored DAT, EXT and 2EX files after publication.
+    /// Refreshes waveform registration for ordinary local rows only.
+    pub fn set_complete_local_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>) -> Result<Changed> {
+        self.write_analysis(content, analysis, true)
+    }
+
+    fn write_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>, complete: bool) -> Result<Changed> {
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Compatibility schemas without ServiceID cannot classify the row.
+        let local_complete = if complete && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('djmdContent') WHERE name = 'ServiceID' COLLATE NOCASE)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            format!("COALESCE(ServiceID, 0) = 0 AND (COALESCE(ContentLink, 0) & {}) = 0", crate::track_path::CLOUD_SHARED)
+        } else {
+            "0".into()
+        };
         let key_id: Option<String> = match analysis.key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(name) => tx
                 .query_row(
@@ -5727,22 +6684,30 @@ impl Writer {
             None => None,
         };
         let usn = next_usn(&tx)?;
+        // Rekordbox 7.2.19 uses these bits to recognize current analysis:
+        // RowDataTrack::isAnalyzedOldVer at 0x10008a5b0.
         let rows = tx.execute(
-            "UPDATE djmdContent SET
+            &format!("UPDATE djmdContent SET
                 BPM = ?1,
                 KeyID = COALESCE(?2, KeyID),
                 AnalysisDataPath = ?3,
                 Length = COALESCE(?4, Length),
                 Analysed = CASE
                     WHEN (COALESCE(Analysed, 0) & 127) IN (0, 1)
-                    THEN (COALESCE(Analysed, 0) & 128) | ?5
+                    THEN (CASE WHEN {local_complete} THEN COALESCE(Analysed, 0) ELSE COALESCE(Analysed, 0) & 128 END) | ?5
+                    WHEN {local_complete} AND (Analysed & 1) != 0
+                    THEN Analysed | 0x20
                     ELSE Analysed
                 END,
-                ContentLink = COALESCE(ContentLink, ?9),
+                ContentLink = CASE
+                    WHEN {local_complete} THEN COALESCE(ContentLink, ?9) | 0xc0600
+                    WHEN ?10 THEN ContentLink
+                    ELSE COALESCE(ContentLink, ?9)
+                END,
                 AnalysisUpdated = CAST(COALESCE(AnalysisUpdated, '0') AS INTEGER) + 1,
                 rb_local_usn = ?7,
                 updated_at = ?6
-             WHERE ID = ?8 AND rb_local_deleted = 0",
+             WHERE ID = ?8 AND rb_local_deleted = 0"),
             params![
                 i64::from(analysis.bpm_x100),
                 key_id,
@@ -5752,7 +6717,8 @@ impl Writer {
                 stamp,
                 usn,
                 content,
-                CONTENT_LINK_LOCAL
+                CONTENT_LINK_LOCAL,
+                complete,
             ],
         )?;
         set_counter(&tx, usn)?;
@@ -5766,9 +6732,19 @@ impl Writer {
     /// made when the session opened is not enough. The backup is taken once,
     /// before the first write of the session.
     fn prepare(&mut self) -> Result<()> {
+        self.prepare_with(&is_rekordbox_running)
+    }
+
+    /// [`Self::prepare`] with the process scan injectable for tests.
+    ///
+    /// Every transaction scans, immediately before it, whatever the open
+    /// did or however long the writer has been held: nothing is carried
+    /// from the open and there is no time window. `prepare` has never
+    /// honoured unsafe writes and still does not.
+    fn prepare_with(&mut self, running: &dyn Fn() -> bool) -> Result<()> {
         // Only the installed library needs this: rekordbox holds that file's
         // WAL, and nothing else's.
-        if self.library.location().is_real_install && is_rekordbox_running() {
+        if self.library.location().is_real_install && running() {
             return Err(DbError::WriteRefused(
                 "rekordbox is running. Quit it before making changes.".to_owned(),
             ));
@@ -5930,7 +6906,21 @@ impl ImportPath {
     }
 
     fn new(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<Self> {
-        Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))
+        let import_path = Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))?;
+        #[cfg(target_os = "macos")]
+        let import_path = {
+            let mut import_path = import_path;
+            if path.to_str().is_some() {
+                import_path.add_unicode_aliases(mapping, crate::path_map::active(), regular_file_identity);
+            }
+            import_path
+        };
+        Ok(import_path)
+    }
+
+    fn file_name(&self, path: &Path) -> String {
+        let spelling = if cfg!(target_os = "macos") { Path::new(&self.folder) } else { path };
+        spelling.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
     fn from_native(raw: &str, mapping: Option<&crate::DriveMapping>, windows: bool) -> Result<Self> {
@@ -5969,6 +6959,72 @@ impl ImportPath {
         }
         Ok(Self { raw: raw.to_owned(), folder, aliases })
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn add_unicode_aliases(
+        &mut self,
+        mapping: Option<&crate::DriveMapping>,
+        rules: std::sync::Arc<crate::path_map::PathRules>,
+        identity: impl Fn(&Path) -> Option<(u64, u64)>,
+    ) {
+        use unicode_normalization::UnicodeNormalization;
+
+        if self.raw.is_ascii() && self.folder.is_ascii() {
+            return;
+        }
+        // Track reads resolve the reserved cloud namespace after drive
+        // substitution. A local stat cannot verify aliases in that namespace.
+        let resolver = crate::track_path::TrackPaths::new(mapping.cloned(), None, None).with_rules(rules);
+        let working_folder = resolver.stored_to_local(&self.folder);
+        if self.raw.starts_with("/contents_") || working_folder.starts_with("/contents_") {
+            return;
+        }
+        // Consider both namespaces when the current or stored drive prefix
+        // itself contains accents. Only the reader-resolved path can prove
+        // that a database alias addresses the file we are importing.
+        let mut candidates = Vec::new();
+        for path in [&self.raw, &self.folder] {
+            for spelling in [path.nfc().collect::<String>(), path.nfd().collect()] {
+                if spelling == *path {
+                    continue;
+                }
+                if let Some(mapping) = mapping {
+                    candidates.push(mapping.store(&spelling).into_owned());
+                }
+                candidates.push(spelling);
+            }
+        }
+        // [OBS rekordbox 6/7 macOS, APFS] New local rows use NFC for both
+        // stored fields. Keep the selected spelling for exact row matches.
+        let precomposed = self.folder.nfc().collect::<String>();
+        let mut source_identity = None;
+        for alias in candidates {
+            if self.aliases.contains(&alias) {
+                continue;
+            }
+            let local_path = resolver.stored_to_local(&alias);
+            if local_path.starts_with("/contents_") {
+                continue;
+            }
+            let Some(source) = *source_identity.get_or_insert_with(|| identity(Path::new(&self.raw))) else {
+                return;
+            };
+            if identity(Path::new(&local_path)) == Some(source) {
+                if alias == precomposed {
+                    self.folder.clone_from(&alias);
+                }
+                self.aliases.push(alias);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn regular_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    (metadata.is_file() && metadata.ino() != 0).then(|| (metadata.dev(), metadata.ino()))
 }
 
 fn has_drive_root(raw: &str) -> bool {
@@ -6012,9 +7068,7 @@ fn stored_folder(raw: &str, unified: &str, mapping: Option<&crate::DriveMapping>
 }
 
 fn stored_file_path(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<String> {
-    let raw = path.to_string_lossy();
-    let unified = import_path_spelling(&raw, cfg!(windows));
-    stored_folder(&raw, &unified, mapping)
+    Ok(ImportPath::new(path, mapping)?.folder)
 }
 
 fn import_paths(library: &Library, paths: &[PathBuf]) -> Vec<Result<ImportPath>> {
@@ -6030,6 +7084,25 @@ fn merge_import_id(found: &mut Option<String>, next: Option<&String>) -> Result<
         *found = Some(next.clone());
     }
     Ok(())
+}
+
+/// The `MasterDBID` and `DeviceID` an imported row carries: the library's
+/// own pair, as rekordbox writes them.
+///
+/// The id is read as every other consumer reads it ([`crate::export_info::db_id`]),
+/// not as text: an id held as an integer or blob used to fail the text read
+/// and be swallowed, so rows were written with no owner. A library with no id
+/// gives `None`; one whose id is present but damaged refuses the import, so
+/// no row is written with an owner no sync would match (#774).
+fn library_device(conn: &Connection) -> Result<(Option<String>, Option<String>)> {
+    let master_db = match crate::export_info::db_id(conn)? {
+        0 => None,
+        id => Some(id.to_string()),
+    };
+    let device = conn
+        .query_row("SELECT DeviceID FROM djmdProperty LIMIT 1", [], |r| r.get::<_, Option<String>>(0))
+        .unwrap_or(None);
+    Ok((master_db, device))
 }
 
 /// The rows [`Writer::import_files`] makes, inside a transaction the caller
@@ -6049,9 +7122,7 @@ fn insert_files(
         return Ok((Vec::new(), None));
     }
     let today = stamp.get(..10).unwrap_or_default().to_owned();
-    let (master_db, device): (Option<String>, Option<String>) = tx
-        .query_row("SELECT DBID, DeviceID FROM djmdProperty LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap_or((None, None));
+    let (master_db, device) = library_device(tx)?;
 
     // Where the library already holds each path, the lowest id first as
     // `track_id_at` answers it. One pass over the table, kept for the
@@ -6147,7 +7218,7 @@ fn insert_files(
             None => next_usn(tx)?,
             Some(counted) => counted.max(registry_counter(tx)?.saturating_add(1)),
         };
-        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let file_name = stored.file_name(path);
         insert_content(
             tx,
             &NewContent {
@@ -6331,11 +7402,132 @@ struct TaggedCredits {
     remixer: Option<String>,
 }
 
-fn save_embedded_cover(path: &Path, share_root: &Path, rng: &mut Rng) -> Result<Option<String>> {
+fn added_import_id(outcome: &ImportOutcome) -> Option<&str> {
+    match outcome {
+        ImportOutcome::Added(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Artwork for a committed file import, bound to the original library.
+pub struct ImportCoverBatch {
+    file: rbl_core::durable::FileIdentity,
+    master_db: PathBuf,
+    share_root: PathBuf,
+    sources: Vec<ImportCoverSource>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ImportCoverSource {
+    id: String,
+    uuid: String,
+    stored_path: String,
+    path: PathBuf,
+    revision: CoverMediaRevision,
+}
+
+#[derive(PartialEq, Eq)]
+struct CoverMediaRevision {
+    file: rbl_core::durable::FileIdentity,
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+
+impl CoverMediaRevision {
+    fn at(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            file: rbl_core::durable::file_identity(&file)?,
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        Self::at(path).is_ok_and(|observed| observed == *self)
+    }
+}
+
+/// One cover ready for publication through a guarded writer.
+#[derive(Clone, Copy)]
+pub struct PreparedImportCover<'a> {
+    batch: &'a ImportCoverBatch,
+    source: &'a ImportCoverSource,
+    cover: &'a EmbeddedCover,
+}
+
+impl ImportCoverBatch {
+    /// Check that the imported IDs still refer to the selected library.
+    pub fn matches_library(&self, location: &crate::LibraryLocation) -> bool {
+        self.master_db == location.master_db
+            && self.share_root == location.share_root
+            && rbl_core::durable::file_identity_at(&self.master_db).ok() == Some(self.file)
+    }
+
+    /// Prepare one cover at a time outside the caller's edit lock. The
+    /// callback acquires a writer only after image preparation finishes.
+    pub fn finish(&self, mut publish: impl FnMut(PreparedImportCover<'_>) -> Result<bool>) {
+        let mut last_cover = None;
+        for source in &self.sources {
+            if rbl_core::durable::file_identity_at(&self.master_db).ok() != Some(self.file) {
+                break;
+            }
+            if !source.revision.matches(&source.path) {
+                continue;
+            }
+            let result = (|| {
+                let Some(cover) = prepare_embedded_cover(&source.path, &mut last_cover)? else {
+                    return Ok(false);
+                };
+                publish(PreparedImportCover { batch: self, source, cover: &cover })
+            })();
+            if let Err(error) = result {
+                tracing::warn!(content = source.id, %error, "could not import embedded artwork");
+            }
+        }
+    }
+}
+
+// Retain one original for exact comparison. A large cover still imports
+// normally without keeping its original bytes beyond the current track.
+const CACHED_COVER_LIMIT: usize = 4 * 1024 * 1024;
+
+struct EmbeddedCover {
+    original: Vec<u8>,
+    extension: &'static str,
+    thumbnails: ArtworkThumbnails,
+}
+
+impl EmbeddedCover {
+    fn write(&self, share_root: &Path, rng: &mut Rng) -> Result<String> {
+        let uuid = rng.uuid4();
+        let bucket = uuid.get(..3).unwrap_or("000");
+        let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{}", self.extension);
+        let target = rbl_anlz::resolve(share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
+        write_artwork_original(&target, &self.original)?;
+        write_artwork_thumbnails(&target, &self.thumbnails)?;
+        Ok(relative)
+    }
+}
+
+fn save_embedded_cover(
+    path: &Path, share_root: &Path, rng: &mut Rng, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>,
+) -> Result<Option<String>> {
+    prepare_embedded_cover(path, last_cover)?
+        .map(|cover| cover.write(share_root, rng)).transpose()
+}
+
+fn prepare_embedded_cover(
+    path: &Path, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>,
+) -> Result<Option<std::sync::Arc<EmbeddedCover>>> {
     let Some(bytes) = crate::import::read_artwork(path)
         .map_err(|e| DbError::WriteRefused(e.to_string()))? else {
         return Ok(None);
     };
+    if let Some(cover) = last_cover.as_ref().filter(|cover| cover.original == bytes) {
+        return Ok(Some(std::sync::Arc::clone(cover)));
+    }
     let format = image::guess_format(&bytes)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
     let extension = match format {
@@ -6343,15 +7535,14 @@ fn save_embedded_cover(path: &Path, share_root: &Path, rng: &mut Rng) -> Result<
         image::ImageFormat::Png => "png",
         _ => return Ok(None),
     };
-    // Validate before publishing an ImagePath that rekordbox cannot draw.
-    image::load_from_memory(&bytes)
+    // Decode once, before publishing files or a path rekordbox cannot draw.
+    let decoded = image::load_from_memory_with_format(&bytes, format)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
-    let uuid = rng.uuid4();
-    let bucket = uuid.get(..3).unwrap_or("000");
-    let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-    let target = rbl_anlz::resolve(share_root, &relative);
-    write_artwork_sizes(&target, &bytes)?;
-    Ok(Some(relative))
+    let cover = std::sync::Arc::new(EmbeddedCover { extension, thumbnails: encode_artwork_thumbnails(&decoded), original: bytes });
+    if cover.original.len() <= CACHED_COVER_LIMIT {
+        *last_cover = Some(std::sync::Arc::clone(&cover));
+    }
+    Ok(Some(cover))
 }
 
 fn can_reload_tempo(conn: &Connection, content: &str) -> Result<bool> {
@@ -6433,6 +7624,42 @@ fn intern(
     Ok(Some(id))
 }
 
+/// Checks the confirmed playlist rows while the caller's transaction
+/// keeps their contents stable. Unrelated root siblings need not match.
+fn validate_heading_forest(conn: &Connection, roots: &[String], expected: &[String]) -> Result<()> {
+    let expected_set: std::collections::HashSet<_> = expected.iter().cloned().collect();
+    let mut actual = std::collections::HashSet::new();
+    let mut root_set = std::collections::HashSet::new();
+    for root in roots {
+        if !root_set.insert(root) || conn.query_row(
+            "SELECT 1 FROM djmdPlaylist WHERE ID = ?1 AND ParentID = ?2 AND rb_local_deleted = 0",
+            params![root, ROOT], |_| Ok(()),
+        ).optional()?.is_none() {
+            return Err(DbError::Conflict("the confirmed playlists have changed".into()));
+        }
+        let mut frontier = vec![root.clone()];
+        while let Some(id) = frontier.pop() {
+            if !actual.insert(id.clone()) {
+                return Err(DbError::Conflict("the confirmed playlists have changed".into()));
+            }
+            let attribute: i64 = conn.query_row(
+                "SELECT Attribute FROM djmdPlaylist WHERE ID = ?1 AND rb_local_deleted = 0",
+                params![id], |row| row.get(0),
+            )?;
+            if !matches!(attribute, 0 | 1 | 4) {
+                return Err(DbError::WriteRefused("unsupported playlist type in confirmed deletion".into()));
+            }
+            let mut stmt = conn.prepare("SELECT ID FROM djmdPlaylist WHERE ParentID = ?1 AND rb_local_deleted = 0")?;
+            frontier.extend(stmt.query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+    }
+    if expected_set.len() != expected.len() || actual != expected_set {
+        return Err(DbError::Conflict("the confirmed playlists have changed".into()));
+    }
+    Ok(())
+}
+
 /// Soft-deletes a playlist or folder, everything inside it, and every
 /// membership that pointed at it, inside the caller's transaction. The
 /// caller sets the USN counter to [`Changed::usn`] before committing.
@@ -6494,6 +7721,7 @@ fn tombstone_subtree(tx: &Connection, id: &str, stamp: &str) -> Result<(Changed,
     Ok((Changed { rows, usn }, PlaylistDeletion {
         playlist_ids: doomed,
         membership_ids,
+        heading_roots: Vec::new(),
     }))
 }
 
@@ -6791,6 +8019,45 @@ fn write_my_tag_seqs(
     Ok(Changed { rows, usn })
 }
 
+/// Writes `target`'s parents and `Seq` over the rows of `current` (the same
+/// ids, in runs keyed by parent) whose parent or number differs, each with
+/// the next update number.
+fn write_my_tag_move(
+    conn: &Connection,
+    current: &MyTagRuns,
+    target: &MyTagRuns,
+    stamp: &str,
+) -> Result<Changed> {
+    let mut rows = 0;
+    let mut usn = 0;
+    let mut next = None;
+    for (parent, run) in target {
+        for (id, seq) in run {
+            let unchanged = current.iter().any(|(was_parent, was_run)| {
+                was_parent == parent && was_run.iter().any(|(was, old)| was == id && old == seq)
+            });
+            if unchanged {
+                continue;
+            }
+            let this = match next {
+                Some(n) => n,
+                None => next_usn(conn)?,
+            };
+            rows += conn.execute(
+                "UPDATE djmdMyTag SET ParentID = ?1, Seq = ?2, rb_local_usn = ?3, updated_at = ?4
+                 WHERE ID = ?5 AND rb_local_deleted = 0",
+                params![parent, seq, this, stamp, id],
+            )?;
+            usn = this;
+            next = Some(this.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?);
+        }
+    }
+    if rows > 0 {
+        set_counter(conn, usn)?;
+    }
+    Ok(Changed { rows, usn })
+}
+
 /// Whether a playlist or folder exists and is not deleted.
 fn node_exists(conn: &Connection, id: &str) -> Result<bool> {
     let n: i64 = conn.query_row(
@@ -6918,22 +8185,66 @@ fn key_id_for(conn: &Connection, name: &str) -> Result<String> {
 /// still lands as given, with no small sizes: the track has its picture,
 /// the stick gets the big one to scale.
 fn write_artwork_sizes(target: &Path, bytes: &[u8]) -> Result<()> {
+    write_artwork_original(target, bytes)?;
+    if let Ok(decoded) = image::load_from_memory(bytes) {
+        write_artwork_thumbnails(target, &encode_artwork_thumbnails(&decoded))?;
+    }
+    Ok(())
+}
+
+const ARTWORK_SIZES: [(&str, u32); 2] = [("artwork_m.jpg", 240), ("artwork_s.jpg", 80)];
+type ArtworkThumbnails = [Option<Vec<u8>>; ARTWORK_SIZES.len()];
+
+fn write_artwork_original(target: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = target.parent() {
         rbl_core::durable::create_dir_all(dir)?;
     }
     rbl_core::durable::write(target, bytes)?;
-    let Ok(decoded) = image::load_from_memory(bytes) else {
-        return Ok(());
+    Ok(())
+}
+
+fn encode_artwork_thumbnails(decoded: &image::DynamicImage) -> ArtworkThumbnails {
+    let (width, height) = (decoded.width(), decoded.height());
+    let side = width.min(height);
+    let crop;
+    let source = if width == height {
+        decoded
+    } else {
+        crop = decoded.crop_imm((width - side) / 2, (height - side) / 2, side, side);
+        &crop
     };
-    let side = decoded.width().min(decoded.height());
-    let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
-    for (name, size) in [("artwork_m.jpg", 240_u32), ("artwork_s.jpg", 80_u32)] {
-        let small = square.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgb8();
-        let path = target.with_file_name(name);
-        let mut out = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-        if encoder.encode_image(&small).is_ok() {
-            rbl_core::durable::write(&path, &out)?;
+    // Limit overlap to bound the extra scratch space used by the second resize.
+    if (512..=2048).contains(&side)
+        && std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1)
+    {
+        let [(_, medium), (_, small)] = ARTWORK_SIZES;
+        return std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || encode_artwork_thumbnail(source, small));
+            let medium = encode_artwork_thumbnail(source, medium);
+            let small = match worker {
+                Ok(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => encode_artwork_thumbnail(source, small),
+            };
+            [medium, small]
+        });
+    }
+    ARTWORK_SIZES.map(|(_, size)| encode_artwork_thumbnail(source, size))
+}
+
+fn encode_artwork_thumbnail(square: &image::DynamicImage, size: u32) -> Option<Vec<u8>> {
+    let small = square
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .into_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    encoder.encode_image(&small).ok().map(|()| out)
+}
+
+fn write_artwork_thumbnails(target: &Path, thumbnails: &ArtworkThumbnails) -> Result<()> {
+    for ((name, _), bytes) in ARTWORK_SIZES.iter().zip(thumbnails) {
+        if let Some(bytes) = bytes {
+            rbl_core::durable::write(&target.with_file_name(name), bytes)?;
         }
     }
     Ok(())
@@ -6963,8 +8274,12 @@ fn cue_conflict(conn: &Connection, revision: &CueRevision, undo: bool) -> Result
     let live = cue_rows_where(conn, "ContentID = ?1 AND rb_local_deleted = 0", &revision.content)?;
     for (before, after) in &revision.steps {
         let target = if undo { before } else { after };
-        let Some(kind) = target.kind().filter(|kind| *kind > 0 && target.live()) else { continue };
-        let taken = live.iter().any(|row| !named.contains(&row.id.as_str()) && row.kind() == Some(kind));
+        let hot_kind = target.hot_kind();
+        let Some(kind) = hot_kind.map(i64::from).or_else(|| target.kind().filter(|kind| *kind > 0 && target.live())) else { continue };
+        let taken = live.iter().any(|row| !named.contains(&row.id.as_str()) && match hot_kind {
+            Some(hot) => row.hot_kind() == Some(hot),
+            None => row.kind() == Some(kind),
+        });
         if taken {
             return Ok(Some(match HOT_CUE_SLOTS.iter().position(|slot| *slot == kind) {
                 Some(slot) => format!("Hot Cue {} has been set since", char::from(b'A' + u8::try_from(slot).unwrap_or(0))),
@@ -6987,9 +8302,17 @@ fn link_of(conn: &Connection, content: &str) -> Result<Option<[Value; 3]>> {
     .map_err(Into::into)
 }
 
+/// Writes a track's link as rekordbox's `modifyContentFilePath` does
+/// (7.2.19 arm64, `rb_data_status = case when usn != 0 then 257 else 0 end`,
+/// #454): a track the cloud has synced (`usn` set) is marked changed (257),
+/// one never synced stays 0. Undo and Redo write the link the same way, since
+/// each changes the row after its last sync too. `ContentLink` bit `0x80`,
+/// cloud share state and `FileNameL` policy are decided elsewhere.
 fn write_link(conn: &Connection, content: &str, link: &[Value; 3], usn: i64, stamp: &str) -> Result<usize> {
     conn.execute(
-        "UPDATE djmdContent SET FolderPath = ?1, FileNameL = ?2, rb_file_id = ?3, rb_local_usn = ?4, updated_at = ?5
+        "UPDATE djmdContent SET FolderPath = ?1, FileNameL = ?2, rb_file_id = ?3,
+         rb_data_status = CASE WHEN COALESCE(usn, 0) != 0 THEN 257 ELSE 0 END,
+         rb_local_usn = ?4, updated_at = ?5
          WHERE ID = ?6 AND rb_local_deleted = 0",
         params![link[0], link[1], link[2], usn, stamp, content],
     )
@@ -7149,18 +8472,86 @@ fn history_node(
     created: &str,
     stamp: &str,
 ) -> Result<String> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT ID FROM djmdHistory
-             WHERE Name = ?1 AND ParentID = ?2 AND Attribute = ?3 AND rb_local_deleted = 0
-             ORDER BY Seq LIMIT 1",
-            params![name, parent, attribute],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(found) = existing {
+    if let Some(found) = find_history_node(conn, name, parent, attribute, false)? {
         return Ok(found);
     }
+    insert_history_node(conn, name, parent, attribute, id, uuid, created, stamp)
+}
+
+fn usb_history_conflict() -> DbError {
+    DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into())
+}
+
+fn find_usb_history_receipt(
+    conn: &Connection,
+    source_uuid: &str,
+    alternate_uuid: &str,
+) -> Result<Option<(String, bool)>> {
+    let alternate: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE UUID=?1 AND UUID<>?2)",
+        [alternate_uuid, source_uuid], |row| row.get(0),
+    )?;
+    if alternate {
+        return Err(usb_history_conflict());
+    }
+    let mut histories = conn.prepare("SELECT ID, Attribute, rb_local_deleted FROM djmdHistory WHERE UUID=?1")?;
+    let mut rows = histories.query([source_uuid])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    let id = row.get(0)?;
+    let kind: i64 = row.get(1)?;
+    let deleted: i64 = row.get(2)?;
+    if kind != 0 || rows.next()?.is_some() {
+        return Err(usb_history_conflict());
+    }
+    Ok(Some((id, deleted != 0)))
+}
+
+fn insert_usb_history_play(
+    conn: &Connection,
+    session: &str,
+    content: &str,
+    position: i64,
+    ids: (&str, &str),
+    usn: i64,
+    stamp: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO djmdSongHistory
+            (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status,
+             rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)",
+        params![ids.0, session, content, position, ids.1, usn, stamp],
+    )?;
+    Ok(())
+}
+
+fn find_history_node(
+    conn: &Connection,
+    name: &str,
+    parent: &str,
+    attribute: i64,
+    include_deleted: bool,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT ID FROM djmdHistory
+         WHERE Name = ?1 AND ParentID = ?2 AND Attribute = ?3 AND (rb_local_deleted = 0 OR ?4)
+         ORDER BY Seq LIMIT 1",
+        params![name, parent, attribute, include_deleted],
+        |r| r.get(0),
+    ).optional()
+}
+
+#[allow(clippy::too_many_arguments, reason = "the fields of one desktop history node")]
+fn insert_history_node(
+    conn: &Connection,
+    name: &str,
+    parent: &str,
+    attribute: i64,
+    id: &str,
+    uuid: &str,
+    created: &str,
+    stamp: &str,
+) -> Result<String> {
     let seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(Seq), 0) + 1 FROM djmdHistory WHERE ParentID = ?1 AND rb_local_deleted = 0",
         params![parent],
@@ -7311,8 +8702,8 @@ pub fn backups_in(dir: &Path) -> Vec<PathBuf> {
 /// one of this app's backups. The caller reopens every handle it holds:
 /// one on the old inode would answer with the old rows for ever.
 pub fn restore_backup(location: &crate::LibraryLocation, backup: &Path) -> Result<()> {
-    if let Some(reason) = crate::write_refusal_reason(location.is_real_install,
-        crate::test_mode(), is_rekordbox_running()) {
+    if let Some(reason) = crate::write_refusal_reason_lazy(location.is_real_install,
+        crate::test_mode(), is_rekordbox_running) {
         return Err(DbError::WriteRefused(reason.into()));
     }
     let is_ours = backup
@@ -7363,9 +8754,76 @@ fn prune_backups(dir: &Path, keep: usize) {
 }
 
 #[cfg(test)]
+mod analysis_registration_tests {
+    use super::{AnalysisWrite, Writer};
+    use crate::fixture::{self, Shape, track_id};
+    use crate::track_path::CLOUD_SHARED;
+
+    #[test]
+    fn current_analysis_flags_apply_only_to_complete_local_registration() -> Result<(), Box<dyn std::error::Error>> {
+        const OLD_CONTENT_LINK: i64 = 0x0020_0680;
+        const OLD_LOCKED_ANALYSED: i64 = 0xd9;
+        let dir = tempfile::tempdir()?;
+        let location = fixture::build(dir.path(), Shape::default())?;
+        let mut writer = Writer::open(location, dir.path().join("backups"))?;
+        let id = track_id(0);
+        let analysis = AnalysisWrite {
+            bpm_x100: 12_000,
+            key: None,
+            analysis_path: "/PIONEER/USBANLZ/old/ANLZ0000.DAT",
+            length_sec: None,
+        };
+        let flags = |writer: &Writer| -> rusqlite::Result<(i64, Option<i64>)> {
+            writer.library().connection().query_row(
+                "SELECT Analysed, ContentLink FROM djmdContent WHERE ID = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        };
+
+        for (service_id, content_link, complete, expected) in [
+            (0, Some(OLD_CONTENT_LINK), false, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK))),
+            (1, Some(OLD_CONTENT_LINK), true, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK))),
+            (1, None, true, (OLD_LOCKED_ANALYSED, None)),
+            (0, Some(OLD_CONTENT_LINK | CLOUD_SHARED), true, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK | CLOUD_SHARED))),
+            (0, Some(OLD_CONTENT_LINK), true, (0xf9, Some(0x002c_0680))),
+        ] {
+            writer.library().connection().execute(
+                "UPDATE djmdContent SET ServiceID = ?1, Analysed = ?2, ContentLink = ?3 WHERE ID = ?4",
+                (service_id, OLD_LOCKED_ANALYSED, content_link, &id),
+            )?;
+            if complete {
+                writer.set_complete_local_analysis(&id, &analysis)?;
+            } else {
+                writer.set_analysis(&id, &analysis)?;
+            }
+            assert_eq!(flags(&writer)?, expected);
+        }
+
+        writer.library().connection().execute("ALTER TABLE djmdContent DROP COLUMN ServiceID", [])?;
+        writer.library().connection().execute(
+            "UPDATE djmdContent SET Analysed = ?1, ContentLink = NULL WHERE ID = ?2",
+            (OLD_LOCKED_ANALYSED, &id),
+        )?;
+        writer.set_complete_local_analysis(&id, &analysis)?;
+        assert_eq!(flags(&writer)?, (OLD_LOCKED_ANALYSED, None));
+        writer.set_analysis(&id, &analysis)?;
+        assert_eq!(flags(&writer)?, (OLD_LOCKED_ANALYSED, Some(i64::from(super::CONTENT_LINK_LOCAL))));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod import_path_tests {
-    use super::ImportPath;
+    use std::path::{Path, PathBuf};
+
+    use super::{ImportOutcome, ImportPath, Rng, insert_files};
     use crate::DriveMapping;
+    use crate::import::TrackTags;
+    use rusqlite::Connection;
+
+    const NFC: &str = "/fixture/Volé/Français.wav";
+    const NFD: &str = "/fixture/Vole\u{301}/Franc\u{327}ais.wav";
 
     #[test]
     fn native_import_path_spelling_and_inverse_mapping() -> Result<(), Box<dyn std::error::Error>> {
@@ -7388,5 +8846,457 @@ mod import_path_tests {
         let off_volume = ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?;
         assert_eq!(off_volume.aliases, vec![r"X:\off-volume.wav", r"x:\off-volume.wav"]);
         Ok(())
+    }
+
+    #[test]
+    fn verified_unicode_aliases_find_local_rows_in_either_direction() -> Result<(), Box<dyn std::error::Error>> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE djmdContent (ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER DEFAULT 0,
+            ContentLink INTEGER, ServiceID INTEGER)")?;
+
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath, ServiceID) VALUES ('cloud', ?1, 1)", [alternate])?;
+            let mut path = ImportPath::from_native(native, None, false)?;
+            path.add_unicode_aliases(None, std::sync::Arc::default(), |_| Some((7, 8)));
+            assert_eq!(path.raw, native);
+            assert_eq!(path.folder, NFC);
+            assert_eq!(path.existing_id(&conn)?, None);
+
+            conn.execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = 'cloud'", [native])?;
+            assert_eq!(path.existing_id(&conn)?.as_deref(), Some("cloud"));
+            conn.execute("DELETE FROM djmdContent", [])?;
+
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('local', ?1)", [alternate])?;
+            assert_eq!(path.existing_id(&conn)?.as_deref(), Some("local"));
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('other', ?1)", [native])?;
+            assert!(matches!(path.existing_id(&conn), Err(crate::DbError::Conflict(_))));
+            conn.execute("DELETE FROM djmdContent", [])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_import_path_checks_unicode_aliases_against_live_file_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs::File;
+        use std::os::unix::fs::MetadataExt;
+        use unicode_normalization::UnicodeNormalization;
+
+        let temp = tempfile::tempdir()?;
+        let created = temp.path().join("Français.wav");
+        File::create(&created)?;
+        let created_name = created.to_str().ok_or("non-Unicode temporary directory")?;
+        let nfc = PathBuf::from(created_name.nfc().collect::<String>());
+        let nfd = PathBuf::from(created_name.nfd().collect::<String>());
+        let shared_identity = nfc.metadata().ok().zip(nfd.metadata().ok()).is_some_and(|(left, right)| {
+            left.ino() != 0 && left.ino() == right.ino() && left.dev() == right.dev()
+        });
+        eprintln!("macOS temp filesystem resolves NFC and NFD to the same nonzero file identity: {shared_identity}");
+        assert_ne!(nfc, nfd);
+        for (native, alternate) in [(&nfc, &nfd), (&nfd, &nfc)] {
+            let path = ImportPath::new(native, None)?;
+            assert_eq!(path.raw, native.to_string_lossy());
+            assert_eq!(path.folder, if shared_identity { nfc.to_string_lossy() } else { native.to_string_lossy() });
+            assert_eq!(path.aliases.iter().any(|alias| Path::new(alias) == alternate), shared_identity);
+        }
+        assert_eq!(super::regular_file_identity(temp.path()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_aliases_require_matching_volume_and_file_identity() -> Result<(), Box<dyn std::error::Error>> {
+        let mut missing = ImportPath::from_native(NFD, None, false)?;
+        missing.add_unicode_aliases(None, std::sync::Arc::default(), |path| (path == Path::new(NFD)).then_some((7, 8)));
+        assert_eq!(missing.folder, NFD);
+        assert_eq!(missing.aliases, [NFD]);
+
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            let mut distinct = ImportPath::from_native(native, None, false)?;
+            distinct.add_unicode_aliases(None, std::sync::Arc::default(), |path| {
+                if path == Path::new(alternate) { Some((9, 8)) } else { Some((7, 8)) }
+            });
+            assert_eq!(distinct.folder, native);
+            assert_eq!(distinct.aliases, [native]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_drive_alias_is_checked_at_its_reader_resolved_path() -> Result<(), Box<dyn std::error::Error>> {
+        let mapping = DriveMapping::new("/fixture/base/", "/fixture/Vole\u{301}/").ok_or("mapping")?;
+        let base_nfc = "/fixture/base/Français.wav";
+        let resolved = "/fixture/Vole\u{301}/Français.wav";
+
+        let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
+        path.add_unicode_aliases(Some(&mapping), std::sync::Arc::default(), |candidate| {
+            (candidate == Path::new(NFD) || candidate == Path::new(resolved)).then_some((7, 8))
+        });
+        assert_eq!(path.raw, NFD);
+        assert_eq!(path.folder, base_nfc);
+        assert!(path.aliases.iter().any(|alias| alias == base_nfc));
+        assert!(!path.aliases.iter().any(|alias| alias == NFC));
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_storage_keeps_the_original_when_a_rule_redirects_the_precomposed_alias() -> Result<(), Box<dyn std::error::Error>> {
+        let rules = crate::path_map::PathRules::new(&[crate::path_map::PathRule {
+            source: "/fixture/Volé".to_owned(),
+            target: "/different-volume".to_owned(),
+        }])?;
+        let mut path = ImportPath::from_native(NFD, None, false)?;
+        path.add_unicode_aliases(None, std::sync::Arc::new(rules), |candidate| {
+            if candidate == Path::new(NFD) { Some((7, 8)) } else { Some((9, 8)) }
+        });
+        assert_eq!(path.folder, NFD);
+        assert_eq!(path.aliases, [NFD]);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_drive_alias_cannot_match_a_cloud_contents_path() -> Result<(), Box<dyn std::error::Error>> {
+        let mapping = DriveMapping::new("/fixture/Volé/", "/contents_42/").ok_or("mapping")?;
+        let mapped_alias = "/contents_42/Français.wav";
+        assert_eq!(mapping.apply(NFC), mapped_alias);
+        let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
+        path.add_unicode_aliases(Some(&mapping), std::sync::Arc::default(), |candidate| {
+            (candidate == Path::new(NFD) || candidate == Path::new(mapped_alias)).then_some((7, 8))
+        });
+
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE djmdContent (ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER DEFAULT 0,
+            ContentLink INTEGER, ServiceID INTEGER)")?;
+        conn.execute("INSERT INTO djmdContent (ID, FolderPath, ContentLink, ServiceID) VALUES ('alternate', ?1, 0, 0)", [NFC])?;
+        assert_eq!(path.existing_id(&conn)?, None, "the reader resolves the alternate under Dropbox");
+        conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('native', ?1)", [NFD])?;
+        assert_eq!(path.existing_id(&conn)?.as_deref(), Some("native"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_reuses_verified_unicode_aliases_and_stores_the_precomposed_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch(include_str!("master_schema.sql"))?;
+            let stamp = "2026-01-01 00:00:00.000 +00:00";
+            conn.execute("INSERT INTO agentRegistry (registry_id, int_1, created_at, updated_at)
+                VALUES ('localUpdateCount', 1, ?1, ?1)", [stamp])?;
+            let paths = [PathBuf::from(native), PathBuf::from(alternate)];
+            let plans = [native, alternate].map(|spelling| {
+                let mut plan = ImportPath::from_native(spelling, None, false)?;
+                plan.add_unicode_aliases(None, std::sync::Arc::default(), |_| Some((7, 8)));
+                Ok(plan)
+            });
+            let tags = vec![Ok(TrackTags::default()), Ok(TrackTags::default())];
+            let (outcomes, _) = insert_files(&conn, &mut Rng::from_seed(7), &paths, &plans, tags, stamp)?;
+            assert!(matches!(&outcomes[..], [ImportOutcome::Added(added), ImportOutcome::Existing(existing)] if added == existing));
+            let (stored, filename, count): (String, String, u32) = conn.query_row(
+                "SELECT FolderPath, FileNameL, (SELECT count(*) FROM djmdContent) FROM djmdContent", [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(stored, NFC);
+            assert_eq!(Some(filename.as_str()), Path::new(if cfg!(target_os = "macos") { NFC } else { native }).file_name().and_then(|name| name.to_str()));
+            assert_eq!(count, 1);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod embedded_artwork_tests {
+    use super::*;
+    use lofty::{
+        config::WriteOptions, picture::{MimeType, Picture, PictureType},
+        prelude::TagExt, tag::{Tag, TagType},
+    };
+
+    #[test]
+    fn optimized_artwork_encoding_preserves_thumbnail_bytes() {
+        let square_rgb = image::DynamicImage::from(image::RgbImage::from_fn(640, 640, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], (x ^ y).to_le_bytes()[0]])
+        }));
+        let portrait_rgba = image::DynamicImage::from(image::RgbaImage::from_fn(513, 620, |x, y| {
+            image::Rgba([
+                x.to_le_bytes()[0], y.to_le_bytes()[0],
+                (x ^ y).to_le_bytes()[0], x.wrapping_add(y).to_le_bytes()[0],
+            ])
+        }));
+        let landscape = image::DynamicImage::from(image::RgbImage::from_fn(420, 300, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], (x ^ y).to_le_bytes()[0]])
+        }));
+        for input in [square_rgb, portrait_rgba, landscape] {
+            let side = input.width().min(input.height());
+            let center = input.crop_imm((input.width() - side) / 2, (input.height() - side) / 2, side, side);
+            let expected = ARTWORK_SIZES.map(|(_, size)| {
+                let rgb = center.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgb8();
+                let mut bytes = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&rgb).unwrap();
+                Some(bytes)
+            });
+            assert_eq!(encode_artwork_thumbnails(&input), expected);
+        }
+    }
+
+    fn artwork_tracks(dir: &Path) -> (Vec<PathBuf>, [Vec<u8>; 4]) {
+        let mut audio = Vec::new();
+        for _ in 0..40 {
+            let start = audio.len();
+            audio.extend([0xff, 0xfb, 0x90, 0x64]);
+            audio.resize(start + 417, 0);
+        }
+        let cover = |pixel| {
+            let rgb = image::RgbImage::from_pixel(120, 80, image::Rgb(pixel));
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
+            jpeg
+        };
+        let red = cover([220, 20, 10]);
+        let blue = cover([10, 20, 220]);
+        let covers = [&red, &red, &blue, &red];
+        let tracks: Vec<_> = covers.iter().enumerate().map(|(index, bytes)| {
+            let path = dir.join(format!("track-{index}.mp3"));
+            std::fs::write(&path, &audio).unwrap();
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront, Some(MimeType::Jpeg), None, (*bytes).clone(),
+            ));
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+            path
+        }).collect();
+
+        (tracks, [red.clone(), red.clone(), blue, red])
+    }
+
+    #[test]
+    fn repeated_covers_keep_separate_paths_and_the_correct_pixels() {
+        check_imported_covers(false);
+    }
+
+    #[test]
+    fn deferred_covers_keep_separate_paths_and_the_correct_pixels() {
+        check_imported_covers(true);
+    }
+
+    #[test]
+    fn deferred_cover_refuses_changed_rows_and_another_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tracks, _) = artwork_tracks(dir.path());
+        let location = crate::fixture::build(&dir.path().join("library"), crate::fixture::Shape::default()).unwrap();
+        let foreign = crate::fixture::build(&dir.path().join("other"), crate::fixture::Shape::default()).unwrap();
+        let backups = dir.path().join("backups");
+        let mut cache = crate::WriteKeyCache::default();
+        let mut other_cache = crate::WriteKeyCache::default();
+        let mut writer = Writer::open_cached(location, &backups, &mut cache, None).unwrap();
+        writer.disable_automatic_backups();
+        let (outcomes, batch) = writer.import_files_deferring_artwork(&tracks).unwrap();
+        let [ImportOutcome::Added(first), ImportOutcome::Added(second), ImportOutcome::Added(_), ImportOutcome::Added(_)] = outcomes.as_slice() else {
+            panic!("both fixture tracks must be added");
+        };
+        let conn = writer.library().connection();
+        conn.execute("UPDATE djmdContent SET ImagePath = '/manual.jpg' WHERE ID = ?1", [first]).unwrap();
+        conn.execute("UPDATE djmdContent SET UUID = 'replacement' WHERE ID = ?1", [second]).unwrap();
+        let mut other = Writer::open_cached(foreign, &backups, &mut other_cache, None).unwrap();
+        // Keep the same media path, but change the file after the import.
+        let mut changed = std::fs::read(&tracks[3]).unwrap();
+        changed.extend_from_slice(b"changed");
+        std::fs::write(&tracks[3], changed).unwrap();
+        let mut rejected = 0;
+        batch.unwrap().finish(|cover| {
+            let writer = if rejected < 2 { &mut writer } else { &mut other };
+            assert!(!writer.publish_import_cover(cover)?);
+            rejected += 1;
+            Ok(false)
+        });
+        assert_eq!(rejected, 3);
+        let original: Option<String> = writer.library().connection().query_row(
+            "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [first], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(original.as_deref(), Some("/manual.jpg"));
+    }
+
+    fn check_imported_covers(deferred: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tracks, covers) = artwork_tracks(dir.path());
+        let location = crate::fixture::build(&dir.path().join("library"), crate::fixture::Shape::default()).unwrap();
+        let share = location.share_root.clone();
+        let backups = dir.path().join("backups");
+        let mut cache = crate::WriteKeyCache::default();
+        let mut writer = Writer::open_cached(location.clone(), &backups, &mut cache, None).unwrap();
+        writer.disable_automatic_backups();
+        let outcomes = if deferred {
+            let (outcomes, batch) = writer.import_files_deferring_artwork(&tracks).unwrap();
+            drop(writer);
+            let ImportOutcome::Added(first) = &outcomes[0] else {
+                panic!("fixture track was not imported");
+            };
+            // A separate edit can land before the artwork writer opens.
+            {
+                let mut edit = Writer::open_cached(location.clone(), &backups, &mut cache, None).unwrap();
+                edit.disable_automatic_backups();
+                let conn = edit.library().connection();
+                let empty = conn.query_row(
+                    "SELECT COALESCE(ImagePath, '') = '' FROM djmdContent WHERE ID = ?1",
+                    [first], |row| row.get::<_, bool>(0),
+                ).unwrap();
+                assert!(empty);
+                edit.set_rating(first, 3).unwrap();
+            }
+            let mut published = 0;
+            batch.unwrap().finish(|cover| {
+                let mut writer = Writer::open_cached(location.clone(), &backups, &mut cache, None)?;
+                writer.disable_automatic_backups();
+                assert!(writer.publish_import_cover(cover)?);
+                published += 1;
+                Ok(true)
+            });
+            assert_eq!(published, tracks.len());
+            writer = Writer::open_cached(location, &backups, &mut cache, None).unwrap();
+            writer.disable_automatic_backups();
+            let rating = writer.library().connection().query_row(
+                "SELECT Rating FROM djmdContent WHERE ID = ?1", [first], |row| row.get::<_, i64>(0),
+            ).unwrap();
+            assert_eq!(rating, 3);
+            outcomes
+        } else {
+            writer.import_files(&tracks).unwrap()
+        };
+        let mut paths = Vec::new();
+        let mut previews = Vec::new();
+        for (outcome, expected) in outcomes.iter().zip(covers) {
+            let ImportOutcome::Added(id) = outcome else {
+                panic!("fixture track was not imported");
+            };
+            let relative: String = writer.library().connection().query_row(
+                "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [id], |row| row.get(0),
+            ).unwrap();
+            let path = rbl_anlz::resolve(&share, &relative).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            assert!(!paths.contains(&path));
+            let mut bytes = Vec::new();
+            for (name, size) in ARTWORK_SIZES {
+                let jpeg = std::fs::read(path.with_file_name(name)).unwrap();
+                let thumb = image::load_from_memory(&jpeg).unwrap();
+                assert_eq!((thumb.width(), thumb.height()), (size, size));
+                bytes.push(jpeg);
+            }
+            paths.push(path);
+            previews.push(bytes);
+        }
+        assert_eq!(paths.len(), tracks.len());
+        assert_eq!(previews[0], previews[1]);
+        assert_ne!(previews[0], previews[2]);
+        assert_eq!(previews[0], previews[3]);
+        assert!(writer.import_files(&tracks).unwrap().iter().all(|result| matches!(result, ImportOutcome::Existing(_))));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "fixture setup failures identify the failing operation")]
+mod guard_scan_tests {
+    use std::cell::Cell;
+
+    use super::{Library, OpenMode, Writer};
+    use crate::fixture::{self, Shape};
+    use crate::DbError;
+
+    fn location(dir: &std::path::Path, real: bool) -> crate::LibraryLocation {
+        let mut location = fixture::build(dir, Shape::default()).expect("fixture");
+        location.is_real_install = real;
+        location
+    }
+
+    fn refused<T>(result: &Result<T, DbError>) -> bool {
+        matches!(result, Err(DbError::WriteRefused(_)))
+    }
+
+    #[test]
+    fn rekordbox_started_during_slow_pre_write_work_refuses_the_first_prepare() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rekordbox_running = Cell::new(false);
+        let probe = || rekordbox_running.get();
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), false, &probe,
+        ).expect("opens while rekordbox is not running");
+        writer.disable_automatic_backups();
+        // Slow USB / file work between the open and the first write, during
+        // which rekordbox launches.
+        rekordbox_running.set(true);
+        assert!(refused(&writer.prepare_with(&probe)), "the first prepare sees it");
+        // Quitting it again lets the same writer through: nothing is latched.
+        rekordbox_running.set(false);
+        writer.prepare_with(&probe).expect("clear again");
+    }
+
+    #[test]
+    fn every_prepare_scans_on_a_real_install() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let clear = || { scans.set(scans.get() + 1); false };
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), false, &clear,
+        ).expect("open");
+        writer.disable_automatic_backups();
+        assert_eq!(scans.get(), 1, "open scans");
+        for expected in 2..=5 {
+            writer.prepare_with(&clear).expect("transaction");
+            assert_eq!(scans.get(), expected, "each prepare scans");
+        }
+    }
+
+    #[test]
+    fn a_separate_write_entry_scans_for_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let real = location(dir.path(), true);
+        let first = Writer::open_counting(
+            real.clone(), dir.path().join("backups"), false, &|| false,
+        ).expect("open");
+        drop(first);
+        assert!(refused(&Writer::open_counting(
+            real, dir.path().join("backups"), false, &running,
+        )));
+        assert_eq!(scans.get(), 1);
+        // The lazy public guard (restore, grid, link, backup) also scans per call.
+        for expected in 2..=3 {
+            assert!(crate::write_refusal_reason_with_process_check(true, false, false, running).is_some());
+            assert_eq!(scans.get(), expected);
+        }
+    }
+
+    #[test]
+    fn unsafe_writes_open_still_scans_in_prepare() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), true, &running,
+        ).expect("unsafe writes open past a running rekordbox");
+        writer.disable_automatic_backups();
+        assert_eq!(scans.get(), 0);
+        // prepare has never honoured unsafe writes: it still refuses.
+        assert!(refused(&writer.prepare_with(&running)));
+        assert_eq!(scans.get(), 1);
+    }
+
+    #[test]
+    fn fixture_and_test_mode_rules_are_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let mut real = location(dir.path(), false);
+        let mut fixture_writer = Writer::open_counting(
+            real.clone(), dir.path().join("backups"), false, &running,
+        ).expect("a fixture ignores a running rekordbox");
+        fixture_writer.disable_automatic_backups();
+        fixture_writer.prepare_with(&running).expect("fixture prepare");
+        assert_eq!(scans.get(), 0);
+        drop(fixture_writer);
+        real.is_real_install = true;
+        assert!(refused(&Library::open_guarded(
+            real, OpenMode::ReadWrite, None, None, true, false, &running,
+        )));
+        assert_eq!(scans.get(), 0, "test mode refuses without scanning");
     }
 }

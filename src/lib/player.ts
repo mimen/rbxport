@@ -237,34 +237,26 @@ export function detailWaveWindow(
   };
 }
 
-/**
- * Clock correction for an analysis waveform whose first attack includes an
- * encoder's leading samples while the beat grid and decoder do not.
- *
- * Only infer it for the unambiguous start-of-file case: a near-zero first
- * beat and a short run of genuinely silent waveform columns followed by an
- * attack. The column timestamp is its centre, not its left edge. Tracks with
- * an intro before their first beat deliberately return zero.
- */
-export function detailWaveOriginMs(
-  firstBeatMs: number | undefined,
-  bytes: Uint8Array,
-  stride: number,
-): number {
-  if (firstBeatMs === undefined || firstBeatMs < 0 || firstBeatMs > 100 || stride <= 0) return 0;
-  const columns = Math.floor(bytes.length / stride);
-  let first = -1;
-  for (let column = 0; column < Math.min(columns, 16); column += 1) {
-    const at = column * stride;
-    if (bytes.subarray(at, at + stride).some((value) => value !== 0)) {
-      first = column;
-      break;
+/** Timing of the first audible source sample in a 1 ms stereo peak envelope. */
+export function pcmOpeningAttackMs(bytes: Uint8Array): number | null {
+  const peaks = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let at = 0; at + 8 <= bytes.length; at += 8) {
+    for (let sample = at; sample < at + 8; sample += 2) {
+      // Ignore sample-level decoder noise below about -60 dBFS.
+      if (Math.abs(peaks.getInt16(sample, true)) >= 32) return at / 8 + 0.5;
     }
   }
-  if (first <= 0) return 0;
-  const attackMs = (first + 0.5) / DETAIL_WAVE_COLUMNS_PER_SECOND * 1000;
-  const correction = attackMs - firstBeatMs;
-  return correction > 0 && correction <= 50 ? correction : 0;
+  return null;
+}
+
+/** Correct only a short leading delay corroborated by decoded audio. A
+ * detail-tag point covers a whole bin, so clocks within one half-bin and
+ * one half-PCM bucket already agree. The editable beat grid has no role. */
+export function detailWaveOriginMs(tagAttackMs: number, sourceAttackMs: number | null): number {
+  if (sourceAttackMs === null) return 0;
+  const correction = tagAttackMs - sourceAttackMs;
+  const tolerance = 500 / DETAIL_WAVE_COLUMNS_PER_SECOND + 0.5;
+  return correction > tolerance && correction <= 50 ? correction : 0;
 }
 
 /**
@@ -949,7 +941,9 @@ export function waveSlice(
  * The other two count down to the next memory cue at or after the
  * playhead, in bars and beats or in whole beats, the way a CDJ's count-down
  * does; with no cue ahead there is nothing to count, and nothing is shown.
- * Four beats to the bar, which is what the grid gives.
+ * Four beats to the bar, which is what the grid gives. When rekordbox's Set
+ * 1st Bar moved bar 1 (`firstBarMs`), bars count from that beat and the
+ * beats before it count down to it, -2.2 then -2.1 then -1.4 … -1.1, as rekordbox does.
  */
 export function beatCountText(
   seconds: number,
@@ -959,6 +953,8 @@ export function beatCountText(
   memorySeconds: readonly number[],
   /** The same timestamped grid used to draw the beat lines. */
   grid: BeatGrid = NO_BEATS,
+  /** Where bar 1 starts when Set 1st Bar moved it. */
+  firstBarMs: number | null = null,
 ): string {
   if (!Number.isFinite(seconds)) return "";
   if (mode === "position" && grid.times.length > 0) {
@@ -968,7 +964,14 @@ export function beatCountText(
     // nearest beat. The grid may start after zero or change tempo mid-track.
     const index = grid.times[next] === ms ? next : next - 1;
     const firstNumber = grid.numbers[0] || 1;
-    const ordinal = index + firstNumber - 1;
+    const barStart = firstBarMs === null ? -1 : lowerBound(grid.times, firstBarMs);
+    const fromFirstBar = barStart >= 0 && barStart < grid.times.length;
+    const ordinal = fromFirstBar ? index - barStart : index + firstNumber - 1;
+    if (fromFirstBar && ordinal < 0) {
+      // Counting down to bar 1: the beat just before it is -1.1, four before it -1.4.
+      const left = -ordinal - 1;
+      return `-${Math.floor(left / 4) + 1}.${(left % 4) + 1} Bars`;
+    }
     const bar = Math.floor(ordinal / 4);
     const number = index >= 0 ? (grid.numbers[index] || 1) : ((ordinal % 4 + 4) % 4) + 1;
     // The beat just before 1.1 is -1.4; there is no bar zero.

@@ -22,17 +22,22 @@ pub struct SyncPlan {
 }
 
 pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>) -> Result<SyncPlan> {
+    crate::fat_limit::check(destination, tracks, options, &|| false)?;
     let _inspection = incremental::Inspection::new();
     let _lease = rbl_core::durable::read_lease(destination)?;
     if destination.join(crate::PUBLICATION).exists() {
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }
-    let previous = Manifest::load(destination);
+    let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
+    let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
     crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
-        g.request == incremental::request(tracks, playlists, tags, options).unwrap_or_default()
-            && g.databases == signatures && incremental::inputs(tracks).is_ok_and(|inputs| inputs == g.inputs)
+        !g.needs_source_analysis_recovery() && g.databases == signatures
+            && incremental::inputs(tracks).is_ok_and(|inputs| {
+                inputs == g.inputs && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
+                    .is_ok_and(|request| request == g.request)
+            })
             && incremental::receipts_match(destination, g).unwrap_or(false)
     }) && options.settings_files.is_empty()) {
         return Ok(SyncPlan { tracks: tracks.to_vec(), playlists: playlists.to_vec(),
@@ -41,12 +46,18 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
             device_additions: std::collections::BTreeSet::new() });
     }
-    let mut before = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
-        .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?;
-    let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
+    let mut before = if previous.is_none() {
+        Snapshot::read_for_first_sync(destination, db_id)?
+    } else {
+        previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
+            .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?
+    };
+    if let Some(old) = &mut previous {
+        old.verify_legacy_owner(destination, db_id);
+    }
     let playlist_record = crate::reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = crate::reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
-    before.check_baseline_except(previous.as_ref(), db_id, &rewritten)?;
+    before.check_baseline_except_at(previous.as_ref(), db_id, &rewritten, Some(destination))?;
     from_baseline(destination, &before, previous.as_ref(), tracks, playlists, options, playlist_record.as_ref())
 }
 
@@ -60,8 +71,10 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
     crate::r1::protect(destination, previous)?;
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
-    let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, record)?;
-    let estimate = crate::estimate::estimate_inspected(destination, db_id, &tracks, false, options.compatibility, Some(before), options.cache, unit);
+    let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options, record)?;
+    let estimate = crate::estimate::estimate_inspected(
+        destination, db_id, &tracks, false, options.compatibility, previous, Some(before), options.cache, unit,
+    );
     let trusted = incremental::trusted_paths(destination, previous)?;
     let recorded: std::collections::HashMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
     let selected: std::collections::HashSet<_> = tracks.iter().map(|t| crate::track_key(t.id, &t.source_path.to_string_lossy())).collect();
@@ -92,7 +105,9 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
             }
         }
         let unchanged = old.is_some_and(|c| {
-            incremental::analysis_recipe(track, &c.audio).is_ok_and(|r| previous.and_then(|m| m.generation.as_ref()).is_some_and(|g| g.analysis_recipes.get(&key) == Some(&r)))
+            incremental::analysis_recipe(track, &c.audio).is_ok_and(|r| previous.and_then(|m| m.generation.as_ref()).is_some_and(|g| {
+                g.analysis_recipes.get(&key) == Some(&r) && !g.has_source_analysis_warning(track.id)
+            }))
                 && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/'))))
         });
         if !unchanged {
@@ -197,7 +212,7 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         recorded.get(&key).is_some_and(|old| estimate.actions.get(&key).is_some_and(|a| matches!(a, crate::estimate::AudioAction::Copy | crate::estimate::AudioAction::Convert))
             && incremental::revision(&t.source_path).is_ok_and(|r| r.is_some_and(|r| r.size == old.size)))
     });
-    let unknown_size = uncertain_overlap || uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || (options.compatibility.is_some() && tracks.iter().any(|t| t.duration_sec == 0 && !t.device.as_ref().is_some_and(|d| d.preserve)));
+    let unknown_size = uncertain_overlap || uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || estimate.approximate;
     Ok(SyncPlan { tracks, playlists, approximate: true, estimate, database_bytes, asset_bytes, peak_bytes, overlap_bytes,
         net_additional_bytes: i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX }), unknown_size, kept_existing, device_additions })
 }
@@ -275,6 +290,243 @@ mod tests {
         std::fs::write(base.with_extension("2EX"), vec![4_u8; 150_000]).unwrap();
         SourceTrack { id, source_path: source, title: format!("Track {id}"), artist: "Artist".into(), album: "Album".into(),
             duration_sec: 120, sample_rate: 44_100, analysis_source: Some(base), ..Default::default() }
+    }
+
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_owner_preview_uses_a_matching_stock_sync_record_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let source_path = source.path().join("track.mp3");
+        let audio = "/Contents/Artist/Album/track.mp3";
+        let copy = crate::under(root.path(), audio);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&source_path, vec![1_u8; 4096]).unwrap();
+        std::fs::copy(&source_path, &copy).unwrap();
+        let (size, modified) = crate::source_stamp(&std::fs::metadata(&source_path).unwrap());
+        let catalog = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+        builder.add_track(&rbl_onelibrary::build::Track {
+            content_id: 1, title: "Track".into(), path: audio.into(), file_name: "track.mp3".into(),
+            ..Default::default()
+        }).unwrap();
+        builder.add_playlist_node(1, "Set", 0, 1, false).unwrap();
+        builder.add_to_playlist(1, 1, 1).unwrap();
+        builder.finish("Device", "2026-11-30", 124).unwrap();
+        let record = catalog.with_file_name("playlists3Plus.sync");
+        std::fs::write(&record, b"<Sync DBID=\"123\" AutomaticSync=\"0\"><Playlists><NODE Id=\"A\" Dev_ID=\"1\" Attribute=\"0\" CheckType=\"1\"/></Playlists></Sync>").unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "written": "", "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+            "tracks": [{"export_id": 1, "library_id": 42, "source": source_path, "audio": audio,
+                "anlz_dir": "", "analysis": 0, "size": size, "modified": modified, "copy_stamp": crate::copy_stamp(&copy).unwrap()}],
+        })).unwrap();
+        manifest.save(root.path()).unwrap();
+        let receipt = Manifest::path(root.path());
+        let before = [&catalog, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
+        let selected = [SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
+        let tracks = [SourceTrack { id: 42, source_path, title: "Track".into(), ..Default::default() }];
+        let estimate = |db_id| preview(root.path(), &tracks, &selected, &[], &ExportOptions {
+            sync: Some(&crate::SyncSource { db_id, ..Default::default() }), ..Default::default()
+        });
+        let unverified = |error: crate::ExportError| {
+            assert!(matches!(error, crate::ExportError::Conflict(ref message)
+                if message.starts_with("This USB belongs to a different or older unverified master library.")), "{error}");
+        };
+
+        let plan = estimate(123).unwrap();
+        assert_eq!(plan.playlists[0].device_id, 1);
+        assert_eq!((plan.estimate.copy_bytes, plan.estimate.reuse_bytes), (0, size));
+        assert!(!plan.unknown_size);
+        let standalone = crate::estimate::estimate(root.path(), 123, &tracks, false, None);
+        assert_eq!((standalone.copy_bytes, standalone.reuse_bytes), (size, 0));
+        unverified(estimate(456).unwrap_err());
+        assert_eq!([&catalog, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), before);
+
+        let classic_record = catalog.with_file_name("playlists3.sync");
+        std::fs::write(&classic_record, &before[1]).unwrap();
+        assert_eq!(estimate(123).unwrap().estimate.copy_bytes, 0);
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        for conflicting_record in [&classic_record, &record] {
+            let other_owner = b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>";
+            std::fs::write(conflicting_record, other_owner).unwrap();
+            let paths = [&catalog, &classic_record, &record, &receipt, &copy];
+            let after_edit = paths.map(|path| std::fs::read(path).unwrap());
+            unverified(estimate(123).unwrap_err());
+            unverified(estimate(456).unwrap_err());
+            unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap_err());
+            assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), after_edit);
+            std::fs::write(conflicting_record, &before[1]).unwrap();
+        }
+        std::fs::remove_file(&classic_record).unwrap();
+
+        std::fs::remove_file(&record).unwrap();
+        unverified(estimate(123).unwrap_err());
+        assert!(!record.exists());
+        std::fs::write(&record, &before[1]).unwrap();
+        // #842: RBXport exported from 456, then rekordbox synced the USB from 123.
+        Manifest { db_id: 456, ..manifest }.save(root.path()).unwrap();
+        // A receipt naming a third library beside the selected master's proves nothing.
+        std::fs::write(&classic_record, b"<Sync DBID=\"789\" AutomaticSync=\"0\"></Sync>").unwrap();
+        let third = [&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
+        unverified(estimate(123).unwrap_err());
+        unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap_err());
+        assert_eq!([&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), third);
+        // rekordbox replaced only `playlists3.sync` (whether any rekordbox leaves `Plus` alone is
+        // [UNKNOWN]), so the other still holds RBXport's own receipt for 456, the manifest's owner.
+        // Only a sync from 123 can have written the first, so the stick is 123's as it is when both
+        // receipts agree, and a sync writes both receipts again.
+        std::fs::write(&classic_record, &before[1]).unwrap();
+        std::fs::write(&record, b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>").unwrap();
+        let mixed = [&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
+        let plan = estimate(123).unwrap();
+        // fork: estimate-retained. The stick's own catalog track counts as kept, so check #42 alone.
+        assert_eq!(plan.estimate.actions.get("#42"), Some(&crate::estimate::AudioAction::Copy), "the earlier owner's record is not adopted");
+        unverified(estimate(789).unwrap_err());
+        assert_eq!([&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), mixed);
+        // The sync itself, on a copy so the stick the test continues with stays as it is.
+        let twin = tempfile::tempdir().unwrap();
+        copy_tree(root.path(), twin.path());
+        let healed = crate::export_with_options(twin.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap();
+        assert!(healed.verified);
+        assert_eq!(Manifest::load(twin.path()).unwrap().db_id, 123);
+        assert_eq!(crate::sync_record::read_for_owner(twin.path(), 123).unwrap().db_id, 123);
+        assert_eq!(std::fs::read(crate::under(twin.path(), audio)).unwrap(), mixed[4]);
+        std::fs::write(&record, &before[1]).unwrap();
+        let paths = [&catalog, &classic_record, &record, &receipt, &copy];
+        let unchanged = paths.map(|path| std::fs::read(path).unwrap());
+        let foreign = crate::SyncSource { db_id: 789, ..Default::default() };
+        unverified(estimate(789).unwrap_err());
+        unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &ExportOptions {
+            sync: Some(&foreign), ..Default::default()
+        }, &mut |_| {}).unwrap_err());
+        let plan = estimate(123).unwrap();
+        assert_eq!(plan.playlists[0].device_id, 1, "the rekordbox receipt still maps the playlist");
+        assert_eq!(plan.estimate.actions.get("#42"), Some(&crate::estimate::AudioAction::Copy), "the earlier owner's receipt is not adopted"); // fork: estimate-retained
+        assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), unchanged);
+
+        let report = crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap();
+        assert!(report.verified);
+        let owned = Manifest::load(root.path()).unwrap();
+        assert_eq!(owned.db_id, 123);
+        // The device row names no master ID, so the sync keeps it as the device's.
+        let kept: Vec<_> = owned.tracks.iter().map(|track| (track.library_id, track.preserved)).collect();
+        assert_eq!(kept, [(42, Some(false)), (0, Some(true))]);
+        assert!(owned.tracks.iter().any(|track| track.audio == audio), "{kept:?}");
+        assert_eq!(std::fs::read(&copy).unwrap(), unchanged[4]);
+        assert_eq!(crate::sync_record::read_for_owner(root.path(), 123).unwrap().db_id, 123);
+    }
+
+    #[test]
+    fn invalid_entry_timestamps_protect_first_adoption_and_allow_an_owned_empty_retry() {
+        let device = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let track = track(source.path(), 42, 4096);
+        let selected = SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() };
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let invalid = [selected.id].into();
+        let options = ExportOptions { sync: Some(&sync), invalid_playlist_timestamps: Some(&invalid), ..Default::default() };
+        let tracks = &[track];
+        let playlists = std::slice::from_ref(&selected);
+        let preview_device = || preview(device.path(), tracks, playlists, &[], &options);
+        let write_device = || crate::export_with_options(device.path(), tracks, playlists, &[], &options, &mut |_| {});
+
+        assert_eq!(preview_device().unwrap().playlists[0].device_id, 0);
+        let empty = SourcePlaylist { track_indices: vec![], ..selected.clone() };
+        let first = crate::export_with_options(device.path(), &[], &[empty], &[], &options, &mut |_| {}).unwrap();
+        assert!(first.verified);
+        assert!(Manifest::load(device.path()).unwrap().baseline.is_some());
+        assert_ne!(preview_device().unwrap().playlists[0].device_id, 0);
+
+        let foreign = tempfile::tempdir().unwrap();
+        let catalog = foreign.path().join("PIONEER/rekordbox/exportLibrary.db");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+        builder.add_playlist_node(1, "Set", 0, 1, false).unwrap();
+        let audio = "/Contents/Device-only.mp3";
+        let media = crate::under(foreign.path(), audio);
+        std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+        std::fs::write(&media, [1_u8; 128]).unwrap();
+        builder.add_track(&rbl_onelibrary::build::Track {
+            content_id: 1, title: "Device only".into(), path: audio.into(), file_name: "Device-only.mp3".into(),
+            ..Default::default()
+        }).unwrap();
+        builder.add_to_playlist(1, 1, 1).unwrap();
+        builder.finish("Device", "2026-11-30", 124).unwrap();
+        let record = catalog.with_file_name("playlists3Plus.sync");
+        std::fs::write(&record, b"<Sync DBID=\"123\" AutomaticSync=\"0\"><Playlists><NODE Id=\"A\" Dev_ID=\"1\" Attribute=\"0\" CheckType=\"1\" Timestamp=\"1791846371399\"/></Playlists></Sync>").unwrap();
+        let before = [&catalog, &record, &media].map(|path| std::fs::read(path).unwrap());
+        let refused = |error: crate::ExportError| {
+            assert!(matches!(error, crate::ExportError::Conflict(ref message)
+                if message.contains("existing USB copy because the library entry timestamps could not be read")), "{error}");
+        };
+        let check_foreign = || {
+            let receipt = std::fs::read(Manifest::path(foreign.path())).ok();
+            refused(preview(foreign.path(), tracks, playlists, &[], &options).unwrap_err());
+            refused(crate::export_with_options(foreign.path(), tracks, playlists, &[], &options, &mut |_| {}).unwrap_err());
+            assert_eq!([&catalog, &record, &media].map(|path| std::fs::read(path).unwrap()), before);
+            assert_eq!(std::fs::read(Manifest::path(foreign.path())).ok(), receipt);
+        };
+        check_foreign();
+        let legacy: Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "db_id": 123, "written": "",
+            "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+        })).unwrap();
+        legacy.save(foreign.path()).unwrap();
+        check_foreign();
+
+        let report = write_device().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.tracks, 1);
+    }
+
+    #[test]
+    fn cold_pcm_estimate_uses_the_converter_frame_count() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
+        let target = crate::CompatibilityFormat::Wav;
+        let track = SourceTrack { id: 1, source_path: source.clone(), ..Default::default() };
+        let plan = preview(root.path(), &[track], &[], &[], &ExportOptions {
+            compatibility: Some(target), ..Default::default()
+        }).unwrap();
+
+        let written = rbl_audio::compatibility::convert(&source, &root.path().join("output.wav"), target.audio()).unwrap();
+        assert!(!plan.unknown_size);
+        assert_eq!(plan.estimate.copy_bytes, written);
+        assert_eq!(plan.estimate.copy_allocated, allocation(written, allocation_unit(root.path())));
+    }
+
+    #[test]
+    fn cold_aac_conversion_does_not_require_guessed_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-db/tests/fixtures/silent.m4a");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let cache = crate::cache::PreparationCache::new(root.path().join("cache"));
+        let target = crate::CompatibilityFormat::Aiff;
+        let track = SourceTrack { id: 1, source_path: source.clone(), duration_sec: 1, ..Default::default() };
+        let options = ExportOptions { compatibility: Some(target), cache: Some(&cache), ..Default::default() };
+        let estimate = || preview(&destination, std::slice::from_ref(&track), &[], &[], &options).unwrap();
+        let cold = estimate();
+        assert!(cold.unknown_size, "cold AAC metadata cannot provide a hard capacity requirement");
+        let actual = cache.with_converted(&source, rbl_audio::compatibility::inspect(&source).unwrap().target(target.audio()), &mut |_, _| {}, &|| false, |_, size, _| Ok(size)).unwrap();
+        let measured = estimate();
+        assert!(!measured.unknown_size);
+        assert_eq!(measured.estimate.copy_bytes, actual);
+        assert!(cold.peak_bytes > measured.peak_bytes);
     }
 
     #[test]

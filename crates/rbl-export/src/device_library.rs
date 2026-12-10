@@ -58,9 +58,35 @@ impl Format {
 /// The libraries `root` holds, Device Library first, as rekordbox lists them.
 #[must_use]
 pub fn formats(root: &Path) -> Vec<Format> {
-    let Ok(name) = crate::export_root_name(root) else { return Vec::new() };
-    let dir = root.join(name).join("rekordbox");
-    [Format::DeviceLibrary, Format::OneLibrary].into_iter().filter(|f| dir.join(f.file_name()).is_file()).collect()
+    db_dir(root).map_or_else(|_| Vec::new(), |dir| formats_at(&dir))
+}
+
+/// Catalogs shown in the Devices playlist tree.
+pub fn playlist_formats(root: &Path) -> Result<Vec<Format>> {
+    loop {
+        let lease = rbl_core::durable::read_lease(root)?;
+        let selected = playlist_catalog(root)?;
+        let journal = root.join(PUBLICATION);
+        if !plain_path_exists(&journal, true)? {
+            return Ok(formats_at(&selected.dir));
+        }
+        if selected.settings_split || publication_spans_layouts(root, &journal)? {
+            return Err(refused(PENDING_PLAYLIST_PUBLICATION));
+        }
+        if !plain_path_exists(&journal.join("publication.json"), false)? {
+            return Err(refused(PENDING_PLAYLIST_PUBLICATION));
+        }
+        // A target renamed into .previous is invisible until replay. Release
+        // the shared lease before recovery attempts the exclusive lock.
+        drop(lease);
+        crate::recover(root)?;
+    }
+}
+
+const FORMATS: [Format; 2] = [Format::DeviceLibrary, Format::OneLibrary];
+
+fn formats_at(dir: &Path) -> Vec<Format> {
+    FORMATS.into_iter().filter(|f| dir.join(f.file_name()).is_file()).collect()
 }
 
 /// A playlist or folder.
@@ -192,6 +218,82 @@ fn db_dir(root: &Path) -> Result<PathBuf> {
     Ok(root.join(crate::export_root_name(root)?).join("rekordbox"))
 }
 
+#[derive(PartialEq, Eq)]
+struct PlaylistCatalog {
+    dir: PathBuf,
+    settings_split: bool,
+}
+
+// A playlist edit only touches its chosen catalog. A settings file in the
+// other layout still fences settings and sync, which act on a whole root.
+fn playlist_catalog(root: &Path) -> Result<PlaylistCatalog> {
+    let conflict = match db_dir(root) {
+        Ok(dir) => return Ok(PlaylistCatalog { dir, settings_split: false }),
+        Err(conflict) => conflict,
+    };
+    let regular = root.join("PIONEER");
+    let hidden = root.join(".PIONEER");
+    let dir = match (root_markers(&regular, true)?, root_markers(&hidden, true)?) {
+        ((true, _), (false, true)) => regular,
+        ((false, true), (true, _)) => hidden,
+        _ => return Err(conflict),
+    }.join("rekordbox");
+    Ok(PlaylistCatalog { dir, settings_split: true })
+}
+
+/// A retained image can be the only evidence of the catalog's layout while
+/// its live target is missing. Do not let that hide a settings split.
+fn publication_spans_layouts(root: &Path, journal: &Path) -> Result<bool> {
+    let previous = journal.join(".previous");
+    let previous_exists = plain_path_exists(&previous, true)?;
+    let marked = |name| -> Result<bool> {
+        let has_marker = |tree: &Path| root_markers(&tree.join(name), false)
+            .map(|(catalog, settings)| catalog || settings);
+        let live = has_marker(root)?;
+        let staged = has_marker(journal)?;
+        let backup = previous_exists && has_marker(&previous)?;
+        Ok(live || staged || backup)
+    };
+    let regular = marked("PIONEER")?;
+    let hidden = marked(".PIONEER")?;
+    Ok(regular && hidden)
+}
+
+fn root_markers(path: &Path, require_database_for_sidecars: bool) -> Result<(bool, bool)> {
+    if !plain_path_exists(path, true)? {
+        return Ok((false, false));
+    }
+    let settings = plain_path_exists(&path.join("DEVSETTING.DAT"), false)?;
+    let dir = path.join("rekordbox");
+    if !plain_path_exists(&dir, true)? {
+        return Ok((false, settings));
+    }
+    let legacy = plain_path_exists(&dir.join(Format::DeviceLibrary.file_name()), false)?;
+    let one = plain_path_exists(&dir.join(Format::OneLibrary.file_name()), false)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if plain_path_exists(&dir.join(format!("exportLibrary.db{suffix}")), false)?
+            && require_database_for_sidecars && !one
+        {
+            return Err(refused("A OneLibrary sidecar is present without its database."));
+        }
+    }
+    Ok((legacy || one, settings))
+}
+
+fn plain_path_exists(path: &Path, directory: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if (directory && meta.is_dir()) || (!directory && meta.is_file()) => Ok(true),
+        Ok(_) => Err(refused(&format!("Cannot safely select a playlist catalog: {} has an unexpected type.", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The existing catalog backing a Devices playlist view.
+pub fn playlist_catalog_path(root: &Path, format: Format) -> Result<PathBuf> {
+    Ok(playlist_catalog(root)?.dir.join(format.file_name()))
+}
+
 fn missing(format: Format) -> ExportError {
     ExportError::Conflict(format!("This device has no {file}.", file = format.file_name()))
 }
@@ -204,6 +306,24 @@ pub fn read(root: &Path, format: Format) -> Result<Library> {
         if crate::recovery_pending(root) { drop(lease); continue; }
         return read_unlocked(root, format);
     }
+}
+
+/// Reads the catalog for a Devices playlist or All Tracks view.
+pub fn read_playlist(root: &Path, format: Format) -> Result<Library> {
+    let selected = playlist_catalog(root)?;
+    if !selected.settings_split {
+        return read(root, format);
+    }
+    let _lease = rbl_core::durable::read_lease(root)?;
+    match std::fs::symlink_metadata(root.join(PUBLICATION)) {
+        Ok(_) => return Err(refused(PENDING_PLAYLIST_PUBLICATION)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if playlist_catalog(root)? != selected {
+        return Err(refused("The device library changed while it was being opened. Try again."));
+    }
+    read_catalog(&selected.dir.join(format.file_name()), format)
 }
 
 /// Reads a library without recovering an interrupted export. Cue display is
@@ -249,13 +369,16 @@ pub fn color_names_without_recovery(root: &Path, format: Format) -> Result<[Stri
 }
 
 fn read_unlocked(root: &Path, format: Format) -> Result<Library> {
-    let path = db_dir(root)?.join(format.file_name());
+    read_catalog(&db_dir(root)?.join(format.file_name()), format)
+}
+
+fn read_catalog(path: &Path, format: Format) -> Result<Library> {
     if !path.is_file() {
         return Err(missing(format));
     }
     let (nodes, mut tracks) = match format {
-        Format::DeviceLibrary => read_pdb(&std::fs::read(&path)?)?,
-        Format::OneLibrary => read_one(&path)?,
+        Format::DeviceLibrary => read_pdb(&std::fs::read(path)?)?,
+        Format::OneLibrary => read_one(path)?,
     };
     tracks.sort_by_key(|t| t.id);
     Ok(Library { format, nodes: tree_order(nodes), tracks })
@@ -332,7 +455,13 @@ fn read_pdb(bytes: &[u8]) -> Result<(Vec<Node>, Vec<Track>)> {
     Ok((nodes, tracks))
 }
 
+/// A failure reading the device's `exportLibrary.db`; nothing was written.
 fn one_error(e: impl std::fmt::Display) -> ExportError {
+    ExportError::OneLibraryRead(e.to_string())
+}
+
+/// A failure editing the device's `exportLibrary.db`.
+fn one_write_error(e: impl std::fmt::Display) -> ExportError {
     ExportError::OneLibrary(e.to_string())
 }
 
@@ -627,21 +756,46 @@ fn plan(nodes: &[Node], tracks: &BTreeSet<u32>, edit: &Edit) -> Result<(Vec<Node
 /// The same publication journal an export uses, so either one finishes the
 /// other's interrupted write before going on.
 const PUBLICATION: &str = ".rbxport-publication";
+const PENDING_PLAYLIST_PUBLICATION: &str =
+    "Resolve the interrupted USB publication before opening this playlist catalog.";
 
 /// Applies `edit` to one library on the stick at `root` and publishes the
 /// changed database file. The other library, the audio and every other file
 /// are left alone.
 pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
-    crate::recover(root)?;
-    let dir = db_dir(root)?;
+    use rbl_core::durable::{Publication, VolumeIdentity};
+
+    let volume = VolumeIdentity::capture(root)?;
+    let selected = if db_dir(root).is_ok() {
+        crate::recover_bound(root, &volume)?;
+        PlaylistCatalog { dir: db_dir(root)?, settings_split: false }
+    } else {
+        playlist_catalog(root)?
+    };
+    let dir = &selected.dir;
     let path = dir.join(format.file_name());
     if !path.is_file() {
         return Err(missing(format));
     }
-    // Held to the end: no export or other edit of ours starts meanwhile.
-    let publication = rbl_core::durable::Publication::new(root, PUBLICATION)?;
-    let stamp = (file_stamp(&path)?, file_stamp(&dir.join(format!("{}-wal", format.file_name())))?);
-    let current = read_unlocked(root, format)?;
+    // Hold the exclusive volume lease until publication. In a split layout,
+    // leave any pending whole-volume publication for explicit recovery.
+    let publication = if selected.settings_split {
+        Publication::new_checked(root, PUBLICATION, &volume)?
+    } else {
+        Publication::new_bound(root, PUBLICATION, Some(&volume))?
+    };
+    volume.check(root)?;
+    let catalog_changed = || refused("The device library changed while it was being edited. Nothing was changed; try again.");
+    if playlist_catalog(root)? != selected {
+        return Err(catalog_changed());
+    }
+    let directory = VolumeIdentity::capture(dir)?;
+    let catalog = VolumeIdentity::capture(&path)?;
+    let parent = dir.parent().ok_or_else(catalog_changed)?;
+    let root_identity = VolumeIdentity::capture(parent)?;
+    let wal = dir.join(format!("{}-wal", format.file_name()));
+    let stamp = (file_stamp(&path)?, file_stamp(&wal)?);
+    let current = read_catalog(&path, format)?;
     let tracks: BTreeSet<u32> = current.tracks.iter().map(|t| t.id).collect();
     let (after, applied) = plan(&current.nodes, &tracks, edit)?;
     if applied.changed == 0 {
@@ -664,11 +818,10 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
             // The write-ahead log holds committed rows rekordbox has not
             // checkpointed yet; SQLite rebuilds its index from it, so the
             // `-shm` beside it is not copied.
-            let wal = dir.join(format!("{}-wal", format.file_name()));
             if wal.is_file() {
                 std::fs::copy(&wal, staged_dir.join(format!("{}-wal", format.file_name())))?;
             }
-            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after, edit)).map_err(one_error)?;
+            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after, edit)).map_err(one_write_error)?;
             // The rollback journal leaves nothing beside the file; a stale
             // `-wal` or `-shm` on the stick goes with the publication.
             for suffix in ["-wal", "-shm"] {
@@ -684,9 +837,17 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
         }
     };
     // rekordbox, or a player, may have written the file while this staged.
-    if (file_stamp(&path)?, file_stamp(&dir.join(format!("{}-wal", format.file_name())))?) != stamp {
-        return Err(refused("The device library changed while it was being edited. Nothing was changed; try again."));
+    volume.check(root)?;
+    if playlist_catalog(root)? != selected
+        || directory.check(dir).is_err()
+        || root_identity.check(parent).is_err()
+        || catalog.check(&path).is_err()
+        || (file_stamp(&path)?, file_stamp(&wal)?) != stamp
+    {
+        return Err(catalog_changed());
     }
+    // A retained file handle can keep Windows from retiring the backed-up file's journal.
+    drop(catalog);
     publication.commit(&files)?;
     Ok(applied)
 }
@@ -1033,7 +1194,7 @@ fn patch_pdb_tempo(bytes: &[u8], track: u32, bpm_x100: u32) -> Result<Vec<u8>> {
 
 /// Sets one `content` row's tempo in a staged copy of `exportLibrary.db`.
 fn set_one_tempo(path: &Path, track: u32, bpm_x100: u32) -> Result<()> {
-    if rbl_onelibrary::content::set_tempo(path, track, bpm_x100).map_err(one_error)? != 1 {
+    if rbl_onelibrary::content::set_tempo(path, track, bpm_x100).map_err(one_write_error)? != 1 {
         return Err(refused("This device's library could not be changed in place. Nothing was changed."));
     }
     Ok(())

@@ -8,14 +8,14 @@
 import { SearchField } from "@/components/SearchField";
 import { TREE_SEARCH_OPTIONS } from "@/lib/search";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
 import { deviceTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, isHistorySession, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
 import { SourceRail } from "./SourceRail";
@@ -24,14 +24,17 @@ import { usePreferences } from "@/store/usePreferences";
 import type { TreeExpansion } from "@/lib/session";
 import { runCommand } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
-import { publishTreeMenuState } from "@/lib/menuBar";
+import { exportsToFile, publishTreeMenuState } from "@/lib/menuBar";
 import { deviceDropPath } from "@/lib/deviceLibrary";
+import { useTranslation } from "@/i18n";
 
 /**
  * The drag type a playlist or folder carries its id in while it is picked up,
  * so a stick in either browser's tree can tell it from tracks and take it.
  */
-const TREE_NODE_DRAG = "application/x-rbx-tree-node";
+export const TREE_NODE_DRAG = "application/x-rbx-tree-node";
+
+type MoveEdge = "above" | "below" | "into";
 
 /**
  * The name, while it is being typed over.
@@ -85,6 +88,7 @@ const Row = memo(function Row({
   renaming, onRename, onRenameEnd, onRenameStart, doubleClickToEdit,
   movable, moveEdge, onMoveStart, onMoveOver, onMoveDrop, onMoveEnd,
   onEjectDevice, ejecting, deviceBusy, tracksToDevice, onDropTracksOnDevice, playlistToDevice, onDropNodeOnDevice,
+  libraryError,
 }: {
   node: TreeNode;
   selected: boolean;
@@ -100,10 +104,10 @@ const Row = memo(function Row({
    * How this row would take the drop: a line above or below it for a place
    * among its siblings, `into` for a folder that would swallow it.
    */
-  moveEdge: "above" | "below" | "into" | null;
+  moveEdge: MoveEdge | null;
   onMoveStart: ((node: TreeNode) => void) | undefined;
-  onMoveOver: ((node: TreeNode, edge: "above" | "below" | "into") => void) | undefined;
-  onMoveDrop: (() => void) | undefined;
+  onMoveOver: ((node: TreeNode, edge: MoveEdge) => boolean) | undefined;
+  onMoveDrop: ((node: TreeNode, edge: MoveEdge) => boolean) | undefined;
   onMoveEnd: (() => void) | undefined;
   /** The playlist's track count, when Preferences asks for it on the tree. */
   count: number | undefined;
@@ -134,6 +138,7 @@ const Row = memo(function Row({
   /** The stick a playlist or folder dropped here would be exported to. */
   playlistToDevice: string | null;
   onDropNodeOnDevice: ((nodeId: string, path: string) => void) | undefined;
+  libraryError: string | undefined;
 }) {
   // A history node is a session, or the year or month one is filed under —
   // one kind, told apart by whether anything sits beneath it. A month whose
@@ -171,6 +176,13 @@ const Row = memo(function Row({
   /** A playlist or folder from either tree is in hand, and this stick takes it. */
   const takesNode = (e: React.DragEvent<HTMLDivElement>) =>
     playlistToDevice !== null && e.dataTransfer.types.includes(TREE_NODE_DRAG);
+  const moveEdgeAt = (e: React.DragEvent<HTMLDivElement>): MoveEdge => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const y = e.clientY - box.top;
+    // A folder's middle swallows the node; its edges place it alongside.
+    if (node.kind === "folder" && y > box.height / 3 && y < box.height * 2 / 3) return "into";
+    return y > box.height / 2 ? "below" : "above";
+  };
   const takeDrag = (e: React.DragEvent<HTMLDivElement>) => {
     // A stick exports what is dropped on it, as rekordbox's Devices tree
     // does; checked first, since a playlist picked up in this same tree is
@@ -184,18 +196,10 @@ const Row = memo(function Row({
     // A node being moved takes precedence: the same row is both a place to
     // put tracks and a place in the tree, and only one of those is in hand.
     if (onMoveOver) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "move";
-      const box = e.currentTarget.getBoundingClientRect();
-      const third = box.height / 3;
-      // A folder's middle swallows the node; its edges place it alongside.
-      const edge =
-        node.kind === "folder" && e.clientY > box.top + third && e.clientY < box.bottom - third
-          ? "into"
-          : e.clientY > box.top + box.height / 2
-            ? "below"
-            : "above";
-      onMoveOver(node, edge);
+      if (onMoveOver(node, moveEdgeAt(e))) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+      }
       return;
     }
     // A file drag from outside the app: `dataTransfer.files` is empty
@@ -214,7 +218,7 @@ const Row = memo(function Row({
     e.dataTransfer.dropEffect = "copy";
     setOver(true);
   };
-  return (
+  const item = (
     <div
       className={styles.node}
       data-selected={selected || undefined}
@@ -267,8 +271,7 @@ const Row = memo(function Row({
           return;
         }
         if (onMoveDrop) {
-          e.preventDefault();
-          onMoveDrop();
+          if (onMoveDrop(node, moveEdgeAt(e))) e.preventDefault();
           return;
         }
         if (!droppable && !deviceDroppable && fileDroppable && e.dataTransfer.files.length > 0) {
@@ -366,6 +369,16 @@ const Row = memo(function Row({
       ) : null}
     </div>
   );
+  return (
+    <>
+      {item}
+      {libraryError === undefined ? null : (
+        <p className={styles.libraryError} role="alert" style={{ paddingLeft: `${34 + node.depth * 20}px` }}>
+          {libraryError}
+        </p>
+      )}
+    </>
+  );
 });
 
 /** The tree kinds a right-click opens a menu over. */
@@ -383,6 +396,8 @@ const TREE_ROW_H = 25;
 
 export interface TreeViewProps {
   nodes: readonly TreeNode[];
+  /** Failures to read the current device library, keyed by device tree node ID. */
+  deviceLibraryErrors?: ReadonlyMap<string, string>;
   selectedId: string | null;
   /** The main browser's tree or the sub-browser's: whose commands it registers. */
   side?: "main" | "sub";
@@ -396,8 +411,8 @@ export interface TreeViewProps {
   /** Import an Explorer folder as a named playlist under Playlists. */
   onImportFolderPlaylist?: (node: TreeNode) => void;
   /** Create, delete and rename, which the shell owns because they write. */
-  onCreatePlaylist?: (parent: TreeNode) => void;
-  onCreateFolder?: (parent: TreeNode) => void;
+  onCreatePlaylist?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
+  onCreateFolder?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
   onDeleteNode?: (node: TreeNode) => void;
   onRenameNode?: (node: TreeNode, name: string) => void;
   /**
@@ -436,7 +451,7 @@ export interface TreeViewProps {
    * A lazy node was opened: read what is under it. The Explorer's folders,
    * whose children are not known until somebody looks.
    */
-  onExpand?: (node: TreeNode) => void;
+  onExpand?: (node: TreeNode, openedByUser?: boolean) => void;
   /** Main-tree folder choices restored from the previous app session. */
   initialExpansion?: TreeExpansion;
   /** Keeps main-tree folder choices current for the next app session. */
@@ -444,7 +459,7 @@ export interface TreeViewProps {
   /** Opens the Sync Manager from the foot of the rail. */
   onOpenSync?: () => void;
   /** Create New Intelligent Playlist under the node, and Edit the Intelligent Playlist. */
-  onCreateSmartPlaylist?: (parent: TreeNode) => void;
+  onCreateSmartPlaylist?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
   onEditSmartPlaylist?: (node: TreeNode) => void;
   /** Add Artwork on a playlist or folder. */
   onAddArtwork?: (node: TreeNode) => void;
@@ -454,12 +469,6 @@ export interface TreeViewProps {
    * results, which rekordbox refuses.
    */
   onSortItems?: (folder: TreeNode, searching?: boolean) => void;
-  /**
-   * Whether the tree's search field holds a query, each time that changes:
-   * Sort Items started from a key or the menu bar refuses over a searched
-   * tree as the menu's does.
-   */
-  onSearchingChange?: (searching: boolean) => void;
   /** Add To Shortcut: the rail takes the node as a button of its own. */
   onAddToShortcut?: (node: TreeNode) => void;
   /** The rail's shortcut buttons, what opens one, and what deletes one. */
@@ -488,18 +497,18 @@ export const TreeView = memo(function TreeView({
   onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
-  onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
+  onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
-  onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport,
+  onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport, deviceLibraryErrors,
 }: TreeViewProps) {
+  const t = useTranslation();
   const { advanced: { doubleClickToEdit }, view } = usePreferences();
   // Browse › FontSize and Line Space apply to the tree as they do the list.
   const listVars = browseListVars(view, TREE_ROW_H);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<TreeSearchScope>("all");
   const searched = query.trim() !== "";
-  useEffect(() => onSearchingChange?.(searched), [searched, onSearchingChange]);
   /** The tree menu: where it is, and which node it was opened on. */
   const [menu, setMenu] = useState<{ x: number; y: number; node: TreeNode } | null>(null);
 
@@ -507,15 +516,69 @@ export const TreeView = memo(function TreeView({
   // node: the native menu's items run these, and the tree menu runs the same
   // handlers on the node it was opened on.
   const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedId) ?? null, [nodes, selectedId]);
+  // Selection belongs to this pane's request. Later input/navigation or a
+  // closed/reopened sub-browser must not be displaced by a delayed create.
+  const [creationOwner] = useState(() => ({ live: false, version: 0 }));
+  useLayoutEffect(() => {
+    creationOwner.live = true;
+    // Typing and clicking in the intelligent playlist dialog is the command
+    // being answered, not the user moving on.
+    const retire = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest("[data-smart-editor]")) return;
+      creationOwner.version++;
+    };
+    window.addEventListener("mousedown", retire, true);
+    window.addEventListener("keydown", retire, true);
+    return () => {
+      creationOwner.live = false;
+      creationOwner.version++;
+      window.removeEventListener("mousedown", retire, true);
+      window.removeEventListener("keydown", retire, true);
+    };
+  }, [creationOwner]);
+  useLayoutEffect(() => { creationOwner.version++; }, [creationOwner, selectedId, query, scope]);
+  // A made playlist or folder is selected and its name opened for typing, as
+  // rekordbox's `treeMessageAddItem` does [OBS static, 7.2.19 arm64: selects
+  // the new item, then the inline name editor; live behavior not observed].
+  // The rename commits through the ordinary rename, and only if the name changed.
+  const beginRenameRef = useRef<(node: TreeNode) => void>(() => {});
+  // An intelligent playlist is named in its own dialog, so it is selected and
+  // nothing more [OBS static: `CriteriaCallback::willHideWindow` @0x101588b54
+  // calls `TreeViewer::setSelectItem` @0x10155d2b4, no edit, no focus grab].
+  const createdBy = (create: ((node: TreeNode, onCreated?: (created: TreeNode) => void) => void) | undefined, rename = true) =>
+    (node: TreeNode) => {
+      if (!create) return;
+      const version = ++creationOwner.version;
+      create(node, (made) => {
+        if (!creationOwner.live || creationOwner.version !== version) return;
+        onSelect(made);
+        if (rename) beginRenameRef.current(made);
+      });
+    };
+  const createPlaylist = createdBy(onCreatePlaylist);
+  const createFolder = createdBy(onCreateFolder);
+  const createSmartPlaylist = createdBy(onCreateSmartPlaylist, false);
   const onSelected = (run: ((node: TreeNode) => void) | undefined) => () => {
     if (!run || selectedNode === null) return false;
     run(selectedNode);
     return true;
   };
+  const onFileExport = onExportFile && ((format: "m3u8" | "txt") => {
+    if (selectedNode === null || !exportsToFile(selectedNode.kind)) return false;
+    onExportFile(selectedNode, format);
+    return true;
+  });
   useCommands({
+    // Menu and key dispatch follow the focused tree or its paired list.
+    // Keep search ownership here even when its results are no longer focused.
+    sortItems: () => {
+      if (!onSortItems || (selectedNode?.kind !== "folder" && selectedNode?.kind !== "collection")) return false;
+      onSortItems(selectedNode, searched);
+      return true;
+    },
     exportPlaylist: ({ target, subject }) => {
       const node = subject === undefined ? selectedNode : nodes.find(item => item.id === subject);
-      if (!target || !onExport || !node || !["playlist", "smartPlaylist", "folder"].includes(node.kind) || !exportDevices?.some(item => item.id === target)) return false;
+      if (!target || !onExport || !node || !(["playlist", "smartPlaylist", "folder", "collection"].includes(node.kind) || isHistorySession(nodes, node)) || (node.kind === "collection" && childrenOf(nodes, TREE_ROOT).length === 0) || !exportDevices?.some(item => item.id === target)) return false;
       onExport(node, target);
       return true;
     },
@@ -525,18 +588,19 @@ export const TreeView = memo(function TreeView({
       onDeviceImport(node);
       return true;
     },
-    createPlaylist: onSelected(onCreatePlaylist),
-    createIntelligentPlaylist: onSelected(onCreateSmartPlaylist),
-    createFolder: onSelected(onCreateFolder),
+    createPlaylist: onSelected(onCreatePlaylist && createPlaylist),
+    createIntelligentPlaylist: onSelected(onCreateSmartPlaylist && createSmartPlaylist),
+    createFolder: onSelected(onCreateFolder && createFolder),
     deletePlaylist: onSelected(onDeleteNode),
-    exportPlaylistTxt: onSelected(onExportFile && ((node) => onExportFile(node, "txt"))),
-    exportPlaylistM3u8: onSelected(onExportFile && ((node) => onExportFile(node, "m3u8"))),
+    exportPlaylistTxt: () => onFileExport?.("txt") ?? false,
+    exportPlaylistM3u8: () => onFileExport?.("m3u8") ?? false,
   }, side);
   useEffect(() => {
     const parent = selectedNode?.kind === "collection" ? TREE_ROOT : selectedNode?.id;
     publishTreeMenuState(side, {
       kind: selectedNode?.kind ?? null,
       hasChildren: parent !== undefined && childrenOf(nodes, parent).length > 0,
+      historySession: selectedNode !== null && isHistorySession(nodes, selectedNode),
       devices: exportDevices, busy: deviceBusy,
     });
   }, [side, selectedNode, nodes, exportDevices, deviceBusy]);
@@ -555,6 +619,7 @@ export const TreeView = memo(function TreeView({
       setRenamingId(node.id);
     }
   }, [readOnly, onRenameNode, deviceBusy, onDeviceRename]);
+  beginRenameRef.current = beginRename;
   const renameNode = useCallback((node: TreeNode, name: string) => {
     if (node.kind === "devicePlaylist" || node.kind === "deviceFolder") onDeviceRename?.(node, name);
     else onRenameNode?.(node, name);
@@ -567,12 +632,28 @@ export const TreeView = memo(function TreeView({
   /** The node in hand while it is being dragged somewhere else in the tree. */
   const [moving, setMoving] = useState<TreeNode | null>(null);
   const [moveTo, setMoveTo] = useState<
-    { node: TreeNode; edge: "above" | "below" | "into" } | null
+    { node: TreeNode; edge: MoveEdge } | null
   >(null);
   const endMove = useCallback(() => {
     setMoving(null);
     setMoveTo(null);
   }, []);
+
+  // The row that started a node drag can go away mid-drag, and then its
+  // `dragend` never arrives: the stale move would take the next drop, so a
+  // track drag that begins (or any drag that ends) puts the node down.
+  useEffect(() => {
+    if (dragging) endMove();
+  }, [dragging, endMove]);
+  useEffect(() => {
+    if (!moving) return;
+    window.addEventListener("dragend", endMove);
+    window.addEventListener("drop", endMove);
+    return () => {
+      window.removeEventListener("dragend", endMove);
+      window.removeEventListener("drop", endMove);
+    };
+  }, [moving, endMove]);
 
   /** Everything the node in hand would take with it, which it cannot land in. */
   const carriedIds = useMemo(
@@ -580,34 +661,38 @@ export const TreeView = memo(function TreeView({
     [moving, nodes],
   );
 
+  const canMoveTo = useCallback((node: TreeNode) => carriedIds !== null && !carriedIds.has(node.id)
+    && (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder"), [carriedIds]);
+
   const onMoveOver = useCallback(
-    (node: TreeNode, edge: "above" | "below" | "into") => {
-      // Its own subtree is not a destination, and neither is anything that is
-      // not part of the playlists.
-      if (carriedIds?.has(node.id) === true) return;
-      if (node.kind !== "playlist" && node.kind !== "smartPlaylist" && node.kind !== "folder") return;
+    (node: TreeNode, edge: MoveEdge) => {
+      if (!canMoveTo(node)) {
+        setMoveTo(null);
+        return false;
+      }
       setMoveTo((at) => (at?.node.id === node.id && at.edge === edge ? at : { node, edge }));
+      return true;
     },
-    [carriedIds],
+    [canMoveTo],
   );
 
-  const onMoveDrop = useCallback(() => {
+  const onMoveDrop = useCallback((target: TreeNode, edge: MoveEdge) => {
     const node = moving;
-    const target = moveTo;
     endMove();
-    if (!onMoveNode || !node || !target) return;
-    if (target.edge === "into") {
+    if (!onMoveNode || !node || !canMoveTo(target)) return false;
+    if (edge === "into") {
       // A folder's middle says "in here", not where in here, so it appends.
-      onMoveNode(node, target.node.id, childrenOf(nodes, target.node.id).length);
-      return;
+      onMoveNode(node, target.id, childrenOf(nodes, target.id).length);
+      return true;
     }
-    const parent = containerOf(nodes, target.node);
+    const parent = containerOf(nodes, target);
     // Counted with the node lifted out, which is how the backend reads it.
     const siblings = childrenOf(nodes, parent).filter((n) => n.id !== node.id);
-    const at = siblings.findIndex((n) => n.id === target.node.id);
-    if (at < 0) return;
-    onMoveNode(node, parent, target.edge === "below" ? at + 1 : at);
-  }, [moving, moveTo, endMove, onMoveNode, nodes]);
+    const at = siblings.findIndex((n) => n.id === target.id);
+    if (at < 0) return false;
+    onMoveNode(node, parent, edge === "below" ? at + 1 : at);
+    return true;
+  }, [moving, canMoveTo, endMove, onMoveNode, nodes]);
 
   // A playlist or folder dropped on a stick: Export Playlist / Export Folder
   // to it. Found by id in this tree's nodes, which hold the playlists
@@ -677,7 +762,7 @@ export const TreeView = memo(function TreeView({
       });
       // Opening a lazy node is the moment to read what is under it. Told on
       // every open, and the owner ignores what it already holds.
-      if (node.lazy === true && wasCollapsed) onExpand?.(node);
+      if (node.lazy === true && wasCollapsed) onExpand?.(node, true);
     },
     [collapsed, onExpand],
   );
@@ -733,8 +818,9 @@ export const TreeView = memo(function TreeView({
       <SearchField className={styles.search} value={query} onChange={setQuery} scope={scope} onScopeChange={setScope}
         options={TREE_SEARCH_OPTIONS} menuWidth={154} label="Search library tree" scopeLabel="Tree search scope" />
       <div className={styles.nodes} role="tree" ref={list} style={listVars}>
-        {visible.map((node) => (
-          <Row
+        {visible.map((node) => {
+          const libraryError = expansion.expanded.has(node.id) ? deviceLibraryErrors?.get(node.id) : undefined;
+          return <Row
             key={node.id}
             node={node}
             selected={node.id === selectedId}
@@ -773,8 +859,9 @@ export const TreeView = memo(function TreeView({
             onDropTracksOnDevice={onDropTracksOnDevice}
             playlistToDevice={!deviceBusy && onExport ? deviceDropPath(node, "playlist") : null}
             onDropNodeOnDevice={exportDropped}
-          />
-        ))}
+            libraryError={libraryError === undefined ? undefined : t(libraryError)}
+          />;
+        })}
         {visible.length === 0 ? (
           <p className={styles.emptyNote}>Nothing here yet.</p>
         ) : null}
@@ -834,13 +921,13 @@ export const TreeView = memo(function TreeView({
                 if (!readOnly && menu.node.kind === "directory") onImportFolderPlaylist?.(menu.node);
                 break;
               case "createPlaylist":
-                onCreatePlaylist?.(menu.node);
+                createPlaylist(menu.node);
                 break;
               case "createFolder":
-                onCreateFolder?.(menu.node);
+                createFolder(menu.node);
                 break;
               case "createSmartPlaylist":
-                onCreateSmartPlaylist?.(menu.node);
+                createSmartPlaylist(menu.node);
                 break;
               case "editSmartPlaylist":
                 onEditSmartPlaylist?.(menu.node);
