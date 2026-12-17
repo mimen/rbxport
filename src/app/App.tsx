@@ -96,7 +96,7 @@ import { MixerStrip } from "@/views/player/MixerStrip";
 import { DualZoom } from "@/views/player/DualDeck";
 import type { PreferencesTarget } from "@/views/settings/Preferences";
 import { PreferencesProvider, usePreferencesStore } from "@/store/usePreferences";
-import type { PreferencePane } from "@/lib/preferences";
+import { storedPreferences, type PreferencePane } from "@/lib/preferences";
 import { answer, deckNumber, setPlaying, whenLoaded, withSetting, type ScriptHandler } from "@/lib/scripting";
 import { continuesFrom, playedToEnd, skipRowIndex, type ListPosition } from "@/lib/continuousPlay";
 import { useAnalysis } from "@/store/useAnalysis";
@@ -108,6 +108,7 @@ import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter";
 import type { AnalysisResult, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
+import { RelocateWindow, type Search } from "@/views/library/RelocateProgress";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTooltip } from "@/store/usePreferences";
 import { useTranslation } from "@/i18n";
@@ -2248,8 +2249,8 @@ function AppBody() {
   );
 
   // A missing track's menu [OBS rekordbox 7.2.14, issue #201]. Auto
-  // Relocate searches the stored Auto Relocate Search Folders (not shown in
-  // Preferences; Music, Movies and Desktop by default) for each selected
+  // Relocate searches the enabled folders in Preferences (Music, Movies
+  // and Desktop by default) for each selected
   // track's file name; Relocate asks for each selected track's file
   // in turn, as rekordbox's `relocateSelectedFiles` does (src/lib/relocate.ts).
   const relocateSearch = useMemo((): RelocateSearch => ({
@@ -2261,37 +2262,52 @@ function AppBody() {
     advancedPrefs.relocateUserFolders, advancedPrefs.relocateFolders, advancedPrefs.relocateMusic,
     advancedPrefs.relocateVideo, advancedPrefs.relocateDesktop,
   ]);
+  // A picker or a queued search can outlive the setting it started with.
+  // Check storage too, in case the other window's change event is pending.
+  const requireRepairWritable = useEventCallback(() => {
+    const locked = advancedPrefs.protectLibrary || storedPreferences()?.advanced.protectLibrary === true;
+    if (readOnly || locked) throw new Error(t(refusal(locked)));
+  });
   // [OBS rekordbox 7.2.19 static] rekordbox runs the search under a
   // "Searching..." progress window (`UpdateMissingFiles`, a
   // `ThreadWithProgressWindow` built @0x1012a760c, run from
-  // `relocateSelectedFiles` @0x1012a6bd0). Here it is a status-bar job of
-  // that name, so a long search is seen to be running (#286). It is one
-  // backend call, so it has no Stop.
+  // `relocateSelectedFiles` @0x1012a6bd0). Hold analysis until the
+  // command has saved all accepted matches, including on cancellation.
+  const searchWindow = useRef<Search>(null);
   const searching = useCallback(
-    <T,>(work: () => Promise<T>): Promise<T> =>
-      jobs.perform({ label: t("Searching..."), holdsAnalysis: true }, () => work()),
-    [jobs, t],
-  );
-  const autoRelocate = useCallback(
-    (ids: readonly string[]) => {
-      if (ids.length === 0) return;
-      write(async (b) => {
-        const done = await searching(() => b.autoRelocate(relocateSearch, [...ids]));
-        return autoRelocated(done, b, t);
-      });
+    <T,>(work: () => Promise<T>): Promise<T> => {
+      const start = () => {
+        requireRepairWritable();
+        return work();
+      };
+      return jobs.perform({ label: t("Searching..."), holdsAnalysis: true }, () => searchWindow.current?.(start) ?? start());
     },
-    [write, searching, relocateSearch, t],
+    [jobs, t, requireRepairWritable],
   );
-  const relocate = useCallback(
-    (ids: readonly string[]) => {
-      if (ids.length === 0) return;
-      write(async (b) => {
-        await relocateTracks(missingAmong(ids, (page) => b.relocationTargets(page)), relocateSteps(b, t));
+  const repairingFromBrowser = useRef(false);
+  const browserRelocation = useCallback(
+    (ids: readonly string[], automatic: boolean) => {
+      if (ids.length === 0 || repairingFromBrowser.current) return;
+      const context = playlistTree.context;
+      if (context === null) return refuse(t("The library changed. Try this edit again."));
+      const tracks = [...ids];
+      repairingFromBrowser.current = true;
+      void writeNow(async (b) => {
+        requireRepairWritable();
+        const snapshot = await b.beginBrowserRelocation(tracks, context);
+        if (automatic) {
+          const done = await searching(() => b.autoRelocate(relocateSearch, tracks, snapshot));
+          return autoRelocated(done, b, t);
+        }
+        await relocateTracks(missingAmong(tracks, page => b.relocationTargets(page, snapshot)),
+          relocateSteps(b, t, searching, snapshot, requireRepairWritable));
         return "";
-      });
+      }).finally(() => { repairingFromBrowser.current = false; });
     },
-    [write, t],
+    [writeNow, searching, relocateSearch, playlistTree.context, refuse, t, requireRepairWritable],
   );
+  const autoRelocate = useCallback((ids: readonly string[]) => browserRelocation(ids, true), [browserRelocation]);
+  const relocate = useCallback((ids: readonly string[]) => browserRelocation(ids, false), [browserRelocation]);
 
   // Import To Collection, over the Explorer's files: their ids are their
   // paths behind `file:`.
@@ -2661,6 +2677,9 @@ function AppBody() {
   // webview keeps the accelerators from the native menu.
   const analysisDialogOpen = useEventCallback(() => analysisSelection !== null || autoAnalysis !== null);
   const runMenu = useCallback((id: string) => {
+    // Native menus can still dispatch while the browser is inert under a dialog.
+    if (missingFilesOpen || document.querySelector("dialog[data-relocate-progress][open]")) return;
+    if (id === "missing" && repairingFromBrowser.current) return;
     if (id === "undo" || id === "redo") {
       const action = id;
       const canRunLibrary = action === "undo" ? editHistory.canUndo : editHistory.canRedo;
@@ -2750,7 +2769,7 @@ function AppBody() {
   }, [
     readOnly, advancedPrefs.protectLibrary, importFromMenu, importFolderFromMenu, importXmlFromMenu, exportXmlFromMenu, refuse,
     openPreferences, checkForUpdates, prefs, viewPrefs.tempoSlider, openReport,
-    editHistory, runLibraryHistory, showMissingFiles, analysisDialogOpen, changeLayout,
+    editHistory, runLibraryHistory, missingFilesOpen, showMissingFiles, analysisDialogOpen, changeLayout,
   ]);
 
   // The Track and Playlist menus' greyed items, worked out from the focus
@@ -4018,9 +4037,11 @@ function AppBody() {
           onConfirm={async (message, labels) => (await getBackend()).confirm(message, labels)}
           onQuit={() => { void getBackend().then(backend => backend.closeWindow()); }} />
       ) : null}
+      <RelocateWindow ref={searchWindow} />
       {missingFilesOpen ? (
         <Suspense fallback={null}><MissingFileManager
           readOnly={readOnly}
+          requireWritable={requireRepairWritable}
           search={relocateSearch}
           searching={searching}
           onWrote={(said) => { void afterWrite(said); }}

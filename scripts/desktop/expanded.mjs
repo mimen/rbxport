@@ -258,6 +258,10 @@ export async function expanded(c) {
       await collection();
       await until(() => app().count(allTracksTree), 'writable All Tracks tree row');
       await context(`${tree}[data-kind="collection"]`, undefined, 'Create New Playlist');
+      // It opens in its name editor (#513); keep the default name.
+      const input = `input[aria-label="Rename ${newPlaylist}"]`;
+      await until(() => app().count(input), 'new playlist name editor');
+      await pressField(input, 'Enter');
       await waitText(tree, newPlaylist);
       const snapshot = database();
       playlist = snapshot.playlists.find(entry => entry.name === newPlaylist);
@@ -291,8 +295,7 @@ export async function expanded(c) {
   });
   await scenario('playlist creation rename undo and redo persist in SQLCipher',async()=> {
     await context('[role="treeitem"][data-kind="collection"]',undefined,'Create New Playlist');
-    await waitText(tree,'New playlist');
-    await context(tree,'New playlist','Rename Playlist');
+    // A new playlist opens straight into its name editor (#513).
     const input='input[aria-label="Rename New playlist"]';
     await app().fill(input,name); await pressField(input,'Enter');
     await waitText(tree,name);
@@ -390,12 +393,21 @@ export async function expanded(c) {
     await until(()=>state(`document.querySelector('footer')?.textContent.toLowerCase().includes('missing') || document.querySelector('footer')?.textContent.toLowerCase().includes('could not be found')`),'missing audio explanation');
     assert.equal(await state(`document.querySelector('${deck} [data-testid="player-title"]')?.textContent.trim()`),'Fixture Track 0');
   });
+  async function openAnalysisSettings() {
+    const isOpen = () => state(`!!document.querySelector('dialog[open][aria-labelledby="analysis-title"]')`);
+    // Native Analyze becomes available after the backend reads the selected
+    // track's lock status. Reissue the request while that check is pending.
+    await until(async () => {
+      if (await isOpen()) return true;
+      await app().request({menu:'analyze-track'});
+      return isOpen();
+    }, 'Analysis Setting');
+  }
   await scenario('cancelling desktop analysis settings leaves the library unchanged',async()=> {
     await app().fill('input[aria-label="Search within this track list"]','Écho café');
     await waitText(title,'(1 Tracks)');
     await app().click('[role="gridcell"][data-col="title"]',{text:'Écho café 你好'});
-    const before=database();await app().request({menu:'analyze-track'});
-    await waitText('dialog','Analysis Setting');await namedButton('Cancel');
+    const before=database();await openAnalysisSettings();await namedButton('Cancel');
     await until(()=>state(`!document.querySelector('dialog[open]')`),'analysis settings closes');
     assert.deepEqual(database(),before);
   });
@@ -404,8 +416,7 @@ export async function expanded(c) {
     const oldFile=before?path.join(library,'share',before.replace(/^\//,'')):null;
     const oldTime=oldFile && existsSync(oldFile)?statSync(oldFile).mtimeMs:0;
     await app().click('[role="gridcell"][data-col="title"]',{text:'Écho café 你好'});
-    await app().request({menu:'analyze-track'});
-    await waitText('dialog','Analysis Setting');
+    await openAnalysisSettings();
     await namedButton('OK');
     await until(()=>Boolean(database().tracks.find(t=>t.title==='Écho café 你好').analysis),'analysis saved',120000);
     const analysed=database().tracks.find(t=>t.title==='Écho café 你好');
