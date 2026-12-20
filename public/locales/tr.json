@@ -1025,6 +1025,11 @@
   "weekly": "haftalık",
   "Weekly": "Haftalık",
   "Updates download in the background and install after you quit.": "Güncellemeler arka planda indirilir ve çıktıktan sonra yüklenir.",
+  "Update channel": "Güncelleme kanalı",
+  "Stable": "Kararlı",
+  "Nightly": "Gecelik",
+  "Nightly builds are newer but less tested. Back up your library before using one.": "Gecelik sürümler daha yeni ama daha az test edilmiştir. Kullanmadan önce kitaplığınızı yedekleyin.",
+  "This nightly build stays installed until a newer stable version is released.": "Bu gecelik sürüm, daha yeni bir kararlı sürüm yayınlanana kadar yüklü kalır.",
   "Downloading update": "Güncelleme indiriliyor",
   "Support rbxport": "Rbxport'u destekleyin",
   "rbxport is free to use and independently developed by TRIODE.": "rbxport'un kullanımı ücretsizdir ve TRIODE tarafından bağımsız olarak geliştirilmiştir.",
@@ -1655,6 +1660,7 @@
   "The Microsoft Store installs this copy of rbxport's updates.": "Microsoft Mağazası, rbxport güncellemelerinin bu kopyasını yükler.",
   "Nix installs this copy of rbxport's updates.": "Bu rbxport kopyasının güncellemelerini Nix yükler.",
   "The updater is not configured.": "Güncelleyici yapılandırılmamış.",
+  "The update channel changed. Check for updates again.": "Güncelleme kanalı değişti. Güncellemeleri yeniden denetleyin.",
   "The update check could not reach the download server.": "Güncelleme kontrolü indirme sunucusuna ulaşamadı.",
   "The update is already downloading.": "Güncelleme zaten indiriliyor.",
   "The update could not be downloaded.": "Güncelleme indirilemedi.",
@@ -1892,7 +1898,7 @@
   "Duplicated files": "Duplicated files",
   "Merge": "Merge",
   "Merge Duplicate Files": "Merge Duplicate Files",
-  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.",
+  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.",
   "Merged {count} duplicate.": "Merged {count} duplicate.",
   "Merged {count} duplicates.": "Merged {count} duplicates.",
   "Missing": "Missing",
@@ -2001,5 +2007,7 @@
   "the track disappeared during relocation": "Yeniden konumlandırma sırasında parça kayboldu.",
   "unsafe analysis file location": "Analiz dosyasının konumu güvenli değil.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Analiz de geri yüklenemedi: {restore}",
-  "{path} is not an absolute file path": "{path} mutlak bir dosya yolu değil."
+  "{path} is not an absolute file path": "{path} mutlak bir dosya yolu değil.",
+  "Line Space (Tree View)": "Satır Aralığı (Ağaç Görünümü)",
+  "Line Space (Track List)": "Satır Aralığı (Parça Listesi)"
 }

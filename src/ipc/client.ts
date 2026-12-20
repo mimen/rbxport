@@ -8,7 +8,7 @@ import { detectPlatform } from "@/lib/shortcuts";
 import { confirmHandler } from "./confirmHost";
 import type {
   CreatedPlaylist, AnalysisStageDescriptor, AnalysisResult, AudioDevices, Backend, Backup, BackupProgress, BackupSizes, ConfirmReplace, Cue, SyncEstimate, DeckEvent, Device, DeviceLibrary,
-  JogImageState, DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState,
+  CatalogInspection, DeviceCatalogBackup, LocalDeviceBackups, JogImageState, DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState,
   Diagnostics, Duplicates, LogPage, GridState, Limiter, PreferencesRequest, SmartRule, SyncDeviceReport, SyncProgress, UpdateCheck,
   UpdateProgress, UpdateReady, XmlImportReport,
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
@@ -16,7 +16,7 @@ import type {
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateProgress, RelocateReport, RowDto, ScriptRequest, Tick,
   TreeNode, ViewHandle,
   MappedPathWritePlan, MappedPathWriteReport, PathMappingPreview, PathMappingsState, PathRoot, PathRule,
-  SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist,
+  SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist, RekordboxViewColors,
 } from "./types";
 import { tauriInvoke } from "./invoke";
 import { remoteBackend } from "./fork/backend"; // fork: server-mode
@@ -282,6 +282,8 @@ async function realBackend(): Promise<Backend> {
   const invoke = await tauriInvoke();
   return {
     rekordboxBrowseSettings: () => invoke<string | null>("rekordbox_browse_settings"),
+    rekordboxViewColors: () => invoke<RekordboxViewColors>("rekordbox_view_colours"),
+    setHotCueColor: (colour) => invoke<void>("set_hot_cue_colour", { colour }),
     librarySummary: () => invoke<LibrarySummary>("library_summary"),
     disableReadOnly: () => invoke<void>("disable_read_only"),
     rememberScreenAssets: (ids, waveformKind) => invoke<void>("remember_screen_assets", { ids, waveformKind }),
@@ -429,6 +431,7 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<ItunesLibrary>("itunes_library_at", { path: picked });
     },
+    itunesLibraryAt: (path) => invoke<ItunesLibrary>("itunes_library_at", { path }),
     importItunesSelected: (path, ids, confirmReplace) =>
       importReplacing("import_itunes_selected", { path, ids: [...ids] }, confirmReplace),
     exportXml: async () => {
@@ -441,7 +444,7 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<number>("export_xml", { path: picked });
     },
-    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support) =>
+    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support, binding) =>
       invoke<ExportReport>("export_playlist", {
         playlist: playlistId,
         destination,
@@ -449,9 +452,10 @@ async function realBackend(): Promise<Backend> {
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
         xdjR1Support: xdjR1Support ?? false,
+        binding,
       }),
-    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat, xdjR1Support) =>
-      invoke<ExportReport>("export_tracks_to_device", { tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null, xdjR1Support: xdjR1Support ?? false }),
+    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat, xdjR1Support, binding) =>
+      invoke<ExportReport>("export_tracks_to_device", { tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null, xdjR1Support: xdjR1Support ?? false, binding }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),
@@ -513,7 +517,8 @@ async function realBackend(): Promise<Backend> {
     setMasterLevel: (level) => invoke<void>("set_master_level", { level }),
     audioDevices: () => invoke<AudioDevices>("audio_devices"),
     setAudioDevice: (device) => invoke<void>("set_audio_device", { device }),
-    checkForUpdate: () => invoke<UpdateCheck>("check_for_update"),
+    setUpdateChannel: (channel) => invoke<void>("set_update_channel", { channel }),
+    checkForUpdate: (channel) => invoke<UpdateCheck>("check_for_update", { channel }),
     readyUpdate: () => invoke<UpdateReady | null>("ready_update"),
     downloadUpdate: () => invoke<UpdateReady>("download_update"),
     restartToUpdate: () => invoke<void>("restart_to_update"),
@@ -613,10 +618,11 @@ async function realBackend(): Promise<Backend> {
     linkStatus: () => invoke<LinkStatus>("link_status"),
     linkPeers: () => invoke<LinkPeerSeen[]>("link_peers"),
     onLinkPeers: (listener) => subscribe<LinkPeerSeen[]>("link:peers", listener),
-    startLinkExport: (iface, settings, keySort) => invoke<LinkStatus>("start_link_export", {
+    startLinkExport: (iface, settings, keySort, exportName) => invoke<LinkStatus>("start_link_export", {
       interface: iface ?? null,
       deviceSettings: settings ?? null,
       alphabeticalKeys: keySort === "alphabetical",
+      exportName: exportName ?? null,
     }),
     stopLinkExport: () => invoke<LinkStatus>("stop_link_export"),
     loadTrackOnLink: (playerNumber, trackId) => invoke<void>("link_load_track", { playerNumber, trackId }),
@@ -627,6 +633,7 @@ async function realBackend(): Promise<Backend> {
     loadedRows: (rows, tracks) => invoke<string[]>("loaded_rows", { rows, tracks }),
     playedTracks: () => invoke<string[]>("played_tracks"),
     resetPlayedTracks: () => invoke<void>("reset_played_tracks"),
+    setResetLinkColorsOnExit: (reset) => invoke<void>("set_reset_link_colors_on_exit", { reset }),
     onPlayedChanged: (listener) => subscribe("played:changed", () => listener()),
     missingTracks: (offset, limit, rescan, keepOrder, snapshot) => invoke<MissingTracks>("missing_tracks", { offset, limit, rescan, keepOrder, snapshot }),
     trackMissing: (trackId) => invoke<boolean | null>("track_missing", { track: trackId }),
@@ -701,17 +708,19 @@ async function realBackend(): Promise<Backend> {
     openMissingFiles: async () => { await invoke<void>("open_missing_files"); return true; },
     onMissingFilesRequested: (listener) => subscribe<string>("missing-files:open", listener),
     missingFilesReady: (id, opened) => invoke<boolean>("missing_files_ready", { id, opened }),
-    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support) =>
+    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support, expectedVolumeIds, migration) =>
       invoke<SyncDeviceReport[]>("sync_devices", {
         playlists,
         destinations,
         defaults: defaults ?? null,
-        automatic: automatic ?? false,
+        automatic: automatic ?? null,
         ejectAfterSync: ejectAfterSync ?? false,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
         xdjR1Support: xdjR1Support ?? false,
         verifyAll: verifyAll ?? false,
+        expectedVolumeIds,
+        migration,
       }),
     estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat, xdjR1Support) =>
       invoke<SyncEstimate[]>("estimate_sync", {
@@ -723,16 +732,29 @@ async function realBackend(): Promise<Backend> {
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
     importUsb: (path, cues, history, settings, ratings) => invoke("import_usb", { path, cues, history, settings, ratings }),
-    ejectDevice: (path) => invoke<void>("eject_device", { path }),
+    ejectDevice: (path, volumeId) => invoke<void>("eject_device", { path, volumeId }),
     formatDevice: (path, layout) => invoke<void>("format_device", { path, layout }),
     deviceSyncState: (path) => invoke<DeviceSyncState>("device_sync_state", { path }),
     smartRule: (playlist) => invoke<SmartRule>("smart_rule", { playlist }),
     onSyncProgress: (listener) => subscribe<SyncProgress>("sync:progress", listener),
     deviceSettings: (path) => invoke<DeviceSettings>("device_settings", { path }),
+    inspectDeviceCatalogs: (path, reviewMigration, volumeId) => invoke<CatalogInspection>("inspect_device_catalogs", { path, reviewMigration, volumeId }),
+    applyDevicePlaylistMigration: (path, volumeId, revision, excluded) => invoke("apply_device_playlist_migration", { path, volumeId, revision, excluded }),
+    recoverDeviceCatalogs: (path, volumeId) => invoke<void>("recover_device_catalogs", { path, volumeId }),
+    reviewDeviceDuplicates: (path, volumeId) => invoke("review_device_duplicates", { path, volumeId }),
+    removeDeviceDuplicates: (path, volumeId, revision, selected) => invoke("remove_device_duplicates", { path, volumeId, revision, selected }),
+    deviceCatalogBackups: (path, volumeId) => invoke<DeviceCatalogBackup[]>("device_catalog_backups", { path, volumeId }),
+    backupDeviceCatalogs: (path, volumeId) => invoke<void>("backup_device_catalogs", { path, volumeId }),
+    previewDeviceCatalogRestore: (path, volumeId) => invoke<string>("preview_device_catalog_restore", { path, volumeId }),
+    restoreDeviceCatalogs: (path, volumeId, backupId, revision) => invoke<void>("restore_device_catalogs", { path, volumeId, backupId, revision }),
+    deviceLibraryBackups: (path, volumeId) => invoke<LocalDeviceBackups>("device_library_backups", { path, volumeId }),
+    setDeviceLibraryBackupOnEject: (path, volumeId, enabled) => invoke<void>("set_device_library_backup_on_eject", { path, volumeId, enabled }),
+    backupDeviceLibrary: (path, volumeId) => invoke<void>("backup_device_library", { path, volumeId }),
+    restoreDeviceLibrary: (path, volumeId, backupId, revision, audioFolder) => invoke<void>("restore_device_library", { path, volumeId, backupId, revision, audioFolder }),
     jogImage: (path, volumeId, action, source) => invoke<JogImageState>("jog_image", { path, volumeId, action, source: source ?? null }),
     writeDeviceDefaults: (path, defaults) => invoke<DeviceSettings>("write_device_defaults", { path, defaults }),
-    saveDeviceSettings: (path, settings) =>
-      invoke<DeviceSettings>("save_device_settings", { path, settings }),
+    saveDeviceSettings: (path, settings, observed) =>
+      invoke<DeviceSettings>("save_device_settings", { path, settings, observed }),
     ensureDeviceLibrary: (path, defaults) =>
       invoke<DeviceSettings>("ensure_device_library", { path, defaults: defaults ?? null }),
     explorerRoots: () => invoke<ExplorerRoot[]>("explorer_roots"),
@@ -740,10 +762,12 @@ async function realBackend(): Promise<Backend> {
     deviceLibraries: (path) => invoke<DeviceLibrary[]>("device_libraries", { path }),
     devicePlaylistCollectionTracks: (path, format, tracks) =>
       invoke<(string | null)[]>("device_playlist_collection_tracks", { path, format, tracks }),
-    devicePlaylistEdit: (path, format, edit) =>
-      invoke<DevicePlaylistEditResult>("device_playlist_edit", { path, format, edit }),
+    devicePlaylistEdit: (path, format, edit, revision) =>
+      invoke<DevicePlaylistEditResult>("device_playlist_edit", { path, format, edit, revision }),
     devicePlaylistAddFiles: (path, format, playlist, tracks, options) =>
       invoke<DevicePlaylistEditResult>("device_playlist_add_files", { path, format, playlist, tracks, ...options }),
+    devicePlaylistAddCollection: (path, format, playlist, tracks, options) =>
+      invoke<DevicePlaylistEditResult>("device_playlist_add_collection", { path, format, playlist, tracks, options }),
     devicePlaylistDuplicates: (path, format, playlist, tracks) =>
       invoke<string[]>("device_playlist_duplicates", { path, format, playlist, tracks }),
     devicePlaylistImport: (path, format, id, missing, destination) =>

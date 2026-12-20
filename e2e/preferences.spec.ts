@@ -318,9 +318,16 @@ test("About groups version and update controls", async ({ page }) => {
   const auto = dialog.getByRole("switch", { name: "Download updates" });
   await expect(auto).toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toHaveValue("start");
+  const channel = dialog.getByRole("combobox", { name: "Update channel" });
+  await expect(channel).toHaveValue("stable");
+  await channel.selectOption("nightly");
+  await expect(channel).toHaveValue("nightly");
+  await expect(dialog.getByText("Nightly builds are newer but less tested.")).toBeVisible();
   await auto.click();
   await expect(auto).not.toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toBeDisabled();
+  // A manual check still uses the channel with automatic checks off.
+  await expect(channel).toBeEnabled();
   await expect(dialog.getByRole("button", { name: "Check for updates" })).toBeEnabled();
 
   const advancedItem = dialog.locator("li").filter({ has: page.getByRole("tab", { name: "Advanced", exact: true }) });
@@ -532,6 +539,32 @@ test("Browse › FontSize and Line Space apply to the playlist tree", async ({ p
   const base = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--f-size-ui-base")) || 0);
   expect(height).toBe(33);
   if (base) expect(size).toBeCloseTo(base * 1.3, 1);
+});
+
+test("Browse › Line Space sizes the tree and the track list independently", async ({ page }) => {
+  await open(page);
+  const heightOf = (role: "treeitem" | "row") => () =>
+    page.locator(role === "row" ? "[role=row][aria-selected]" : "[role=treeitem]").first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).height));
+  const tree = heightOf("treeitem");
+  const list = heightOf("row");
+  const treeDefault = await tree();
+  const listDefault = await list();
+
+  const browse = (await prefs(page)).getByRole("region", { name: "Browse", exact: true });
+  await browse.getByRole("slider", { name: "Line Space (Tree View)" }).press("End");
+  await expect.poll(tree).toBeGreaterThan(treeDefault);
+  expect(await list()).toBe(listDefault);
+  const treeLarge = await tree();
+
+  await browse.getByRole("slider", { name: "Line Space (Track List)" }).press("Home");
+  await expect.poll(list).toBeLessThan(listDefault);
+  expect(await tree()).toBe(treeLarge);
+  const listSmall = await list();
+
+  await page.reload();
+  await expect.poll(tree).toBe(treeLarge);
+  await expect.poll(list).toBe(listSmall);
 });
 
 test("Browse › Sidebar Icon Size resizes the rail immediately and persists", async ({ page }) => {

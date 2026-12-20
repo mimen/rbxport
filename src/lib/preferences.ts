@@ -109,16 +109,16 @@ export function browseRowScale(fontStep: number, lineStep: number): number {
 }
 
 /**
- * Browse › FontSize, Bold and Line Space as the CSS custom properties the
- * browser's lists draw with, so the track table and the playlist tree share
- * one rule. `rowBase` is the measured row height in px (`--s-row-height`).
+ * Browse › FontSize, Bold and the tree's Line Space as the CSS custom
+ * properties the tree draws with. `rowBase` is the measured row height in px
+ * (`--s-row-height`).
  */
 export function browseListVars(
-  view: { browseFontSize: number; browseLineSpace: number; browseBold: boolean },
+  view: { browseFontSize: number; treeLineSpace: number; browseBold: boolean },
   rowBase: number,
 ): Record<string, string | number> {
   return {
-    "--s-row-height": `${Math.round(rowBase * browseScale(view.browseLineSpace))}px`,
+    "--s-row-height": `${Math.round(rowBase * browseScale(view.treeLineSpace))}px`,
     "--f-size-ui": `calc(${browseScale(view.browseFontSize)} * var(--f-size-ui-base))`,
     "--browse-weight": view.browseBold ? 700 : 400,
   };
@@ -146,12 +146,22 @@ export interface ViewPreferences {
   browseFontSize: number;
   /** Browse › Bold. */
   browseBold: boolean;
-  /** Browse › Line Space, as a slider stop 0 to 4. */
+  /** Browse › Line Space of the track list, as a slider stop 0 to 4. */
   browseLineSpace: number;
+  /**
+   * Browse › Line Space of the tree, as a slider stop 0 to 4. Ours:
+   * rekordbox has one Line Space for both.
+   */
+  treeLineSpace: number;
+  /** Scroll with the selection cursor around the middle of the track list. */
+  centerSelectedTrack: boolean;
+  resetLinkColorsOnExit: boolean;
   /** Browse › Sidebar Icon Size, in CSS pixels. */
   browseIconSize: (typeof BROWSE_ICON_SIZES)[number];
   /** Key display format: `Ebm` or `2A`. */
   keyDisplay: KeyDisplay;
+  /** Use the stored key label for browser and local deck display. */
+  databaseKeyDisplay: boolean;
   /** How the browser's Key column is ordered. */
   keySort: "alphabetical" | "musical";
   /** Full/Preview Waveform: the deck's overview, single-sided or mirrored. */
@@ -281,6 +291,8 @@ export interface DjSystemPreferences {
    * `Ethernet 2`), or null to take the one the players are reached through.
    */
   linkInterface: string | null;
+  /** Optional computer label advertised when starting LINK. */
+  exportName: string | null;
   /** Start PRO DJ LINK when a player or mixer first appears on the network. */
   autoJoinLink: boolean;
   linkKeySort: "alphabetical" | "musical";
@@ -288,6 +300,10 @@ export interface DjSystemPreferences {
 
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
 export type UpdateFrequency = (typeof UPDATE_FREQUENCIES)[number];
+
+/** Which releases updates come from: stable ones, or nightly builds too. */
+export const UPDATE_CHANNELS = ["stable", "nightly"] as const;
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number];
 
 /** What adding a track a playlist already holds does: ask, leave it out, or add it again. */
 export const DUPLICATE_TRACKS = ["ask", "skip", "add"] as const;
@@ -312,6 +328,14 @@ export const FOLDER_DROP_CLASH = ["copy", "replace", "keep", "ask"] as const;
 export type FolderDropClash = (typeof FOLDER_DROP_CLASH)[number];
 
 export interface AdvancedPreferences {
+  /**
+   * Database › iTunes › iTunes Library File (#1375): the iTunes / Music
+   * `Library.xml` the Sync Manager's iTunes column reads, as rekordbox keeps
+   * it under Preferences › Advanced › Database [OBS rekordbox FAQ,
+   * `DetailiTunesLibraryFileComponent` in rekordbox 7]. Empty is the file at
+   * its usual place, found when the column opens.
+   */
+  itunesLibrary: string;
   /** Auto Relocate Search Folders › Specified user folders: the list. */
   relocateFolders: string[];
   /**
@@ -354,11 +378,16 @@ export interface AdvancedPreferences {
   syncType: SyncType;
   /** Allow BEAT/BPM SYNC with double/half BPM. */
   syncDoubleHalf: boolean;
+  /** Calling a saved Hot Cue also changes the deck's temporary CUE point. */
+  smartCue: boolean;
+  gateCue: boolean;
   quantizeBeat: QuantizeBeat;
   /** Ask the download server for a newer version when the app starts. */
   checkUpdates: boolean;
   /** How often that automatic check runs: every start, once a day, once a week. */
   updateFrequency: UpdateFrequency;
+  /** Stable unless chosen otherwise, for every existing user too. */
+  updateChannel: UpdateChannel;
   /** A track played for `playbackTime` seconds goes on today's history and its count goes up. */
   recordHistory: boolean;
   /**
@@ -383,7 +412,11 @@ export interface KeyboardPreferences {
 }
 
 export interface Preferences {
-  rekordbox: { syncBrowseSettings: boolean };
+  rekordbox: {
+    syncBrowseSettings: boolean;
+    /** Follow rekordbox's View › Color: Waveform color and HOT CUE color. */
+    syncColorSettings: boolean;
+  };
   view: ViewPreferences;
   audio: AudioPreferences;
   analysis: AnalysisPreferences;
@@ -411,7 +444,7 @@ export type PreferencePane = keyof Preferences;
  * is the measured size, and a stick's rows default to the reference rows.
  */
 export const DEFAULT_PREFERENCES: Preferences = {
-  rekordbox: { syncBrowseSettings: true },
+  rekordbox: { syncBrowseSettings: true, syncColorSettings: true },
   view: {
     locale: "en",
     showBpmChanges: true,
@@ -421,8 +454,12 @@ export const DEFAULT_PREFERENCES: Preferences = {
     browseFontSize: BROWSE_SCALE_DEFAULT,
     browseBold: false,
     browseLineSpace: BROWSE_SCALE_DEFAULT,
+    treeLineSpace: BROWSE_SCALE_DEFAULT,
+    centerSelectedTrack: false,
+    resetLinkColorsOnExit: true,
     browseIconSize: 16,
     keyDisplay: "classic",
+    databaseKeyDisplay: false,
     keySort: "alphabetical",
     overviewWaveform: "half",
     explorer: true,
@@ -468,11 +505,13 @@ export const DEFAULT_PREFERENCES: Preferences = {
     subColumn: null,
     createDatabaseFolders: true,
     linkInterface: null,
+    exportName: null,
     autoJoinLink: false,
     linkKeySort: "musical",
   },
   usbExport: { xdjR1Support: false, deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
+    itunesLibrary: "",
     relocateFolders: [],
     relocateMusic: true,
     relocateVideo: true,
@@ -487,9 +526,12 @@ export const DEFAULT_PREFERENCES: Preferences = {
     folderDropClash: "copy",
     syncType: "beat",
     syncDoubleHalf: true,
+    smartCue: false,
+    gateCue: false,
     quantizeBeat: "1/1",
     checkUpdates: true,
     updateFrequency: "start",
+    updateChannel: "stable",
     recordHistory: true,
     playbackTime: PLAYBACK_TIME.default,
   },
@@ -499,9 +541,28 @@ export const DEFAULT_PREFERENCES: Preferences = {
   },
 };
 
-/** Show either notation regardless of how the library stored the key. */
-export function formatKey(key: string, display: KeyDisplay): string {
-  if (key === "") return key;
+export type BrowserKeyDisplay = KeyDisplay | "database";
+
+/** UTF-16 units in the LINK identity reply, excluding its NUL terminator. */
+export const LINK_EXPORT_NAME_LIMIT = 127;
+
+function storedExportName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let name = "";
+  for (const character of value.split("\0", 1)[0] ?? "") {
+    if (name.length + character.length > LINK_EXPORT_NAME_LIMIT) break;
+    name += character;
+  }
+  return name.trim() ? name : null;
+}
+
+export function browserKeyDisplay(view: Pick<ViewPreferences, "keyDisplay" | "databaseKeyDisplay">): BrowserKeyDisplay {
+  return view.databaseKeyDisplay ? "database" : view.keyDisplay;
+}
+
+/** Show the stored label or convert it to the selected notation. */
+export function formatKey(key: string, display: BrowserKeyDisplay): string {
+  if (display === "database" || key === "") return key;
   if (display === "classic") return fromCamelot(key) || key;
   // A key the wheel does not know — a blank, "Unknown", a typo — is shown as
   // it is rather than hidden.
@@ -594,7 +655,10 @@ export function sanitisePreferences(value: unknown): Preferences {
   const rekordbox = part<Preferences["rekordbox"]>(raw.rekordbox);
   const d = DEFAULT_PREFERENCES;
   return {
-    rekordbox: { syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true) },
+    rekordbox: {
+      syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true),
+      syncColorSettings: bool(rekordbox.syncColorSettings, true),
+    },
     usbExport: { xdjR1Support: bool(usb.xdjR1Support, false), deleteUnlistedMusic: bool(usb.deleteUnlistedMusic, false), maximumCompatibility: bool(usb.maximumCompatibility, false), conversionFormat: oneOf(usb.conversionFormat, ["wav", "aiff", "mp3"] as const, "wav"), verifyAllFiles: bool(usb.verifyAllFiles, false), importButtonCues: bool(usb.importButtonCues, true), importButtonHistory: bool(usb.importButtonHistory, true), importButtonSettings: bool(usb.importButtonSettings, false), importButtonRatings: bool(usb.importButtonRatings, true) },
     view: {
       locale: oneOf(view.locale, LOCALES, d.view.locale),
@@ -605,10 +669,15 @@ export function sanitisePreferences(value: unknown): Preferences {
       browseFontSize: step(view.browseFontSize, d.view.browseFontSize),
       browseBold: bool(view.browseBold, d.view.browseBold),
       browseLineSpace: step(view.browseLineSpace, d.view.browseLineSpace),
+      // Stored before the tree had its own: one Line Space sized both.
+      treeLineSpace: step(view.treeLineSpace, step(view.browseLineSpace, d.view.treeLineSpace)),
+      centerSelectedTrack: bool(view.centerSelectedTrack, d.view.centerSelectedTrack),
+      resetLinkColorsOnExit: bool(view.resetLinkColorsOnExit, d.view.resetLinkColorsOnExit),
       browseIconSize: BROWSE_ICON_SIZES.find((size) => size === view.browseIconSize)
         ?? LEGACY_BROWSE_ICON_SIZES[step(view.browseIconSize, -1)]
         ?? d.view.browseIconSize,
       keyDisplay: oneOf(view.keyDisplay, KEY_DISPLAYS, d.view.keyDisplay),
+      databaseKeyDisplay: bool(view.databaseKeyDisplay, d.view.databaseKeyDisplay),
       keySort: oneOf(
         view.keySort,
         ["alphabetical", "musical"] as const,
@@ -660,8 +729,10 @@ export function sanitisePreferences(value: unknown): Preferences {
       autoJoinLink: bool(dj.autoJoinLink, d.djSystem.autoJoinLink),
       linkKeySort: oneOf(dj.linkKeySort, ["alphabetical", "musical"] as const, d.djSystem.linkKeySort),
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
+      exportName: storedExportName(dj.exportName),
     },
     advanced: {
+      itunesLibrary: typeof advanced.itunesLibrary === "string" ? advanced.itunesLibrary.trim() : d.advanced.itunesLibrary,
       relocateFolders: [...new Set(strings(advanced.relocateFolders))],
       relocateMusic: bool(advanced.relocateMusic, d.advanced.relocateMusic),
       relocateVideo: bool(advanced.relocateVideo, d.advanced.relocateVideo),
@@ -689,9 +760,12 @@ export function sanitisePreferences(value: unknown): Preferences {
       folderDropClash: oneOf(advanced.folderDropClash, FOLDER_DROP_CLASH, d.advanced.folderDropClash),
       syncType: oneOf(advanced.syncType, SYNC_TYPES, d.advanced.syncType),
       syncDoubleHalf: bool(advanced.syncDoubleHalf, d.advanced.syncDoubleHalf),
+      smartCue: bool(advanced.smartCue, d.advanced.smartCue),
+      gateCue: bool(advanced.gateCue, d.advanced.gateCue),
       quantizeBeat: oneOf(advanced.quantizeBeat, QUANTIZE_BEATS, d.advanced.quantizeBeat),
       checkUpdates: bool(advanced.checkUpdates, d.advanced.checkUpdates),
       updateFrequency: oneOf(advanced.updateFrequency, UPDATE_FREQUENCIES, d.advanced.updateFrequency),
+      updateChannel: oneOf(advanced.updateChannel, UPDATE_CHANNELS, d.advanced.updateChannel),
     },
     keyboard: {
       preset: oneOf(keyboard.preset, KEY_PRESETS, d.keyboard.preset),

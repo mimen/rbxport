@@ -796,6 +796,26 @@ below. The behavior of out-of-range codes on the player is not established.
 | D or L (4 or 12) | 60 |
 | Other slots, including memory | 0 |
 
+That table is the CDJ-3000 3.20 firmware's own serializer; its A-D match
+rekordbox's COLORFUL HOT CUE color. rekordbox's export instead takes the RGB from the
+HOT CUE color chosen in Preferences › View › Color, `HotCueColorType` in
+`rekordbox3.settings`. [OBS rekordbox 7.3.0 with CDJ chosen, 17 Dec 2026]
+An uncoloured hot cue A and B were written with code 0 and RGB `1AFF00`
+(index 22), and `exportLibrary.db` got no cue row for them. A CDJ-3000 3.20
+(AtEmu) drew both green. On a stick whose `exportLibrary.db` holds the cue
+with `colorTableIndex` 0, the CDJ-3000 drew the EXT's RGB; with a non-zero
+index it drew that index and ignored the EXT. RBXport keeps its cue rows at
+0 and writes the RGB from RBXport's HOT CUE color (`HotCueColourType` in
+`rbl-anlz`), which follows rekordbox's unless changed in RBXport. In
+COLORFUL it writes what it wrote before (COLORFUL's colours for every slot),
+so those files are unchanged. [ASSUME] Slots past B and
+the COLD tables follow rekordbox's on-screen tables; only A and B in CDJ were
+exported by rekordbox.
+
+Over LINK the same choice applies with one difference: CDJ sends an uncoloured
+hot cue index 21's RGB (`00FF00`), not 22's [OBS static, rekordbox 7.2.19 and
+7.3.0, `UiProDJLink::ReceiveGetHotCueEvent`].
+
 A complete 88-byte PCP2 example: hot cue A at 83,032 ms, no loop or comment,
 color code 46 (RGB `FF005C`):
 
@@ -922,8 +942,8 @@ carry the DJ's settings under the device root. Players can modify them.
 
 ## 10. Sync records
 
-`playlists3.sync` and `playlists3Plus.sync`, identical bytes, UTF-8 XML with
-**CRLF** and a blank line after the declaration:
+The pre-7.3 capture had identical `playlists3.sync` and `playlists3Plus.sync`
+files. They used UTF-8 XML with **CRLF** and a blank line after the declaration.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -935,6 +955,21 @@ carry the DJ's settings under the device root. Players can modify them.
   </Playlists>
 </Sync>
 ```
+
+**[OBS, static]** In rekordbox 7.3.0.0379 for arm64, the selected device's
+`isDeviceLibraryPlus` result selects the filename in `getDeviceSettingPath`
+at `0x101000ef0`. The path tries `PIONEER/rekordbox` first and then
+`.PIONEER/rekordbox`. The UI opens the file for the selected format, if
+present, at `0x1010033b8`. The settings update can write that format and
+then call `DeviceSyncSetting::writeLegacy` for a Plus device at
+`0x101002120`. The Plus-capable writer at `0x100ff5d1c` includes
+`orgDBID` when its corresponding field is nonzero. The binary SHA-256
+starts with `c5e06a0b2b253263`. The disassembly is retained locally in
+`rekordbox-export/static-sync-records/` alongside the parity audit.
+The two sync records in the audit's working copy match the
+pre-migration records byte for byte. **[UNKNOWN]** Which values and device
+playlist IDs appear after a real 7.3 Sync Manager update and a second
+unchanged reconnect.
 
 `DBID` is the library's `djmdProperty.DBID`. A node's `Id` is
 `djmdPlaylist.ID` in **upper-case hex**, 0 for the root. `Attribute` is 0 for

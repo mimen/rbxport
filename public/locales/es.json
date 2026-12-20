@@ -1032,6 +1032,11 @@
   "weekly": "semanal",
   "Weekly": "Semanal",
   "Updates download in the background and install after you quit.": "Las actualizaciones se descargan en segundo plano y se instalan después de salir.",
+  "Update channel": "Canal de actualización",
+  "Stable": "Estable",
+  "Nightly": "Nightly",
+  "Nightly builds are newer but less tested. Back up your library before using one.": "Las versiones nightly son más recientes, pero están menos probadas. Haz una copia de seguridad de tu biblioteca antes de usar una.",
+  "This nightly build stays installed until a newer stable version is released.": "Esta versión nightly seguirá instalada hasta que se publique una versión estable más reciente.",
   "Downloading update": "Descargando actualización",
   "Support rbxport": "Soporte rbxport",
   "rbxport is free to use and independently developed by TRIODE.": "rbxport es de uso gratuito y está desarrollado de forma independiente por TRIODE.",
@@ -1657,6 +1662,7 @@
   "The Microsoft Store installs this copy of rbxport's updates.": "Microsoft Store instala esta copia de las actualizaciones de rbxport.",
   "Nix installs this copy of rbxport's updates.": "Nix instala las actualizaciones de esta copia de rbxport.",
   "The updater is not configured.": "El actualizador no está configurado.",
+  "The update channel changed. Check for updates again.": "El canal de actualización ha cambiado. Vuelve a buscar actualizaciones.",
   "The update check could not reach the download server.": "La verificación de actualización no pudo llegar al servidor de descarga.",
   "The update is already downloading.": "La actualización ya se está descargando.",
   "The update could not be downloaded.": "No se pudo descargar la actualización.",
@@ -1895,7 +1901,7 @@
   "Duplicated files": "Duplicated files",
   "Merge": "Merge",
   "Merge Duplicate Files": "Merge Duplicate Files",
-  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.",
+  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.",
   "Merged {count} duplicate.": "Merged {count} duplicate.",
   "Merged {count} duplicates.": "Merged {count} duplicates.",
   "Missing": "Missing",
@@ -2002,5 +2008,7 @@
   "the track disappeared during relocation": "La pista desapareció durante la relocalización.",
   "unsafe analysis file location": "La ubicación del archivo de análisis no es segura.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Tampoco se pudo restaurar el análisis: {restore}",
-  "{path} is not an absolute file path": "{path} no es una ruta de archivo absoluta."
+  "{path} is not an absolute file path": "{path} no es una ruta de archivo absoluta.",
+  "Line Space (Tree View)": "Espacio de línea (Vista de árbol)",
+  "Line Space (Track List)": "Espacio de línea (Lista de pistas)"
 }

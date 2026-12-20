@@ -6,6 +6,7 @@ import {
   browseListVars,
   browseScale,
   browseRowScale,
+  browserKeyDisplay,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
   formatKey,
@@ -156,6 +157,17 @@ describe("sanitisePreferences", () => {
     },
   );
 
+  it("gives the tree the stored Line Space until it has its own", () => {
+    const lineSpaces = (view: unknown) => {
+      const out = sanitisePreferences({ view }).view;
+      return [out.treeLineSpace, out.browseLineSpace];
+    };
+    expect(lineSpaces({ browseLineSpace: 4 })).toEqual([4, 4]);
+    expect(lineSpaces({ browseLineSpace: 4, treeLineSpace: 0 })).toEqual([0, 4]);
+    expect(lineSpaces({ treeLineSpace: 0 })).toEqual([0, BROWSE_SCALE_DEFAULT]);
+    expect(lineSpaces({})).toEqual([BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT]);
+  });
+
   it("keeps every valid choice and replaces each bad one on its own", () => {
     const stored = {
       view: {
@@ -212,6 +224,21 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("keeps the iTunes Library File across restarts, and only a path (#1375)", () => {
+    const path = "D:/Music/iTunes/iTunes Music Library.xml";
+    expect(sanitisePreferences({ advanced: { itunesLibrary: ` ${path} ` } }).advanced.itunesLibrary).toBe(path);
+    expect(sanitisePreferences({ advanced: { itunesLibrary: 7 } }).advanced.itunesLibrary).toBe("");
+    expect(sanitisePreferences({}).advanced.itunesLibrary).toBe("");
+    let saved: string | null = null;
+    vi.stubGlobal("localStorage", { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } });
+    try {
+      savePreferences({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, itunesLibrary: path } });
+      expect(loadPreferences().advanced.itunesLibrary).toBe(path);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the search-folder list as a list, so a folder with a semicolon stays one folder (#454)", () => {
     // [OBS rekordbox 7.2.19 static] rekordbox joins `AutoRelocateSearchPaths`
     // with `;` and splits it back, so such a name becomes two entries
@@ -248,6 +275,12 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { checkUpdates: 0 } }).advanced.checkUpdates).toBe(true);
     expect(sanitisePreferences({ advanced: { checkUpdates: false } }).advanced.checkUpdates).toBe(false);
     expect(sanitisePreferences({ advanced: {} }).advanced.updateFrequency).toBe("start");
+  });
+
+  it("keeps everyone on stable updates unless nightly was chosen", () => {
+    expect(sanitisePreferences({ advanced: { checkUpdates: true } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "beta" } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "nightly" } }).advanced.updateChannel).toBe("nightly");
   });
 
 
@@ -294,6 +327,15 @@ describe("formatKey", () => {
     expect(formatKey("Unknown", "alphanumeric")).toBe("Unknown");
     expect(formatKey("", "alphanumeric")).toBe("");
   });
+
+  it("preserves the stored label and remembers the notation when the override is disabled", () => {
+    const view = sanitisePreferences({ view: { keyDisplay: "alphanumeric", databaseKeyDisplay: true } }).view;
+    for (const key of ["Ebm", "2A", "Unrecognized Label", ""]) {
+      expect(formatKey(key, browserKeyDisplay(view))).toBe(key);
+    }
+    expect(formatKey("Ebm", browserKeyDisplay({ ...view, databaseKeyDisplay: false }))).toBe("2A");
+    expect(sanitisePreferences({}).view.databaseKeyDisplay).toBe(false);
+  });
 });
 
 describe("the sliders and the quantize value", () => {
@@ -336,7 +378,7 @@ it("defaults compatibility conversion to off and WAV, and preserves AIFF and MP3
 
 describe("browseListVars", () => {
   it("scales row height and font size from the Browse sliders", () => {
-    const v = { browseFontSize: 4, browseLineSpace: 0, browseBold: true };
+    const v = { browseFontSize: 4, treeLineSpace: 0, browseBold: true };
     const vars = browseListVars(v, 25);
     expect(vars["--s-row-height"]).toBe("20px");
     expect(vars["--f-size-ui"]).toBe("calc(1.3 * var(--f-size-ui-base))");
@@ -344,7 +386,7 @@ describe("browseListVars", () => {
   });
   it("is the measured size at the default stops", () => {
     const vars = browseListVars(
-      { browseFontSize: BROWSE_SCALE_DEFAULT, browseLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
+      { browseFontSize: BROWSE_SCALE_DEFAULT, treeLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
       25,
     );
     expect(vars["--s-row-height"]).toBe("25px");

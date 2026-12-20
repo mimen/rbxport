@@ -114,6 +114,42 @@ fn the_identity_reply_matches_the_capture() {
 }
 
 #[test]
+fn link_identity_keeps_the_name_terminated_without_splitting_unicode() {
+    use rbl_prolink::{connect_identity, CONNECT_IDENTITY_LEN, CONNECT_IDENTITY_NAME_UNITS};
+
+    let prefix = "A".repeat(CONNECT_IDENTITY_NAME_UNITS - 2);
+    let exact = connect_identity(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, &format!("{prefix}🎧more"));
+    let name: Vec<_> = exact[40..].chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]])).collect();
+    assert_eq!(exact.len(), CONNECT_IDENTITY_LEN);
+    assert_eq!(name.last(), Some(&0));
+    assert_eq!(String::from_utf16(&name[..name.len() - 1]).unwrap(), format!("{prefix}🎧"));
+
+    let prefix = "A".repeat(CONNECT_IDENTITY_NAME_UNITS - 1);
+    let split = connect_identity(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, &format!("{prefix}🎧"));
+    assert_eq!(split[CONNECT_IDENTITY_LEN - 4..], [0; 4]);
+}
+
+#[test]
+fn link_media_label_keeps_the_header_name_and_terminates_unicode() {
+    let reply = rbl_prolink::MediaResponse {
+        name: REKORDBOX_NAME.to_owned(), device_number: REKORDBOX_DEVICE_NUMBER,
+        slot: rbl_prolink::SLOT_REKORDBOX, tracks: 2, playlists: 1,
+    };
+    let prefix = "A".repeat(29);
+    let encoded = reply.encode_with_label(&format!("{prefix}🎧more"));
+    let label: Vec<_> = encoded[0x2c..0x6c].chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]])).collect();
+    assert_eq!(rbl_prolink::status_device_name(&encoded).unwrap(), REKORDBOX_NAME);
+    assert_eq!(label.last(), Some(&0));
+    assert_eq!(String::from_utf16(&label[..31]).unwrap(), format!("{prefix}🎧"));
+
+    let prefix = "A".repeat(30);
+    let encoded = reply.encode_with_label(&format!("{prefix}🎧"));
+    assert_eq!(&encoded[0x68..0x6c], &[0; 4]);
+}
+
+#[test]
 fn the_rx3_device_property_exchange_matches_the_capture() {
     let query =
         rbl_prolink::DevicePropertyQuery::decode(&hex(CAPTURED_DEVICE_PROPERTY_QUERY)).unwrap();
@@ -614,11 +650,11 @@ const CAPTURED_LOAD_TRACK_PLAYER_2: &str =
 #[test]
 fn the_load_track_command_is_rekordboxs_byte_for_byte() {
     let to_player_1 =
-        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 1, 19_925_719);
+        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 1, "CDJ-3000", 19_925_719);
     assert_eq!(to_player_1.len(), rbl_prolink::LOAD_TRACK_LEN);
     assert_eq!(to_player_1, hex(CAPTURED_LOAD_TRACK_PLAYER_1));
     let to_player_2 =
-        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 2, 73_561_055);
+        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 2, "CDJ-3000", 73_561_055);
     assert_eq!(to_player_2, hex(CAPTURED_LOAD_TRACK_PLAYER_2));
 }
 
@@ -627,7 +663,7 @@ fn the_load_track_command_is_rekordboxs_byte_for_byte() {
 #[test]
 fn the_load_track_command_names_the_track_and_the_player() {
     let packet =
-        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 0x02, 0x1234_5678);
+        rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 0x02, "CDJ-3000", 0x1234_5678);
     assert_eq!(packet[0x0a], rbl_prolink::LOAD_TRACK_KIND);
     assert_eq!(
         rbl_prolink::status_device_name(&packet).unwrap(),
@@ -657,6 +693,41 @@ fn the_load_track_command_names_the_track_and_the_player() {
         packet[0x40], 0x01,
         "the player to load onto, counted from zero"
     );
+}
+
+/// #1391: the deck byte at `0x40` as rekordbox 7.2.19 writes it.
+/// `instPlayMusic` (`0x101b8c0a0`) calls `setDeckAIO` (`0x100179038`) for a
+/// destination named exactly `OPUS-QUAD` (players 9-12 become 0-3) and
+/// `setDeck` (`0x100178fe4`) otherwise (1-4 become 0-3; 9-10 and 11-12 each
+/// become 0-1). An XDJ-RX is players 11 and 12 at one address, so the deck
+/// byte is the only thing telling its two decks apart.
+#[test]
+fn the_load_track_command_names_an_all_in_one_deck_as_rekordbox_does() {
+    for (player, model, deck) in [
+        (1, "CDJ-3000", 0),
+        (2, "CDJ-3000", 1),
+        (3, "CDJ-3000", 2),
+        (4, "CDJ-3000", 3),
+        (11, "XDJ-RX", 0),
+        (12, "XDJ-RX", 1),
+        (9, "XDJ-RX3", 0),
+        (10, "XDJ-RX3", 1),
+        (11, "XDJ-RX3", 0),
+        (12, "XDJ-RX3", 1),
+        (11, "XDJ-RX2", 0),
+        (12, "XDJ-RX2", 1),
+        (9, "OPUS-QUAD", 0),
+        (10, "OPUS-QUAD", 1),
+        (11, "OPUS-QUAD", 2),
+        (12, "OPUS-QUAD", 3),
+        (11, "OPUS-QUAD-X", 0),
+    ] {
+        assert_eq!(rbl_prolink::load_track_deck_index(player, model), deck, "{model} player {player}");
+        let packet =
+            rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, player, model, 7);
+        assert_eq!(packet[0x40], deck, "{model} player {player}");
+        assert_eq!(packet[0x4b], 0x32, "{model} player {player}");
+    }
 }
 
 /// What a CDJ-3000 (EP122, player 3) sent back to our status port within a

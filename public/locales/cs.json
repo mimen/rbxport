@@ -1024,6 +1024,11 @@
   "weekly": "týdně",
   "Weekly": "Týdenní",
   "Updates download in the background and install after you quit.": "Aktualizace se stahují na pozadí a instalují se po ukončení.",
+  "Update channel": "Kanál aktualizací",
+  "Stable": "Stabilní",
+  "Nightly": "Noční",
+  "Nightly builds are newer but less tested. Back up your library before using one.": "Noční sestavení jsou novější, ale méně otestovaná. Před použitím si zazálohujte knihovnu.",
+  "This nightly build stays installed until a newer stable version is released.": "Toto noční sestavení zůstane nainstalované, dokud nevyjde novější stabilní verze.",
   "Downloading update": "Stahování aktualizace",
   "Support rbxport": "Podpora rbxport",
   "rbxport is free to use and independently developed by TRIODE.": "rbxport je zdarma k použití a nezávisle vyvinut společností TRIODE.",
@@ -1655,6 +1660,7 @@
   "The Microsoft Store installs this copy of rbxport's updates.": "Microsoft Store nainstaluje tuto kopii aktualizací rbxport.",
   "Nix installs this copy of rbxport's updates.": "Aktualizace této kopie rbxport instaluje Nix.",
   "The updater is not configured.": "Aktualizátor není nakonfigurován.",
+  "The update channel changed. Check for updates again.": "Kanál aktualizací se změnil. Vyhledejte aktualizace znovu.",
   "The update check could not reach the download server.": "Kontrola aktualizací nemohla dosáhnout stahovacího serveru.",
   "The update is already downloading.": "Aktualizace se již stahuje.",
   "The update could not be downloaded.": "Aktualizaci nelze stáhnout.",
@@ -1892,7 +1898,7 @@
   "Duplicated files": "Duplicated files",
   "Merge": "Merge",
   "Merge Duplicate Files": "Merge Duplicate Files",
-  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.",
+  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.",
   "Merged {count} duplicate.": "Merged {count} duplicate.",
   "Merged {count} duplicates.": "Merged {count} duplicates.",
   "Missing": "Missing",
@@ -2001,5 +2007,7 @@
   "the track disappeared during relocation": "Skladba během přemístění zmizela.",
   "unsafe analysis file location": "Umístění souboru analýzy není bezpečné.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Selhalo i obnovení analýzy: {restore}",
-  "{path} is not an absolute file path": "{path} není absolutní cesta k souboru."
+  "{path} is not an absolute file path": "{path} není absolutní cesta k souboru.",
+  "Line Space (Tree View)": "Rozteč řádků (Stromové zobrazení)",
+  "Line Space (Track List)": "Rozteč řádků (Seznam stop)"
 }

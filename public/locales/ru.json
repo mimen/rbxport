@@ -1031,6 +1031,11 @@
   "weekly": "еженедельно",
   "Weekly": "Еженедельно",
   "Updates download in the background and install after you quit.": "Обновления загружаются в фоновом режиме и устанавливаются после выхода.",
+  "Update channel": "Канал обновлений",
+  "Stable": "Стабильный",
+  "Nightly": "Ночной",
+  "Nightly builds are newer but less tested. Back up your library before using one.": "Ночные сборки новее, но хуже протестированы. Перед их использованием сделайте резервную копию библиотеки.",
+  "This nightly build stays installed until a newer stable version is released.": "Эта ночная сборка останется установленной до выхода более новой стабильной версии.",
   "Downloading update": "Загрузка обновления",
   "Support rbxport": "Поддержка rbxport",
   "rbxport is free to use and independently developed by TRIODE.": "rbxport бесплатен для использования и разработан TRIODE независимо.",
@@ -1659,6 +1664,7 @@
   "The Microsoft Store installs this copy of rbxport's updates.": "Магазин Microsoft устанавливает эту копию обновлений rbxport.",
   "Nix installs this copy of rbxport's updates.": "Обновления этой копии rbxport устанавливает Nix.",
   "The updater is not configured.": "Программа обновления не настроена.",
+  "The update channel changed. Check for updates again.": "Канал обновлений изменился. Проверьте обновления ещё раз.",
   "The update check could not reach the download server.": "Проверка обновлений не смогла достичь сервера загрузки.",
   "The update is already downloading.": "Обновление уже загружается.",
   "The update could not be downloaded.": "Обновление не удалось загрузить.",
@@ -1896,7 +1902,7 @@
   "Duplicated files": "Duplicated files",
   "Merge": "Merge",
   "Merge Duplicate Files": "Merge Duplicate Files",
-  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.",
+  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.",
   "Merged {count} duplicate.": "Merged {count} duplicate.",
   "Merged {count} duplicates.": "Merged {count} duplicates.",
   "Missing": "Missing",
@@ -2003,5 +2009,7 @@
   "the track disappeared during relocation": "Трек исчез во время перемещения.",
   "unsafe analysis file location": "Небезопасное расположение файла анализа.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Восстановить данные анализа также не удалось: {restore}",
-  "{path} is not an absolute file path": "{path} не является абсолютным путём к файлу."
+  "{path} is not an absolute file path": "{path} не является абсолютным путём к файлу.",
+  "Line Space (Tree View)": "Расстояние между строками (Представление в виде дерева)",
+  "Line Space (Track List)": "Расстояние между строками (Список дорожек)"
 }

@@ -45,14 +45,13 @@ import { EXTRA_COLUMNS, FIXED_WIDTH, reorderTarget, type ColumnKey, type ColumnS
 import { colorDot, colorNameOf, STOCK_COLOR_NAMES, useColorNames } from "@/store/useColorNames";
 import { COLOR_CHOICES } from "@/views/info/fields";
 import { useTranslation } from "@/i18n";
-import { browseListVars, browseRowScale, formatKey } from "@/lib/preferences";
+import { browseListVars, browseRowScale, browserKeyDisplay, formatKey, type BrowserKeyDisplay } from "@/lib/preferences";
 import { trafficLightLit, type TrafficLightReach } from "@/lib/camelot";
 import { TickIcon } from "@/components/icons";
 import type { ArtworkMode, TrafficLightSource } from "@/lib/session";
 import type { ListPosition } from "@/lib/continuousPlay";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
 import { usePlayedTracks } from "@/store/usePlayedTracks";
-import type { KeyDisplay } from "@/ipc/types";
 import { ColumnMenu } from "./ColumnMenu";
 import { createDragAutoscroll } from "@/lib/dragAutoscroll";
 import { setRowDragImage } from "./dragGhost";
@@ -446,8 +445,7 @@ const TrackRow = memo(function TrackRow({
   loaded: boolean;
   index: number;
   columns: readonly ColumnSpec[];
-  /** Preferences: `Ebm` or `2A`. */
-  keyDisplay: KeyDisplay;
+  keyDisplay: BrowserKeyDisplay;
   /** The keys the Key cell offers; null until fetched. */
   keyChoices: readonly string[] | null;
   /** The Key cell opened: fetch the list. */
@@ -1209,7 +1207,8 @@ export const TrackTable = memo(function TrackTable({
   const extraColumns = useMemo(() => [...EXTRA_COLUMNS, "dateAdded", "releaseDate"].filter((key) => columns.some((column) => column.key === key)), [columns]);
   const view = useTrackView(spec, libraryGeneration, pendingEdits, seed, extraColumns);
   const played = usePlayedTracks();
-  const { keyDisplay, previewCueMarkers, tooltips } = preferences.view;
+  const { previewCueMarkers, tooltips } = preferences.view;
+  const keyDisplay = browserKeyDisplay(preferences.view);
   // The keys the Keyboard pane's preset and the person's own changes give.
   const keyOverrides = keyMap(preferences.keyboard);
   const tip = useTooltip();
@@ -1289,7 +1288,8 @@ export const TrackTable = memo(function TrackTable({
   // is where in the heading it was taken, so the floating copy stays under
   // the pointer at the same place.
   const reorder = useRef<{ key: ColumnKey; x: number; grab: number; moved: boolean } | null>(null);
-  // Set when a drag finishes, so the click that follows does not also sort.
+  // Set when a drag finishes, so that gesture's own click does not also sort.
+  // Cleared by the next press on a heading.
   const draggedRef = useRef(false);
   const headRef = useRef<HTMLDivElement>(null);
   // The floating copy of the heading being dragged. Moved by its own style
@@ -1488,12 +1488,30 @@ export const TrackTable = memo(function TrackTable({
   // clicking a row. Enter (loading Player 1) and the arrows the deck owns are
   // handled elsewhere; this only moves the browser's cursor.
   const platform = useMemo(detectPlatform, []);
+  // [OBS] rekordbox 7.3.0.0379 arm64: CustomListViewport::selectRow
+  // @0x100ed190c uses the Scroll Center preference for directional selection
+  // once the cursor crosses the middle, with ordinary scrolling for short
+  // viewports. CustomListBox::mouseWheelMove scrolls the viewport independently.
+  const scrollCursor = useCallback((index: number, from: number | null) => {
+    const scroller = scrollRef.current;
+    const available = (scroller?.clientHeight ?? 0) - COL_HEADER_H;
+    if (preferences.view.centerSelectedTrack && scroller && from !== null && available >= rowH * 5) {
+      const center = (index + 0.5) * rowH - available / 2;
+      const crossedCenter = index < from ? center < scroller.scrollTop
+        : index > from && center > scroller.scrollTop;
+      if (crossedCenter) {
+        virtualizer.scrollToOffset(Math.max(0, center));
+        return;
+      }
+    }
+    virtualizer.scrollToIndex(index);
+  }, [preferences.view.centerSelectedTrack, rowH, virtualizer]);
   const moveCursor = useCallback(
-    (to: number) => {
+    (to: number, from: number | null) => {
       const count = view.count;
       if (count === 0) return;
       const index = Math.max(0, Math.min(to, count - 1));
-      virtualizer.scrollToIndex(index);
+      scrollCursor(index, from);
       const row = view.rowAt(index);
       if (row) {
         setSelection({ ids: new Set([row.id]), anchorIndex: index });
@@ -1510,7 +1528,7 @@ export const TrackTable = memo(function TrackTable({
         );
       });
     },
-    [view, virtualizer],
+    [view, scrollCursor],
   );
   // Selects the track's first row in this list, scrolling it to the middle
   // only when it is not wholly on screen (rekordbox's `browseCenterAt`).
@@ -1637,7 +1655,7 @@ export const TrackTable = memo(function TrackTable({
   const cursorCommand = (move: CursorMove) => () => {
     if (view.count === 0) return false;
     const page = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? 0) / rowH) - 1);
-    const go = (at: number | null) => moveCursor(cursorTarget(move, at, firstIndex, page, view.count));
+    const go = (at: number | null) => moveCursor(cursorTarget(move, at, firstIndex, page, view.count), at);
     // With the cursor row ⌘-clicked off, the keys go from the topmost
     // selected row (see `SelectionState.cursorIndex`), which takes the ids.
     if (cursorNeedsList(selection) && move !== "toTop" && move !== "toBottom") {
@@ -1654,7 +1672,7 @@ export const TrackTable = memo(function TrackTable({
   // held key's repeats each take a step. With no row of this list selected
   // (nothing at all, or only rows of the list shown before or hidden by a
   // search) the key is a plain cursor move, as rekordbox's is.
-  const followCursor = useRef(false);
+  const followCursor = useRef<{ from: number | null } | null>(null);
   const extendCommand = (move: ExtendMove) => () => {
     if (view.count === 0) return false;
     const plain = cursorCommand(move === "extendUp" ? "moveUp" : "moveDown");
@@ -1668,7 +1686,7 @@ export const TrackTable = memo(function TrackTable({
       setSelection((s) => {
         const extended = extendSelection(s, move, listed);
         if (!extended) return s;
-        followCursor.current = true;
+        followCursor.current ??= { from: preferences.view.centerSelectedTrack ? cursorIn(s, listed) : null };
         return extended.selection;
       });
     });
@@ -1677,11 +1695,12 @@ export const TrackTable = memo(function TrackTable({
   // The extended row is scrolled into view, as rekordbox's
   // `selectRowInternal` does for it.
   useEffect(() => {
-    if (!followCursor.current) return;
-    followCursor.current = false;
+    const follow = followCursor.current;
+    if (!follow) return;
+    followCursor.current = null;
     const at = cursorOf(selection);
-    if (at !== null && at < view.count) virtualizer.scrollToIndex(at);
-  }, [selection, view.count, virtualizer]);
+    if (at !== null && at < view.count) scrollCursor(at, follow.from);
+  }, [selection, view.count, scrollCursor]);
   useCommands({
     // The ids come from the backend, which resolves them for every row of
     // the view — including the ones that were never scrolled into range and
@@ -2435,7 +2454,12 @@ export const TrackTable = memo(function TrackTable({
             // drag-and-drop: marking the heading `draggable` makes the browser
             // treat a plain click as the start of a drag and swallow it, which
             // stopped the heading sorting at all.
-            if (e.button !== 0 || col.fixed) return;
+            if (e.button !== 0) return;
+            // Each press starts a new gesture, as JUCE's header clears its drag
+            // state on mouseDown. A drag let go off its heading fires no click
+            // there to consume the flag, which then swallowed the next click (#1365).
+            draggedRef.current = false;
+            if (col.fixed) return;
             const box = e.currentTarget.getBoundingClientRect();
             reorder.current = { key: col.key, x: e.clientX, grab: e.clientX - box.left, moved: false };
           }}

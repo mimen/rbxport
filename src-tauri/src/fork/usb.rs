@@ -280,7 +280,7 @@ fn build(state: &AppState, request: &SelectionRequest) -> AppResult<Answer> {
             let chosen = ExportSelection::from_playlists(state, &library, &share, playlists, *automatic)?;
             chosen.for_stick_bound(state, &library, &share, stick, delete, &volume)?.into_owned()
         }
-        Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, &volume, playlist, delete)?,
+        Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, &volume, playlist, delete, true)?,
         Op::Tracks { tracks } => crate::commands::track_export_selection(state, &library, &share, stick, &volume, tracks)?,
     };
     let files = host_files(&selection.tracks);

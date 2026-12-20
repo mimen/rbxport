@@ -32,6 +32,7 @@ mod fork_date_created; // fork: date-created
 pub mod xml;
 mod schema;
 pub mod track_path;
+pub mod usn;
 
 use std::{
     path::{Path, PathBuf},

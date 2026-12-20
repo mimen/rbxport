@@ -345,6 +345,15 @@ function makeTree(playlistFixture: PlaylistFixture): TreeNode[] {
   return nodes;
 }
 
+/** The iTunes column's library, wherever the mock is asked to read it. */
+const MOCK_ITUNES_TREE: TreeNode[] = [
+  { id: "itunes:0", name: "Chill", kind: "folder", depth: 1 },
+  { id: "itunes:1", name: "Airplane x Coding", kind: "playlist", depth: 2 },
+  { id: "itunes:2", name: "SHOWS", kind: "folder", depth: 1 },
+  { id: "itunes:3", name: "Green Day Essentials", kind: "playlist", depth: 2 },
+  { id: "itunes:4", name: "The Police Essentials", kind: "playlist", depth: 1 },
+];
+
 const collator = new Intl.Collator("en", { sensitivity: "base", numeric: true });
 
 /** A detail field as a number, 0 when the row does not carry it. */
@@ -1380,15 +1389,19 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // (#508); a removal of nothing records nothing.
     removeFromTagList: (tracks) => recordTagListRemoval("Remove from Tag List", (t) => !tracks.includes(t)),
     clearTagList: () => recordTagListRemoval("Clear Tag List", () => false),
-    // The mock's collection is fixed, so a merge takes the copies out of the
-    // playlists and out of the duplicate list; undo puts both back.
+    // The mock's collection is fixed, so a merge puts the representative on
+    // the end of each playlist that held a copy and not it (#1377), takes
+    // the copies out of the playlists and out of the duplicate list; undo
+    // puts all of it back.
     mergeDuplicates: (representative, others) => {
       if (others.length === 0 || others.includes(representative)) {
         return Promise.reject(new Error("Choose a representative and at least one other copy."));
       }
       const before = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
       for (const [playlist, members] of membership) {
-        membership.set(playlist, members.filter((t) => !others.includes(t)));
+        const held = members.some((t) => others.includes(t)) && !members.includes(representative);
+        const kept = members.filter((t) => !others.includes(t));
+        membership.set(playlist, held ? [...kept, representative] : kept);
       }
       const after = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
       for (const id of others) mergedAway.add(id);
@@ -2330,6 +2343,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
 
   return {
     rekordboxBrowseSettings: () => Promise.resolve(null),
+    rekordboxViewColors: () => Promise.resolve({ hotCueColorType: null, waveformColorType: null }),
+    setHotCueColor: () => Promise.resolve(),
     librarySummary: () =>
       ready
         ? wait<LibrarySummary>({
@@ -2709,7 +2724,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           }
           reports.push({ path, report, ejected });
           if (automatic) autoSync.add(path);
-          else autoSync.delete(path);
+          else if (automatic === false) autoSync.delete(path);
           tell("done");
           tellExport(path, "done", 100);
         } else {
@@ -2742,8 +2757,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     validateExportFiles: () => wait([]),
     smartRule: (playlist) => wait(smartRules.get(playlist) ?? { logic: "all", conditions: [] }),
     importUsb: () => Promise.resolve({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, unchanged: 0 }),
-    ejectDevice: async (path) => {
-      const index = devices.findIndex(device => device.path === path);
+    ejectDevice: async (path, volumeId) => {
+      const index = devices.findIndex(device => device.path === path && (!volumeId || device.volumeId === volumeId));
       if (index < 0) throw new Error("That device is no longer connected.");
       devices.splice(index, 1);
       await wait(undefined);
@@ -3086,6 +3101,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // releases on, with a changelog shaped like the real one, and its
     // download runs at a believable pace so the bar can be watched. Once
     // downloaded it stays downloaded, as the shell's does.
+    setUpdateChannel: () => wait(undefined),
     checkForUpdate: () =>
       wait<UpdateCheck>({
         ready: updateReady,
@@ -3367,12 +3383,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     playedTracks: () => wait([...new Set([...deckPlayed, ...(linkMode === "on" ? linkPlayed : [])])].sort()),
     resetPlayedTracks: () => {
-      const had = deckPlayed.size + linkPlayed.size > 0;
-      deckPlayed.clear();
+      const had = linkPlayed.size > 0;
       linkPlayed.clear();
       if (had) playedChanged();
       return wait(undefined);
     },
+    setResetLinkColorsOnExit: () => wait(undefined),
     onPlayedChanged: (listener) => {
       playedListeners.add(listener);
       return () => playedListeners.delete(listener);
@@ -3619,17 +3635,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     exportLoopWav: () => wait(null),
     importItunes: () => wait(null),
-    itunesDefaultLibrary: () => wait({
-      path: "/Users/dj/Music/Music/Library.xml",
-      tree: [
-        { id: "itunes:0", name: "Chill", kind: "folder", depth: 1 },
-        { id: "itunes:1", name: "Airplane x Coding", kind: "playlist", depth: 2 },
-        { id: "itunes:2", name: "SHOWS", kind: "folder", depth: 1 },
-        { id: "itunes:3", name: "Green Day Essentials", kind: "playlist", depth: 2 },
-        { id: "itunes:4", name: "The Police Essentials", kind: "playlist", depth: 1 },
-      ],
-    }),
+    itunesDefaultLibrary: () => wait({ path: "/Users/dj/Music/Music/Library.xml", tree: MOCK_ITUNES_TREE }),
     chooseItunesLibrary: () => wait(null),
+    itunesLibraryAt: (path) => wait({ path, tree: MOCK_ITUNES_TREE }),
     importItunesSelected: (_path, ids) => wait({ imported: ids.length, existing: 0, skipped: [], playlists: ids.length, cues: 0, tracks: [] }),
     // The mock's phrases are drawn from a table, not a file: nothing to cut.
     editPhrase: () => wait(false),
@@ -3851,6 +3859,26 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The device tabs. Held per stick so a change survives switching tabs
     // and devices, the way a written file would.
     deviceSettings: (path) => wait(copySettings(settingsOf(path))),
+    inspectDeviceCatalogs: (path) => wait({
+      state: settingsOf(path).hasDeviceLibrary || settingsOf(path).hasOneLibrary ? "beforeSyncCore" : "empty",
+      files: [],
+      oneLibrary: null,
+      syncCore: null,
+      differences: [],
+      proposedRenames: [],
+    }),
+    recoverDeviceCatalogs: () => wait(undefined),
+    applyDevicePlaylistMigration: () => Promise.reject(new Error("Device catalog writes require the desktop app.")),
+    reviewDeviceDuplicates: () => wait({ revision: "", canRemove: false, groups: [] }),
+    removeDeviceDuplicates: () => Promise.reject(new Error("Device catalog writes require the desktop app.")),
+    deviceCatalogBackups: () => wait([]),
+    backupDeviceCatalogs: () => Promise.reject(new Error("Device catalog backups require the desktop app.")),
+    previewDeviceCatalogRestore: () => Promise.reject(new Error("Device catalog restore requires the desktop app.")),
+    restoreDeviceCatalogs: () => Promise.reject(new Error("Device catalog restore requires the desktop app.")),
+    deviceLibraryBackups: () => wait({ onEject: false, backups: [] }),
+    setDeviceLibraryBackupOnEject: () => Promise.reject(new Error("Automatic device backup requires the desktop app.")),
+    backupDeviceLibrary: () => Promise.reject(new Error("Device library backups require the desktop app.")),
+    restoreDeviceLibrary: () => Promise.reject(new Error("Device library restore requires the desktop app.")),
     jogImage: (path, volumeId, action, source) => {
       if (path !== null && !devices.some(device => device.path === path && device.volumeId === volumeId)) {
         return Promise.reject(new Error("That device is no longer connected."));
@@ -3904,20 +3932,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The mock's sticks carry their settings from the start, so there is
     // nothing to give; what the stick holds comes back.
     writeDeviceDefaults: (path) => wait(copySettings(settingsOf(path))),
-    saveDeviceSettings: (path, settings) => {
+    saveDeviceSettings: (path, settings, observed) => {
       const current = settingsOf(path);
-      // Only owned menus can change without a OneLibrary settings owner.
-      const next: DeviceSettings = current.hasLibrarySettings
-        ? { ...copySettings(settings), hasDevSetting: true }
-        : {
-            ...current,
-            ...(current.hasMenuSettings ? { categories: settings.categories, sorts: settings.sorts, subColumn: settings.subColumn } : {}),
-            hasDevSetting: true,
-            waveformColor: settings.waveformColor,
-            waveformPosition: settings.waveformPosition,
-            overviewWaveform: settings.overviewWaveform,
-            keyDisplay: settings.keyDisplay,
-          };
+      const display = ["waveformColor", "waveformPosition", "overviewWaveform", "keyDisplay"] as const;
+      const menus = ["categories", "sorts", "subColumn"] as const;
+      const library = ["deviceName", "backgroundColorType", "colors"] as const;
+      const changed = (field: keyof DeviceSettings) => JSON.stringify(observed[field]) !== JSON.stringify(settings[field]);
+      const conflict = () => Promise.reject(Object.assign(
+        new Error("The device settings changed. Reopen the device and try again."),
+        { kind: "conflict" },
+      ));
+      if ((menus.some(changed) && (!current.hasMenuSettings || current.hasOneLibrary !== observed.hasOneLibrary))
+        || (library.some(changed) && !current.hasLibrarySettings)
+        || (changed("deviceLibraryBackgroundColorType") && current.deviceLibraryBackgroundColorType == null)) return conflict();
+
+      const next = copySettings(current);
+      for (const field of [...display, ...menus, ...library, "deviceLibraryBackgroundColorType"] as const) {
+        if (!changed(field)) continue;
+        const latest = JSON.stringify(current[field]);
+        if (latest !== JSON.stringify(observed[field]) && latest !== JSON.stringify(settings[field])) return conflict();
+        Object.assign(next, { [field]: settings[field] });
+      }
+      next.hasDevSetting ||= display.some(changed);
       deviceSettings.set(path, next);
       return wait(copySettings(next));
     },
@@ -3997,6 +4033,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     devicePlaylistAddFiles: (path, format, playlist, tracks) => {
       try {
         return wait(stickLibraries.addFiles(path, format, playlist, tracks));
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    },
+    devicePlaylistAddCollection: (path, format, playlist, tracks, { duplicates }) => {
+      try {
+        const rows = stickLibraries.collectionTracks(path, format, [...tracks], tracks);
+        if (rows.some((row) => row === null)) throw new Error("A track is no longer in the collection.");
+        const edit = { kind: "add" as const, playlist, tracks: rows as string[], duplicates };
+        const result = stickLibraries.edit(path, format, edit);
+        for (const library of stickLibraries.libraries(path)) {
+          if (library.format !== format) stickLibraries.edit(path, library.format, edit);
+        }
+        return wait(result);
       } catch (error) {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }

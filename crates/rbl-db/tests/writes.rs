@@ -573,6 +573,56 @@ fn setting_a_playlists_tracks_replaces_them_in_the_order_given() {
     assert_eq!(f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'"), usn);
 }
 
+/// #1375: a repeated sync sets most playlists to what they already hold.
+/// That is answered by a read: no backup, no USN, no write.
+#[test]
+fn setting_a_playlist_to_what_it_holds_takes_no_backup_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = fixture::build(dir.path(), Shape::default()).unwrap();
+    let backups = dir.path().join("backups");
+    let mut writer = Writer::open(location, &backups).unwrap();
+    let list = playlist_id(0);
+    let held: Vec<String> = {
+        let mut stmt = writer.library().connection().prepare(
+            "SELECT ContentID FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo",
+        ).unwrap();
+        stmt.query_map([&list], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert!(!held.is_empty());
+
+    let (changed, replacement) = writer.set_tracks_with_undo(&list, &held).unwrap();
+    assert_eq!((changed.rows, changed.usn), (0, 0));
+    assert!(replacement.is_none());
+    assert!(!backups.exists(), "nothing was written, so nothing was backed up");
+
+    // A change still goes through the guarded write.
+    let reversed: Vec<String> = held.iter().rev().cloned().collect();
+    assert!(writer.set_tracks(&list, &reversed).unwrap().rows > 0);
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+}
+
+/// #1375: replacing a playlist counts its USNs up from one read; every row
+/// still has its own, in the order written, and the counter ends on the last.
+#[test]
+fn replacing_a_playlists_tracks_numbers_each_row_with_its_own_usn() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
+    let before = f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'");
+
+    let changed = f.writer.set_tracks(&list, &[track_id(4), track_id(3)]).unwrap();
+
+    let usns: Vec<i64> = {
+        let mut stmt = f.conn().prepare(
+            "SELECT rb_local_usn FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_usn > ?2 ORDER BY rb_local_usn",
+        ).unwrap();
+        stmt.query_map(params![list, before], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(usns, (before + 1..=before + 5).collect::<Vec<_>>(), "three tombstones, then two new rows");
+    assert_eq!(changed.usn, before + 5);
+    assert_eq!(f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'"), before + 5);
+}
+
 /// #501: the rows `set_tracks_with_undo` tombstoned and wrote, for several
 /// playlists at once, swap back and forth exactly: the same row ids, in the
 /// same order, numbered 1..N, in one transaction for every playlist.
@@ -2642,7 +2692,8 @@ fn a_rekordbox_xml_document_is_imported_with_its_playlists_and_cues() {
     let mut seen = Vec::new();
     let report = xml::import(&mut f.writer, &parsed, &mut |done, total| seen.push((done, total))).unwrap();
     assert_eq!((report.imported, report.existing, report.skipped.len(), report.playlists, report.cues), (2, 0, 1, 2, 3));
-    assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)]);
+    // Told as each batch of files lands; three tracks are one batch.
+    assert_eq!(seen, vec![(3, 3)]);
     assert!(report.skipped[0].contains("gone.wav"));
 
     let (rating, comment): (i64, String) = f
@@ -3501,6 +3552,35 @@ fn turning_my_tag_comments_on_and_off_rewrites_every_tagged_track_and_undoes_at_
     f.writer.step_track_edits_at_once(&erased, true).unwrap();
     f.writer.step_track_edits_at_once(&edits, true).unwrap();
     assert_eq!(comment_of(&f, &track_id(1)).as_deref(), Some("Bandcamp"));
+}
+
+/// A library with a non-numeric `rb_local_usn` (stored as text, which a
+/// `BIGINT` column keeps when the value is not a number) refused every
+/// write with "Invalid column type Text ... COALESCE(MAX(rb_local_usn), 0)"
+/// (#1369). Text sorts above every number in SQLite, so `MAX` landed on it;
+/// the next number must still come after the highest numeric one.
+#[test]
+fn a_text_update_number_in_the_library_does_not_block_writing() {
+    use rbl_db::fixture::MY_TAG_PEAK;
+    let mut f = fixture();
+    f.writer.set_my_tags(&track_id(1), &[MY_TAG_PEAK.to_owned()]).unwrap();
+    f.writer.set_comment(&track_id(1), "one").unwrap();
+    let highest = f.count(
+        "SELECT MAX(u) FROM (SELECT MAX(rb_local_usn) u FROM djmdContent
+         UNION ALL SELECT MAX(rb_local_usn) FROM djmdPlaylist
+         UNION ALL SELECT MAX(rb_local_usn) FROM djmdSongPlaylist
+         UNION ALL SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount')",
+    );
+    f.conn().execute("UPDATE djmdContent SET rb_local_usn = '' WHERE ID = ?1", [track_id(2)]).unwrap();
+    f.conn().execute("UPDATE djmdPlaylist SET rb_local_usn = 'x' WHERE ID = ?1", [playlist_id(0)]).unwrap();
+    assert_eq!(f.one::<String>("SELECT typeof(rb_local_usn) FROM djmdContent WHERE ID = ?1", &[&track_id(2)]), "text");
+
+    let (changed, edits) = f.writer.write_my_tag_comments_with_undo(true).unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(comment_of(&f, &track_id(1)).as_deref(), Some("one /* Peak */"));
+    assert_eq!(changed.usn, highest + 1);
+    assert_eq!(local_usn_of(&f, &track_id(1)), highest + 1);
+    assert_eq!(counter(&f), highest + 1);
 }
 
 #[test]
@@ -6108,6 +6188,55 @@ fn track_deletion_undoes_and_redoes_with_playlist_order() {
     assert!(matches!(f.writer.undo_track_deletion(&removal), Err(DbError::Conflict(_))));
     assert_eq!(f.track_numbers(&list), numbers, "nothing written");
     assert_eq!(live(&f, &track_id(1)), 0, "nothing written");
+}
+
+/// #1377: a merge puts the keeper on the end of each ordinary playlist that
+/// held a removed copy and not the keeper, once, with a USN of its own and
+/// the counter moved; an intelligent playlist gets nothing; Undo and Redo
+/// replay the whole merge in one transaction each, onto the same rows.
+#[test]
+fn a_merge_puts_the_keeper_into_the_copies_playlists() {
+    let mut f = fixture();
+    let set = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&set, &[track_id(20), track_id(21), track_id(22), track_id(23)]).unwrap();
+    let held = f.writer.create_playlist("Held", ROOT).unwrap();
+    f.writer.add_tracks(&held, &[track_id(24), track_id(21)]).unwrap();
+    // A stray membership under an intelligent playlist is not a list the
+    // keeper can be added to.
+    let smart = f.writer.create_smart_playlist("Smart", ROOT, |_| "<NODE/>".to_owned()).unwrap();
+    f.conn().execute(
+        "INSERT INTO djmdSongPlaylist (ID, PlaylistID, ContentID, TrackNo, UUID, rb_local_deleted, created_at, updated_at)
+         VALUES ('stray-1377', ?1, ?2, 1, 'stray-1377-uuid', 0, '2026-01-01', '2026-01-01')",
+        params![smart, track_id(21)],
+    ).unwrap();
+    let counter = |f: &Fixture| f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'");
+    let start = counter(&f);
+    let before = (members_of(&f, &set), members_of(&f, &held));
+
+    let (_, merge) = f.writer.merge_duplicates_with_undo(&track_id(24), &[track_id(21), track_id(23), track_id(21)]).unwrap();
+    assert_eq!(merge.tracks(), [track_id(21), track_id(23)]);
+    assert_eq!(merge.playlists().collect::<Vec<_>>(), [set.as_str()], "only the playlist without the keeper");
+    let set_after = members_of(&f, &set);
+    let tracks = |rows: &[(String, String, i64)]| rows.iter().map(|(_, track, number)| (track.clone(), *number)).collect::<Vec<_>>();
+    assert_eq!(tracks(&set_after), [(track_id(20), 1), (track_id(22), 2), (track_id(24), 3)], "once, on the end, closed up");
+    assert_eq!(tracks(&members_of(&f, &held)), [(track_id(24), 1)], "a playlist with the keeper gets no second entry");
+    let added = &set_after[2].0;
+    let added_usn: i64 = f.one("SELECT rb_local_usn FROM djmdSongPlaylist WHERE ID = ?1", &[added]);
+    assert!(added_usn > start && counter(&f) > added_usn, "the new row has a USN of its own and the counter moved past it");
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongPlaylist WHERE PlaylistID IN (SELECT ID FROM djmdPlaylist WHERE Attribute = 4) AND ContentID = '10024'"), 0);
+
+    f.writer.undo_track_merge(&merge).unwrap();
+    assert_eq!((members_of(&f, &set), members_of(&f, &held)), before, "same rows, same numbers");
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdContent WHERE ID IN ('10021', '10023') AND rb_local_deleted = 0"), 2);
+    f.writer.redo_track_merge(&merge).unwrap();
+    assert_eq!(members_of(&f, &set), set_after, "the same rows again");
+
+    // A playlist changed since refuses the Undo, writing nothing.
+    f.writer.add_tracks(&set, &[track_id(30)]).unwrap();
+    let changed = members_of(&f, &set);
+    assert!(matches!(f.writer.undo_track_merge(&merge), Err(DbError::Conflict(_))));
+    assert_eq!(members_of(&f, &set), changed);
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdContent WHERE ID = '10021' AND rb_local_deleted = 0"), 0);
 }
 
 /// A playlist's live membership rows as (row id, track id, `TrackNo`), in order.

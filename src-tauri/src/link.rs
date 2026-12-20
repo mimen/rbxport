@@ -186,6 +186,11 @@ impl Source for StateSource {
     fn key_order(&self) -> rbl_link::KeyOrder {
         self.3
     }
+    /// Read per request, so a choice made while LINK is on reaches the next
+    /// track a player loads.
+    fn hot_cue_colour(&self) -> rbl_anlz::cues::HotCueColourType {
+        self.0.upgrade().map(|state| state.hot_cue_colour()).unwrap_or_default()
+    }
     fn root_categories(&self) -> Vec<rbl_link::RootCategory> {
         let Some(state) = self.0.upgrade() else {
             return rbl_link::RootCategory::defaults();
@@ -274,6 +279,11 @@ impl Source for StateSource {
     }
 
     fn played_changed(&self) {
+        if let Some(state) = self.0.upgrade() {
+            if let Err(error) = state.save_link_marks() {
+                tracing::warn!(%error, "could not retain LINK played colors");
+            }
+        }
         (self.1)(PLAYED_CHANGED, serde_json::Value::Null);
     }
 
@@ -457,6 +467,7 @@ impl Session {
         interface: Option<&str>,
         device_settings: rbl_prolink::DeviceSettings,
         key_order: rbl_link::KeyOrder,
+        export_name: Option<&str>,
         report: F,
         library_changed: LibraryEvents,
     ) -> Result<Self, String>
@@ -526,6 +537,7 @@ impl Session {
             Ports::REKORDBOX,
             Some(unsupported_command_reporter),
             state.link_played(),
+            export_name,
         )
         .map_err(|e| e.to_string())?;
         let rx3_activation = match rx3 {
@@ -900,6 +912,18 @@ pub fn refusal() -> Option<String> {
 mod grid_offset_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn players_are_sent_the_hot_cue_color_chosen_while_link_is_on() {
+        use rbl_anlz::cues::HotCueColourType;
+        let state = Arc::new(AppState::new());
+        let source = StateSource(Arc::downgrade(&state), Arc::new(|_, _| {}),
+            rbl_prolink::DeviceSettings::default(), rbl_link::KeyOrder::Musical);
+        for colour in [HotCueColourType::Cdj, HotCueColourType::Cold1] {
+            state.set_hot_cue_colour(colour);
+            assert_eq!(source.hot_cue_colour(), colour);
+        }
+    }
 
     #[test]
     fn player_tag_edits_persist_and_refresh_without_replacing_the_track_index() {

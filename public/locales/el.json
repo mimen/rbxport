@@ -1028,6 +1028,11 @@
   "weekly": "εβδομαδιαία",
   "Weekly": "Εβδομαδιαία",
   "Updates download in the background and install after you quit.": "Λήψη ενημερώσεων στο παρασκήνιο και εγκατάσταση μετά την έξοδο.",
+  "Update channel": "Κανάλι ενημερώσεων",
+  "Stable": "Σταθερό",
+  "Nightly": "Nightly",
+  "Nightly builds are newer but less tested. Back up your library before using one.": "Οι εκδόσεις nightly είναι νεότερες αλλά λιγότερο δοκιμασμένες. Δημιουργήστε αντίγραφο ασφαλείας της βιβλιοθήκης σας πριν χρησιμοποιήσετε κάποια.",
+  "This nightly build stays installed until a newer stable version is released.": "Αυτή η έκδοση nightly παραμένει εγκατεστημένη μέχρι να κυκλοφορήσει νεότερη σταθερή έκδοση.",
   "Downloading update": "Λήψη ενημέρωσης",
   "Support rbxport": "Υποστήριξη rbxport",
   "rbxport is free to use and independently developed by TRIODE.": "Το rbxport είναι δωρεάν στη χρήση και αναπτύχθηκε ανεξάρτητα από το TRIODE.",
@@ -1656,6 +1661,7 @@
   "The Microsoft Store installs this copy of rbxport's updates.": "Το Microsoft Store εγκαθιστά αυτό το αντίγραφο των ενημερώσεων του rbxport.",
   "Nix installs this copy of rbxport's updates.": "Το Nix εγκαθιστά τις ενημερώσεις αυτού του αντιγράφου του rbxport.",
   "The updater is not configured.": "Το πρόγραμμα ενημέρωσης δεν έχει ρυθμιστεί.",
+  "The update channel changed. Check for updates again.": "Το κανάλι ενημερώσεων άλλαξε. Ελέγξτε ξανά για ενημερώσεις.",
   "The update check could not reach the download server.": "Ο έλεγχος ενημέρωσης δεν μπόρεσε να φτάσει στον διακομιστή λήψεων.",
   "The update is already downloading.": "Η ενημέρωση γίνεται ήδη λήψη.",
   "The update could not be downloaded.": "Δεν ήταν δυνατή η λήψη της ενημέρωσης.",
@@ -1893,7 +1899,7 @@
   "Duplicated files": "Duplicated files",
   "Merge": "Merge",
   "Merge Duplicate Files": "Merge Duplicate Files",
-  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.",
+  "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.": "Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.",
   "Merged {count} duplicate.": "Merged {count} duplicate.",
   "Merged {count} duplicates.": "Merged {count} duplicates.",
   "Missing": "Missing",
@@ -2002,5 +2008,7 @@
   "the track disappeared during relocation": "Το κομμάτι εξαφανίστηκε κατά τον νέο εντοπισμό.",
   "unsafe analysis file location": "Η τοποθεσία του αρχείου ανάλυσης δεν είναι ασφαλής.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Απέτυχε και η επαναφορά της ανάλυσης: {restore}",
-  "{path} is not an absolute file path": "Η διαδρομή {path} δεν είναι απόλυτη διαδρομή αρχείου."
+  "{path} is not an absolute file path": "Η διαδρομή {path} δεν είναι απόλυτη διαδρομή αρχείου.",
+  "Line Space (Tree View)": "Κενό γραμμής (Προβολή δέντρου)",
+  "Line Space (Track List)": "Κενό γραμμής (Λίστα κομματιών)"
 }
