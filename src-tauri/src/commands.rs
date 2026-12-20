@@ -2381,7 +2381,7 @@ impl ExportSelection {
 
     /// `recover_with` is the reserved volume when this may recover the stick,
     /// and `None` for a read-only preview that must not touch it.
-    fn for_stick_inspected<'a>(
+    pub(crate) fn for_stick_inspected<'a>( // fork: remote-usb
         &'a self, state: &AppState, library: &rbl_index::Library, share: &std::path::Path,
         destination: &std::path::Path, delete_unlisted_music: bool,
         recover_with: Option<&rbl_core::durable::VolumeIdentity>,
