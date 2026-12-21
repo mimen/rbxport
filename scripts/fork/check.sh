@@ -12,6 +12,35 @@ PATH="$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
 # The release cache holds release builds only; a test build there added 17G on 2026-12-07.
 [[ "${CARGO_TARGET_DIR:-}" == */rbxport-fork-release/* ]] && unset CARGO_TARGET_DIR
 [[ "$PWD" == *" "* ]] && export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rbxport-fork-target}"
+managed_target=false
+[[ "${CARGO_TARGET_DIR:-}" == "$HOME/.cache/rbxport-fork-target" ]] && managed_target=true
+
+# Debug info and incremental caches made ~/.cache/rbxport-fork-target grow to 42G on the Mac Mini
+# and churn 15-20 GiB per upstream sync under hourly Time Machine local snapshots (2026-12-21).
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
+prune_target_cache() {
+  local dir="$1" cap_kb=6291456 # 6 GiB
+  [[ -d "$dir" ]] || return 0
+  rm -rf "$dir/debug/incremental" "$dir/debug/examples" "$dir/debug/rbxport" "$dir/debug/rbxport.dSYM"
+  if [[ -d "$dir/debug/deps" ]]; then
+    find "$dir/debug/deps" -maxdepth 1 -type f -perm +111 ! -name '*.dylib' ! -name '*.so' -delete 2>/dev/null || true
+    find "$dir/debug/deps" -maxdepth 1 -name '*.dSYM' -exec rm -rf {} + 2>/dev/null || true
+    find "$dir/debug" -type f -mtime +3 -delete 2>/dev/null || true
+  fi
+  local size_kb
+  size_kb="$(du -sk "$dir" 2>/dev/null | awk '{print $1}')"
+  if [[ -n "$size_kb" && "$size_kb" -gt "$cap_kb" ]]; then
+    rm -rf "$dir"
+  fi
+}
+
+if $managed_target; then
+  prune_target_cache "$CARGO_TARGET_DIR"
+  trap 'prune_target_cache "$CARGO_TARGET_DIR"; du -sh "$CARGO_TARGET_DIR" 2>/dev/null || true' EXIT
+fi
+
 pnpm install --frozen-lockfile
 pnpm lint
 pnpm typecheck
@@ -21,7 +50,9 @@ pnpm test
 # Upstream already ignores their sibling, the_limiter_keeps_two_full_decks_under_its_ceiling (dc6ba4b1).
 # the_space_check_covers_a_large_cluster_stick needs statfs to report an exFAT image's 128 KiB clusters, which upstream
 # observed on macOS 26; this Mac's macOS 15 reports 4 KiB, so its first assertion fails before the space check runs.
-RB_LITE_TEST=1 cargo test --workspace -- \
+# Skip examples (--lib --bins --tests, plus --doc): cargo test builds ~4.2G of example binaries it never runs.
+RB_LITE_TEST=1 cargo test --workspace --lib --bins --tests -- \
   --skip the_space_check_covers_a_large_cluster_stick \
   --skip the_limiter_off_leaves_the_clamp_to_flat_top_the_sum \
   --skip paused_scrubs_on_either_deck_keep_emitting_audio_peaks_until_released
+RB_LITE_TEST=1 cargo test --workspace --doc

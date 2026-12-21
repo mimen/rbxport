@@ -49,6 +49,14 @@ export CARGO_TARGET_DIR="$cache/target"
 # Published outputs live on GitHub, and a run killed before its EXIT trap leaves its src-* behind.
 mkdir -p "$cache"
 find "$cache" -mindepth 1 -maxdepth 1 \( -name 'src-*' -o -name 'out-*' \) ! -name "src-$sha" ! -name "out-$sha" -exec rm -rf {} +
+rm -rf "$CARGO_TARGET_DIR/debug"
+if [[ -d "$CARGO_TARGET_DIR/$TARGET/release/deps" ]]; then
+  find "$CARGO_TARGET_DIR/$TARGET/release/deps" -type f -mtime +7 -delete 2>/dev/null || true
+fi
+if [[ -d "$CARGO_TARGET_DIR" ]]; then
+  target_kb="$(du -sk "$CARGO_TARGET_DIR" 2>/dev/null | awk '{print $1}')"
+  [[ -n "$target_kb" && "$target_kb" -gt 10485760 ]] && rm -rf "$CARGO_TARGET_DIR"
+fi
 git -C "$root" worktree prune
 bundle="$CARGO_TARGET_DIR/$TARGET/release/bundle"
 # A run killed before its trap leaves the directory without a worktree in it.
