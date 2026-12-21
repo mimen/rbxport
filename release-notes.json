@@ -1,8 +1,10 @@
 [
   {
-    "version": "1.14.0-nightly.202612200914",
+    "version": "1.14.0-nightly.202612201832",
     "date": "2026-12-20",
     "changes": [
+      "(New) Locate missing folders from a Path Mappings pane.",
+      "(New) Open playlists from a palette row above the browser.",
       "(New) Choose between Stable and Nightly updates in Preferences.",
       "(New) Set the line height of the tree and the track list separately.",
       "(New) Follow rekordbox's waveform and HOT CUE colours.",
@@ -10,6 +12,10 @@
       "(New) Center the selected track, show stored keys and keep LINK played colors.",
       "(New) Add Smart Cue, Gate Cue and a LINK Export Name.",
       "(New) Sync rekordbox 7.3 sticks without duplicating playlists or history.",
+      "(Fixed) Protect playback restarts from stale end callbacks.",
+      "(Fixed) Keep context menus open through pending scrolls.",
+      "(Fixed) Stop AIFF decoding at the sound chunk boundary.",
+      "(Fixed) Give a carried cover its own medium size from the stick.",
       "(Fixed) Show uncolored hot cues on players in the chosen HOT CUE color.",
       "(Fixed) Load onto the second deck of an XDJ-RX.",
       "(Fixed) Keep a synced track's name when a new track shares its analysis folder.",

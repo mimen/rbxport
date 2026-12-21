@@ -35,8 +35,9 @@ import { DjSystemPane, DJ_SYSTEM_TABS, type DjSystemTab } from "./DjSystemPane";
 import { KeyboardPane } from "./KeyboardPane";
 import { USB_EXPORT_SECTIONS, UsbExportPane } from "./UsbExportPane";
 import { BackupsPane } from "./BackupsPane";
-import { ArchiveRestore, RefreshCw } from "lucide-react";
+import { ArchiveRestore, FolderSymlink, RefreshCw } from "lucide-react";
 import { LinkPane } from "./LinkPane";
+import { PathMappings } from "./PathMappings";
 import { RekordboxPane } from "./RekordboxPane";
 import styles from "./Preferences.module.css";
 import { Button } from "./controls";
@@ -47,7 +48,7 @@ import { ServerPane, ServerIcon } from "@/fork/ServerPane"; // fork: server-mode
  * The sidebar, in the capture's order and wording, less PLAN and CLOUD, and
  * with About at the end — ours, for the version and the update check.
  */
-export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "about" | "server"; // fork: server-mode
+export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "pathMappings" | "about" | "server"; // fork: server-mode
 
 /** A place in Preferences that opens a pane at one of its sections. */
 type SectionTarget = "usbExportSync" | "usbExportImport" | "colorNames";
@@ -89,6 +90,7 @@ const PANES: readonly { id: Pane; label: string; Icon: ComponentType<SVGProps<SV
   { id: "keyboard", label: "Keyboard", Icon: PrefKeyboardIcon },
   { id: "advanced", label: "Advanced", Icon: PrefAdvancedIcon },
   { id: "rekordbox", label: "Rekordbox", Icon: RefreshCw },
+  { id: "pathMappings", label: "Path Mappings", Icon: FolderSymlink },
   { id: "link", label: "PRO DJ LINK", Icon: LinkIcon },
   { id: "usbExport", label: "USB Export", Icon: UsbStickIcon },
   { id: "backups", label: "Backups", Icon: ArchiveRestore },
@@ -179,7 +181,7 @@ export function Preferences({
   const [tabs, setTabs] = useState<Tabs>(FIRST_TABS);
   const [query, setQuery] = useState("");
   const t = useTranslation();
-  const { reset } = usePreferencesContext();
+  const { reset, preferences } = usePreferencesContext();
   const { reportOpen, openReport, closeReport } = useReportWindow();
 
   useEffect(() => {
@@ -340,6 +342,11 @@ export function Preferences({
                   <BackupsPane />
                 ) : pane === "rekordbox" ? (
                   <RekordboxPane />
+                ) : pane === "pathMappings" ? (
+                  <PathMappings
+                    readOnly={(summary?.readOnly ?? false) || preferences.advanced.protectLibrary}
+                    protectedLibrary={preferences.advanced.protectLibrary}
+                  />
                 ) : pane === "server" ? <ServerPane /> : pane === "about" ? ( // fork: server-mode
                   <AboutPane />
                 ) : (
