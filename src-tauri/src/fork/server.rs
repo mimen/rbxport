@@ -57,6 +57,7 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
     let versioned = Router::new()
         .route("/invoke/{command}", post(invoke::<R>))
         .route("/events", get(events::<R>))
+        .route("/usb/file", get(super::usb::file))
         .route("/usb/selection", post(super::usb::selection::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route("/usb/sync-state", post(super::usb::sync_state::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), compatible::<R>));
@@ -65,7 +66,6 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
         .route("/version", get(version::<R>))
         .route("/artwork/{track}", get(artwork::<R>))
         .route("/audio/{track}", get(audio::<R>))
-        .route("/usb/file", get(super::usb::file))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), authorized::<R>))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(ctx)
@@ -444,12 +444,16 @@ mod tests {
             let mut request = Request::builder()
                 .uri(format!("/usb/file?path={}", path.display()))
                 .header("authorization", "Bearer secret-token")
+                .header(compat::HEADER, compat::COMPAT.to_string())
                 .body(Body::empty())
                 .unwrap();
             request.extensions_mut().insert(ConnectInfo(TAILNET));
             request
         };
 
+        let mut incompatible = get(&listed);
+        incompatible.headers_mut().insert(compat::HEADER, "0".parse().unwrap());
+        assert_eq!(send(&router, incompatible).await.0, StatusCode::CONFLICT);
         let response = router.clone().oneshot(get(&listed)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(&axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()[..], b"listed audio");

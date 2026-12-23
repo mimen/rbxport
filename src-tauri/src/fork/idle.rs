@@ -18,6 +18,15 @@ use tauri::{AppHandle, Manager as _, Runtime};
 const SERVER_QUIET: Duration = Duration::from_secs(5 * 60);
 const MAC_QUIET: Duration = Duration::from_secs(10 * 60);
 
+/// A time in milliseconds that a test sets, for `RBXFORK_SERVER_QUIET_MS` and
+/// `RBXFORK_MAC_IDLE_MS`. A released build reads neither.
+fn set_by_test(name: &str) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(name).ok()?.parse().ok().map(Duration::from_millis)
+}
+
 /// What clients and scripts are doing with the server.
 pub struct Usage(Mutex<(usize, Option<Instant>)>);
 
@@ -40,7 +49,7 @@ impl Usage {
 
     fn busy(&self, now: Instant) -> bool {
         let (running, last) = *self.0.lock();
-        running > 0 || last.is_some_and(|at| now.saturating_duration_since(at) < SERVER_QUIET)
+        running > 0 || last.is_some_and(|at| now.saturating_duration_since(at) < set_by_test("RBXFORK_SERVER_QUIET_MS").unwrap_or(SERVER_QUIET))
     }
 }
 
@@ -95,6 +104,9 @@ impl HttpBody for Sending {
 
 /// How long since anyone used this Mac's keyboard or pointer.
 fn mac_idle() -> Option<Duration> {
+    if let Some(idle) = set_by_test("RBXFORK_MAC_IDLE_MS") {
+        return Some(idle);
+    }
     let out = Command::new("/usr/sbin/ioreg").args(["-c", "IOHIDSystem", "-d", "4", "-r"]).output().ok()?;
     parse_idle(&String::from_utf8_lossy(&out.stdout))
 }
