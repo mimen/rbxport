@@ -10,6 +10,7 @@ import type { InvokeArgs } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { IpcError } from "../invoke";
 import { COMPAT, COMPAT_HEADER, mismatch, type HostBuild } from "./compat";
+import { argument, changesNothing, createRowStore, createWarmer } from "./near";
 import { createLink, type Link, type Outcome, type Reason } from "./link";
 
 export interface RemoteHost {
@@ -256,12 +257,41 @@ const WATCHED: ReadonlySet<string> = new Set(["backup_progress", "library_summar
 const watched = new Map<string, unknown>();
 let watching = false;
 
+/** The rows of the open lists, and the songs on screen. */
+const held = createRowStore(async (path) => {
+  const host = remoteHost();
+  if (host === null) throw new Error("no host");
+  return hostFetch(host, path);
+});
+const warm = createWarmer((tracks) => {
+  const host = remoteHost();
+  const base = host && forwarded.get(host.url);
+  if (host && base) void fetch(`${base}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token }) }).catch(() => {});
+});
+
+async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
+  if (command === "fetch_rows") {
+    const rows = held.rows(argument(args, "viewId") as number, argument(args, "offset") as number, argument(args, "len") as number, argument(args, "extraColumns") as string[] | undefined);
+    if (rows) return rows as T;
+  }
+  // A row asks for its waveform once it stays on screen, so its song may be next.
+  if (command === "track_waveform") warm(argument(args, "trackId"));
+  if (!changesNothing(command)) held.forget();
+  const answer = await callHost<T>(host, command, args);
+  if (!changesNothing(command)) held.forget();
+  if (command === "open_view") {
+    const { viewId, len } = answer as { viewId: number; len: number };
+    held.opened(viewId, len);
+  }
+  return answer;
+}
+
 async function askHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
   const state = link?.state();
   if (state?.status === "unreachable") throw new IpcError({ kind: "remote", message: state.message });
   if (!WATCHED.has(command)) {
     watched.clear();
-    return callHost<T>(host, command, args).finally(() => watched.clear());
+    return nearHost<T>(host, command, args).finally(() => watched.clear());
   }
   if (watching && watched.has(command)) return { ...(watched.get(command) as object) } as T;
   const answer = await callHost<T>(host, command, args);
@@ -392,6 +422,8 @@ const hostEvents = (() => {
           if (WATCHED.has(command)) watched.set(command, value);
           return;
         }
+        // Any news but a progress report may show in a row.
+        if (!event.endsWith(":progress")) held.forget();
         if (event === "library:changed") watched.clear();
         for (const listener of listeners.get(event) ?? []) listener(payload);
       };

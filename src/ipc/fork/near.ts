@@ -1,0 +1,119 @@
+/**
+ * What a client keeps of its host's library so the table and the preview
+ * feel local. `near.rs` holds the songs; this says which ones are on screen
+ * and holds the rows of the open lists.
+ */
+import type { InvokeArgs } from "@tauri-apps/api/core";
+
+/** One request's worth of rows; at most the server's `ROWS_AT_ONCE`. */
+const SPAN = 2048;
+/** Lists held at once: the main table, a sub-browser, and the one just left. */
+const LISTS = 4;
+/** Only rows still on screen this long after their waveform is asked for are worth a song's start. */
+const SETTLE_MS = 150;
+
+type Rows = readonly unknown[];
+type Get = (path: string) => Promise<Response>;
+
+interface List {
+  len: number;
+  columns: string | null;
+  spans: Map<number, Rows>;
+  /** Set when the list is dropped, so a span still coming is not kept. */
+  gone: boolean;
+}
+
+/** Commands that change nothing. Any other forgets the rows, as an edit would show in them. */
+const READS = /^(?:open_view|fetch_rows|playlist_tree|library_summary|backup_progress|view_ids_in_range|any_|list_|get_|link_|rekordbox_view|color_names|validate_|history_)|^(?:track|selection|playlist|deck)_(?:details|waveform|pcm_waveform|cues|phrases|playlists|histories|missing|grid|beats?|state)|_(?:info|settings|status|preview)$/;
+export const changesNothing = (command: string): boolean => READS.test(command);
+
+export function createRowStore(get: Get) {
+  const lists = new Map<number, List>();
+
+  const drop = (view: number) => {
+    const list = lists.get(view);
+    if (list) list.gone = true;
+    lists.delete(view);
+  };
+
+  const load = async (view: number, list: List, first: number) => {
+    // The span on screen, the ones after it, then the ones before.
+    const starts = Array.from({ length: Math.ceil(list.len / SPAN) }, (_, i) => i * SPAN);
+    const order = [...starts.filter((s) => s + SPAN > first), ...starts.filter((s) => s + SPAN <= first).reverse()];
+    const work = async () => {
+      for (let start = order.shift(); start !== undefined && !list.gone; start = order.shift()) {
+        const response = await get(`/rows/${view}?from=${start}&len=${Math.min(SPAN, list.len - start)}&columns=${encodeURIComponent(list.columns ?? "")}`);
+        // An older host has no such route; its rows come page by page as before.
+        if (!response.ok) { list.gone = true; return; }
+        const rows = (await response.json()) as Rows;
+        if (!list.gone) list.spans.set(start, rows);
+      }
+    };
+    await Promise.all([work(), work()]);
+  };
+
+  return {
+    opened(view: number, len: number) {
+      lists.set(view, { len, columns: null, spans: new Map(), gone: false });
+      for (const oldest of lists.keys()) {
+        if (lists.size <= LISTS) break;
+        drop(oldest);
+      }
+    },
+
+    /** The rows if they are held. The first ask for a list starts holding all of it. */
+    rows(view: number, offset: number, len: number, columns: readonly string[] | undefined): Rows | null {
+      const list = lists.get(view);
+      if (!list) return null;
+      const wanted = [...(columns ?? [])].join(",");
+      if (list.columns !== wanted) {
+        const fresh: List = { len: list.len, columns: wanted, spans: new Map(), gone: false };
+        list.gone = true;
+        lists.set(view, fresh);
+        // One page is what was asked for anyway.
+        if (fresh.len > len) void load(view, fresh, offset).catch(() => { fresh.gone = true; });
+        return null;
+      }
+      const end = Math.min(offset + len, list.len);
+      const out: unknown[] = [];
+      for (let at = offset; at < end;) {
+        const start = Math.floor(at / SPAN) * SPAN;
+        const span = list.spans.get(start);
+        const part = span?.slice(at - start, Math.min(end - start, SPAN));
+        if (!part || part.length === 0) return null;
+        out.push(...part);
+        at += part.length;
+      }
+      return out;
+    },
+
+    forget() {
+      for (const view of [...lists.keys()]) drop(view);
+    },
+  };
+}
+
+/** Tells the forward which songs are on screen, a moment after the last one came into view. */
+export function createWarmer(send: (tracks: string[]) => void, later = (run: () => void) => { setTimeout(run, SETTLE_MS); }) {
+  const waiting = new Set<string>();
+  const sent = new Set<string>();
+  let asked = false;
+  return (track: unknown) => {
+    if (typeof track !== "string" || !/^\d+$/.test(track) || sent.has(track)) return;
+    waiting.add(track);
+    sent.add(track);
+    if (sent.size > 300) {
+      const oldest = sent.values().next().value;
+      if (oldest !== undefined) sent.delete(oldest);
+    }
+    if (asked) return;
+    asked = true;
+    later(() => {
+      asked = false;
+      send([...waiting]);
+      waiting.clear();
+    });
+  };
+}
+
+export const argument = (args: InvokeArgs | undefined, name: string): unknown => (args as Record<string, unknown> | undefined)?.[name];

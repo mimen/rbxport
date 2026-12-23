@@ -17,6 +17,7 @@ const STALL_MS = 8000;
 
 function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewStop" | "previewState"> {
   const audio = new Audio();
+  audio.preload = "auto";
   let track: string | null = null;
   let stall: ReturnType<typeof setTimeout> | undefined;
   let refuseStart: ((error: Error) => void) | null = null;
