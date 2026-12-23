@@ -19,6 +19,7 @@ pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
 mod fork_order; // fork: pulled sticks
+pub mod fork_sources; // fork: remote-usb
 pub mod manifest;
 pub mod incremental;
 pub mod cache;
@@ -1018,6 +1019,7 @@ fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
 
 fn files_equal_observed(a_path: &Path, b_path: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> std::io::Result<bool> {
     use std::io::Read;
+    fork_sources::ready(a_path)?; // fork: remote-usb
     let mut a = std::fs::File::open(a_path)?;
     let mut b = match std::fs::File::open(b_path) { Ok(f) => f, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e) };
     if a.metadata()?.len() != b.metadata()?.len() { return Ok(false); }
@@ -1040,6 +1042,7 @@ fn file_hash(path: &Path) -> std::io::Result<u64> {
 
 fn file_hash_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<u64> {
     use std::io::Read;
+    fork_sources::ready(path)?; // fork: remote-usb
     let mut f = std::fs::File::open(path)?;
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     let mut buffer = vec![0_u8; 65536];
@@ -1546,6 +1549,7 @@ fn render_export_analysis(
     // source.
     if extension.eq_ignore_ascii_case("DAT") && !converted {
         if let Some(at) = parsed.sections.iter().position(rbl_anlz::pvbr::is_empty_table) {
+            fork_sources::ready(&track.source_path)?; // fork: remote-usb
             if let Some(table) = rbl_anlz::pvbr::from_path(&track.source_path) {
                 parsed.sections[at] = table;
             }
@@ -1579,6 +1583,7 @@ fn render_export_analysis(
         if !flac {
             parsed.sections.retain(|s| s.tag != pvb2);
         } else if parsed.section(b"PVB2").is_none() {
+            fork_sources::ready(&track.source_path)?; // fork: remote-usb
             if let Some(seek) = flac_seek::section(&track.source_path).ok().flatten() {
                 parsed.sections.push(seek);
             }
@@ -2525,7 +2530,7 @@ fn export_cancellable_inner(
             Some(image) if shared_artwork.contains_key(image) => shared_artwork[image],
             Some(image) => {
                 let carried_id = carried_artwork.get(image).copied();
-                let id = carried_id.unwrap_or_else(|| artwork.id(&image.to_string_lossy()));
+                let id = carried_id.unwrap_or_else(|| artwork.id(&fork_sources::name(image).to_string_lossy()) /* fork: remote-usb */);
                 let mut variants = Vec::with_capacity(4);
                 for (name, medium) in artwork_names(id) {
                     let name = name.replacen("/PIONEER/", &format!("/{root_name}/"), 1);
@@ -2538,7 +2543,7 @@ fn export_cancellable_inner(
                     variants.push((name, source));
                 }
                 let stamp = incremental::digest(&variants.iter().map(|(_, source)| {
-                    Ok((source, incremental::revision(source)?))
+                    Ok((fork_sources::name(source), incremental::revision(source)?)) // fork: remote-usb
                 }).collect::<std::io::Result<Vec<_>>>()?)?;
                 let art_key = format!("{root_name}/Artwork/{id}");
                 let reuse = previous.as_ref().and_then(|m| m.generation.as_ref())
@@ -3130,7 +3135,7 @@ fn export_cancellable_inner(
                 g.outputs.retain(|path, _| !unseen.analysis.contains(path));
                 if unseen.catalogs { g.databases.clear(); }
             }
-            let bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
+            let bytes = serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?; // fork: remote-usb
             publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;
             Ok(())
         })
@@ -4023,6 +4028,7 @@ impl CopyIoError {
 
 fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn FnMut(u64, u64) -> bool) -> std::result::Result<(u64, u64), CopyIoError> {
     use std::io::{Read, Write};
+    fork_sources::ready(from).map_err(CopyIoError::Source)?; // fork: remote-usb
     let mut source = std::fs::File::open(from).map_err(CopyIoError::Source)?;
     let total = source.metadata().map_err(CopyIoError::Source)?.len();
     let parent = to.parent().unwrap_or(Path::new("."));

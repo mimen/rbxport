@@ -384,6 +384,7 @@ impl PreparationCache {
             probe.properties
         } else {
                 incremental::count(false, false, true);
+                crate::fork_sources::ready(source)?; // fork: remote-usb
                 let properties = rbl_audio::compatibility::inspect(source).map_err(crate::audio_probe_error)?;
                 if incremental::revision_fresh(source)?.as_ref() != Some(&revision) { return Err(ExportError::Conflict("Source changed during inspection".into())); }
                 properties
@@ -443,6 +444,7 @@ impl PreparationCache {
         let temp = tempfile::Builder::new().prefix("conversion-").tempdir_in(&self.root)?;
         let prepared = temp.path().join(format!("audio.{}", target.extension()));
         incremental::count(false, true, false);
+        crate::fork_sources::ready(source)?; // fork: remote-usb
         let conversion = convert_to_target_classified(source, &prepared, target, Some(self.conversion_temp_limit), &mut |done, total| {
             if cancelled() { return false; }
             progress(done, total);

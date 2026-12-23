@@ -8,6 +8,7 @@
 
 pub mod commands;
 pub mod compat;
+pub mod fetch;
 pub mod forward;
 pub mod idle;
 pub mod server;

@@ -169,6 +169,7 @@ impl Manifest {
             || manifest.generation.as_ref().is_some_and(|g| !crate::incremental::manifest_structure(&manifest).is_ok_and(|hash| hash == g.structure)) {
             manifest.generation = None;
         }
+        crate::fork_sources::localize(&mut manifest); // fork: remote-usb
         (matches!(manifest.version, 1 | MANIFEST_VERSION)).then_some(manifest)
     }
 
@@ -225,7 +226,7 @@ impl Manifest {
         if let Some(parent) = path.parent() {
             rbl_core::durable::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(self)
+        let bytes = serde_json::to_vec_pretty(&*crate::fork_sources::published(self)) // fork: remote-usb
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         rbl_core::durable::write(&path, &bytes)?;
         Ok(())

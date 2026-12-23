@@ -4,15 +4,13 @@
 //! the few small files on the stick that upstream's selection builders read.
 //! The host lays them out in a temporary directory, runs those builders with
 //! it as the stick, and answers with the selection and the host files it
-//! names. The client copies those files into a cache, points the selection
-//! at the copies, and runs upstream's exporter against its own stick.
+//! names. The client runs upstream's exporter against its own stick, and
+//! `fetch.rs` brings it each file it turns out to need.
 
-use std::collections::HashSet;
-use std::io::{Read as _, Write as _};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -20,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
+use rbl_export::incremental::FileRevision;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +34,8 @@ use crate::dto::{ExportProgressDto, ExportReportDto, SyncDeviceReportDto, SyncPr
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::AppState;
 
-use super::server::{query_value, refuse, Ctx, VERSION_HEADER};
+use super::fetch::{self, Host, HostFile};
+use super::server::{query_value, refuse, Ctx};
 
 const ROOTS: [&str; 2] = ["PIONEER", ".PIONEER"];
 /// Read whole: the manifest and rekordbox's sync record.
@@ -195,7 +195,7 @@ impl From<Selection> for ExportSelection {
 }
 
 /// Which upstream builder the host runs.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Op {
     Sync { playlists: Vec<String>, automatic: bool },
@@ -209,15 +209,6 @@ struct SelectionRequest {
     op: Op,
     delete_unlisted_music: bool,
     stick: Vec<StickFile>,
-}
-
-/// A host file the selection names, as it is on the host.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HostFile {
-    path: PathBuf,
-    size: u64,
-    modified_ns: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -259,7 +250,7 @@ fn host_files(tracks: &[rbl_export::SourceTrack]) -> Vec<HostFile> {
         .filter(|path| seen.insert(path.clone()))
         .filter_map(|path| {
             let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
-            Some(HostFile { size: meta.len(), modified_ns: modified_ns(&meta), path })
+            Some(HostFile { size: meta.len(), modified_ns: modified_ns(&meta), revision: rbl_export::incremental::revision_fresh(&path).ok().flatten(), path })
         })
         .collect();
     for file in &files {
@@ -325,24 +316,23 @@ pub async fn sync_state<R: Runtime>(State(ctx): State<Ctx<R>>, body: Bytes) -> R
     answer(result)
 }
 
-/// Host: `GET /usb/file?path=`, only what a selection listed.
+/// Host: `GET /usb/file?path=&rev=`, only what a selection listed, and only
+/// while it is still the file that was listed.
 pub async fn file(request: Request) -> Response {
     let path = query_value(request.uri(), "path").map(PathBuf::from);
     let Some(path) = path.filter(|path| SERVED.lock().contains(path)) else {
         return refuse(StatusCode::NOT_FOUND, "notFound", "The host does not serve that file.");
     };
+    if let Some(listed) = query_value(request.uri(), "rev") {
+        let now = rbl_export::incremental::revision_fresh(&path).ok().flatten();
+        if now.is_some_and(|now| fetch::tag(&now) != listed) {
+            return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
+        }
+    }
     match ServeFile::new(path).oneshot(request).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
     }
-}
-
-/// The library host as a client reaches it from Rust.
-struct Host {
-    base: String,
-    name: String,
-    token: String,
-    version: String,
 }
 
 #[derive(Deserialize)]
@@ -351,77 +341,14 @@ struct HostAddress {
     token: String,
 }
 
-static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(5)))
-        // ponytail: no idle timeout on a body, and cancel is seen between reads, so a host that stalls mid-file holds the export until the socket drops.
-        .timeout_recv_response(Some(Duration::from_secs(300)))
-        .build()
-        .into()
-});
-
-impl Host {
-    fn new(address: &HostAddress, version: String) -> AppResult<Self> {
-        let url = tauri::Url::parse(&address.url).map_err(|e| AppError::new(ErrorKind::Malformed, e.to_string()))?;
-        let name = url.host_str().unwrap_or_default().to_owned();
-        if url.scheme() != "http" || !super::forward::tailnet_name(&name) {
-            return Err(AppError::new(ErrorKind::Malformed, format!("{} is not a Tailscale address.", address.url)));
-        }
-        let base = format!("http://{name}:{}", url.port().unwrap_or(80));
-        Ok(Self { base, name, token: address.token.clone(), version })
+fn host_at(address: &HostAddress, version: String) -> AppResult<Host> {
+    let url = tauri::Url::parse(&address.url).map_err(|e| AppError::new(ErrorKind::Malformed, e.to_string()))?;
+    let name = url.host_str().unwrap_or_default().to_owned();
+    if url.scheme() != "http" || !super::forward::tailnet_name(&name) {
+        return Err(AppError::new(ErrorKind::Malformed, format!("{} is not a Tailscale address.", address.url)));
     }
-
-    fn unreachable(&self, error: &ureq::Error) -> AppError {
-        AppError::new(ErrorKind::NotFound, format!("Could not reach the library host {}.", self.name)).with_detail(error.to_string())
-    }
-
-    fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> AppResult<T> {
-        let body = serde_json::to_vec(body).map_err(|e| AppError::internal(e.to_string()))?;
-        let response = AGENT
-            .post(format!("{}{path}", self.base))
-            .header("authorization", format!("Bearer {}", self.token))
-            .header(VERSION_HEADER, &self.version)
-            .header(super::compat::HEADER, super::compat::COMPAT.to_string())
-            .header("content-type", "application/json")
-            .send(&body[..])
-            .map_err(|e| self.unreachable(&e))?;
-        let ok = response.status().is_success();
-        let reader = response.into_body().into_reader();
-        if !ok {
-            return Err(refusal(&serde_json::from_reader(reader).unwrap_or(Value::Null), &self.name));
-        }
-        serde_json::from_reader(reader).map_err(|e| AppError::internal(format!("The library host's answer did not read: {e}")))
-    }
-
-    fn get_file(&self, path: &Path) -> AppResult<ureq::http::Response<ureq::Body>> {
-        AGENT
-            .get(format!("{}/usb/file", self.base))
-            .query("path", path.to_string_lossy())
-            .header("authorization", format!("Bearer {}", self.token))
-            .header(VERSION_HEADER, &self.version)
-            .header(super::compat::HEADER, super::compat::COMPAT.to_string())
-            .call()
-            .map_err(|e| self.unreachable(&e))
-    }
-}
-
-/// The host's refusal or its command's error, as an `AppError`.
-fn refusal(body: &Value, host: &str) -> AppError {
-    let kind = match body.get("kind").and_then(Value::as_str) {
-        Some("readOnly") => ErrorKind::ReadOnly,
-        Some("notFound") => ErrorKind::NotFound,
-        Some("malformed") => ErrorKind::Malformed,
-        Some("cancelled") => ErrorKind::Cancelled,
-        Some("conflict") => ErrorKind::Conflict,
-        _ => ErrorKind::Internal,
-    };
-    let message = body.get("message").and_then(Value::as_str).map_or_else(|| format!("The library host {host} refused the request."), str::to_owned);
-    let error = AppError::new(kind, message);
-    match body.get("detail").and_then(Value::as_str) {
-        Some(detail) => error.with_detail(detail),
-        None => error,
-    }
+    let base = format!("http://{name}:{}", url.port().unwrap_or(80));
+    Ok(Host { base, name, token: address.token.clone(), version })
 }
 
 /// Where a host file is kept on this machine: its host path under `cache`,
@@ -437,147 +364,104 @@ fn cache_path(cache: &Path, host_path: &Path) -> PathBuf {
     })
 }
 
-/// The cached copy is the host's file as listed.
-fn fresh(local: &Path, file: &HostFile) -> bool {
-    std::fs::metadata(local).is_ok_and(|meta| meta.is_file() && meta.len() == file.size && modified_ns(&meta) == file.modified_ns)
-}
-
-fn io(error: &std::io::Error) -> AppError {
-    AppError::internal(format!("Could not cache a file from the library host: {error}"))
-}
-
-fn cancelled() -> AppError {
-    AppError::new(ErrorKind::Cancelled, "Export cancelled.")
-}
-
-/// Copies one host file to `local`: a temporary name beside it, given the
-/// host's modification time, then renamed over it.
-fn download(host: &Host, file: &HostFile, local: &Path, cancel: &AtomicBool, moved: &mut dyn FnMut(u64)) -> AppResult<()> {
-    let response = host.get_file(&file.path)?;
-    if response.status() == StatusCode::NOT_FOUND {
-        // Gone since it was listed: missing here too, as it is there.
-        let _ = std::fs::remove_file(local);
-        return Ok(());
-    }
-    if !response.status().is_success() {
-        return Err(refusal(&serde_json::from_reader(response.into_body().into_reader()).unwrap_or(Value::Null), &host.name));
-    }
-    let dir = local.parent().ok_or_else(|| AppError::internal("A cache path has no folder."))?;
-    std::fs::create_dir_all(dir).map_err(|e| io(&e))?;
-    let name = local.file_name().unwrap_or_default().to_string_lossy();
-    let part = dir.join(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
-    let written = (|| {
-        let mut out = std::fs::File::create(&part).map_err(|e| io(&e))?;
-        let mut body = response.into_body().into_reader();
-        let mut buffer = vec![0_u8; 256 * 1024];
-        let mut total = 0_u64;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancelled());
-            }
-            let read = body.read(&mut buffer).map_err(|e| io(&e))?;
-            if read == 0 {
-                break;
-            }
-            out.write_all(&buffer[..read]).map_err(|e| io(&e))?;
-            total += read as u64;
-            moved(read as u64);
-        }
-        if total != file.size {
-            return Err(AppError::internal(format!("{} changed on the library host while it was copied.", file.path.display())));
-        }
-        drop(out);
-        let mtime = filetime::FileTime::from_unix_time(file.modified_ns.div_euclid(1_000_000_000), u32::try_from(file.modified_ns.rem_euclid(1_000_000_000)).unwrap_or(0));
-        filetime::set_file_mtime(&part, mtime).map_err(|e| io(&e))?;
-        std::fs::rename(&part, local).map_err(|e| io(&e))
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    written
-}
-
-/// One download at a time, so sticks synced together fetch each file once.
-static FETCH: parking_lot::Mutex<()> = parking_lot::const_mutex(());
-
-/// Brings the cache up to the host's files, saying so on the stick's
-/// `export:progress` as its preparing stage.
-fn fetch<R: Runtime>(app: &AppHandle<R>, host: &Host, stick: &Path, cache: &Path, files: &[HostFile], cancel: &AtomicBool) -> AppResult<()> {
-    // ponytail: one stream, and the cache grows to everything ever synced from the host; prune by age or size if it matters.
-    let _one = FETCH.lock();
-    let wanted: Vec<(&HostFile, PathBuf)> = files.iter().map(|f| (f, cache_path(cache, &f.path))).filter(|(f, local)| !fresh(local, f)).collect();
-    if wanted.is_empty() {
-        return Ok(());
-    }
-    let bytes_total: u64 = wanted.iter().map(|(f, _)| f.size).sum();
-    let started = Instant::now();
-    let mut last = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
-    let mut bytes_done = 0_u64;
-    for (index, (file, local)) in wanted.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled());
-        }
-        let title = format!("Fetching from {}: file {} of {}", host.name, index + 1, wanted.len());
-        download(host, file, local, cancel, &mut |moved| {
-            bytes_done += moved;
-            if last.elapsed() < Duration::from_millis(250) {
-                return;
-            }
-            last = Instant::now();
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).max(1);
-            // No job id: the front end orders only events that carry one, so
-            // the export's own, which start again at sequence 1, still land.
-            let _ = app.emit("export:progress", ExportProgressDto {
-                path: stick.to_string_lossy().into_owned(),
-                state: "preparing",
-                unit: "bytes",
-                bytes_done,
-                bytes_total,
-                bytes_per_second: bytes_done.saturating_mul(1000) / ms,
-                elapsed_ms: ms,
-                can_cancel: true,
-                title: title.clone(),
-                ..Default::default()
-            });
-        })?;
-    }
-    Ok(())
-}
-
-/// Points a track at the cached copies, and drops a cached copy of anything
-/// the host no longer has, so the exporter finds it missing as the host would.
-fn localize(track: &mut rbl_export::SourceTrack, cache: &Path, listed: &HashSet<&Path>) {
-    for path in input_paths(track) {
-        if !listed.contains(path.as_path()) {
-            let _ = std::fs::remove_file(cache_path(cache, &path));
-        }
-    }
+/// Points a track at this Mac's copies.
+fn localize(track: &mut rbl_export::SourceTrack, cache: &Path) {
     track.source_path = cache_path(cache, &track.source_path);
     track.analysis_source = track.analysis_source.as_deref().map(|p| cache_path(cache, p));
     track.artwork = track.artwork.as_deref().map(|p| cache_path(cache, p));
 }
 
-/// The selection for `stick`, built by the host, its files cached here.
-fn remote_selection<R: Runtime>(
+/// The local files worth fetching before the exporter asks, in its order:
+/// all of a track the stick does not hold as it is now. Of one it does hold,
+/// the exporter asks for what it finds it needs.
+fn ahead(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<PathBuf, FileRevision>) -> Vec<PathBuf> {
+    let record = rbl_export::Manifest::load(stick);
+    let held: HashMap<u64, &rbl_export::ManifestTrack> = record.iter().flat_map(|m| &m.tracks).filter(|t| t.library_id != 0).map(|t| (t.library_id, t)).collect();
+    let inputs = record.as_ref().and_then(|m| m.generation.as_ref()).map(|g| &g.inputs);
+    let holds = |track: &rbl_export::SourceTrack| {
+        let Some(old) = held.get(&track.id).filter(|old| old.conversion.is_empty()) else { return false };
+        let source = track.source_path.to_string_lossy();
+        inputs.and_then(|inputs| inputs.get(&*source)).is_some_and(|then| then.as_ref() == revisions.get(&track.source_path))
+            && old.copy_stamp.is_some_and(|(size, _)| std::fs::metadata(stick.join(old.audio.trim_start_matches('/'))).is_ok_and(|meta| meta.len() == size))
+    };
+    let mut seen = HashSet::new();
+    tracks.iter().filter(|track| !holds(track)).flat_map(input_paths)
+        .filter(|path| revisions.contains_key(path) && seen.insert(path.clone())).collect()
+}
+
+/// How often a sync starts over because the library changed under it.
+const TRIES: usize = 3;
+
+/// One sync, export or track export to `stick`: the host builds the
+/// selection, and upstream's exporter writes it here, fetching as it goes.
+fn write_from_host<R: Runtime>(
     app: &AppHandle<R>,
     host: &Host,
     stick: &Path,
-    op: Op,
+    op: &Op,
     delete_unlisted_music: bool,
     reservation: &ExportReservation<R>,
-) -> AppResult<ExportSelection> {
-    reservation.check(stick)?;
-    rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
-    let request = SelectionRequest { op, delete_unlisted_music, stick: snapshot(stick) };
-    let answer: Answer = host.post("/usb/selection", &request)?;
+    write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
+) -> AppResult<ExportReportDto> {
     let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&host.name);
-    fetch(app, host, stick, &cache, &answer.files, &reservation.cancel)?;
-    let listed: HashSet<&Path> = answer.files.iter().map(|f| f.path.as_path()).collect();
-    let mut selection = answer.selection;
-    for track in &mut selection.tracks {
-        localize(track, &cache, &listed);
-    }
-    Ok(selection.into())
+    let mut tries = 0;
+    let result = loop {
+        tries += 1;
+        reservation.check(stick)?;
+        rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
+        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick) };
+        let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
+        fetch::register(&answer.files, |path| cache_path(&cache, path))?;
+        let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (cache_path(&cache, &f.path), f.revision())).collect();
+        let mut selection = answer.selection;
+        for track in &mut selection.tracks {
+            // A copy of something the host no longer has must not stand in for it.
+            for path in input_paths(track).iter().map(|path| cache_path(&cache, path)).filter(|path| !revisions.contains_key(path)) {
+                rbl_export::fork_sources::forget(&path);
+                let _ = std::fs::remove_file(&path);
+            }
+            localize(track, &cache);
+        }
+        let selection: ExportSelection = selection.into();
+        let ahead = ahead(stick, &selection.tracks, &revisions);
+        let volume = reservation.volume.as_ref().map(|_| rbl_core::durable::VolumeIdentity::capture(stick)).transpose().map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
+        let (watched, path, handle) = (stick.to_path_buf(), stick.to_string_lossy().into_owned(), app.clone());
+        let session = fetch::Session::new(
+            host.clone(),
+            Arc::clone(&reservation.cancel),
+            Box::new(move || volume.as_ref().is_none_or(|volume| volume.check(&watched).is_ok())),
+            Box::new(move |now| {
+                let ms = u64::try_from(now.started.elapsed().as_millis()).unwrap_or(u64::MAX).max(1);
+                // No job id: the front end orders only events that carry one, so
+                // the export's own still land.
+                let _ = handle.emit("export:progress", ExportProgressDto {
+                    path: path.clone(),
+                    state: "copying",
+                    unit: "bytes",
+                    bytes_done: now.bytes_done,
+                    bytes_total: now.bytes_total,
+                    bytes_per_second: now.bytes_done.saturating_mul(1000) / ms,
+                    elapsed_ms: ms,
+                    can_cancel: true,
+                    title: now.title.to_owned(),
+                    ..Default::default()
+                });
+            }),
+        );
+        let written = fetch::exporting(&session, ahead, || write(&selection));
+        match session.stopped() {
+            None => break written,
+            Some(stop) => {
+                // The session's own stop looked like Cancel to the exporter.
+                reservation.cancel.store(false, Ordering::Relaxed);
+                if !matches!(stop, fetch::Stop::Changed(_)) || tries == TRIES {
+                    break Err(stop.into_error());
+                }
+            }
+        }
+    };
+    fetch::prune(&cache);
+    result
 }
 
 #[derive(Deserialize)]
@@ -653,8 +537,9 @@ fn sync_one<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs, destin
     let stick = Path::new(&destination);
     let eject = args.eject_after_sync.unwrap_or(false);
     let op = Op::Sync { playlists: args.playlists.clone(), automatic: args.automatic.unwrap_or(false) };
-    let written = remote_selection(app, host, stick, op, args.delete_unlisted_music.unwrap_or(false), reservation)
-        .and_then(|selection| write_export_registered(app, stick, &selection, args.defaults.as_ref(), args.compatibility_format, reservation));
+    let written = write_from_host(app, host, stick, &op, args.delete_unlisted_music.unwrap_or(false), reservation, |selection| {
+        write_export_registered(app, stick, selection, args.defaults.as_ref(), args.compatibility_format, reservation)
+    });
     match written {
         Ok(report) => {
             let mut result = SyncDeviceReportDto { path: destination.clone(), report: None, error: None, ejected: false, eject_error: None };
@@ -745,13 +630,14 @@ fn export_to<R: Runtime>(app: &AppHandle<R>, host: &Host, destination: &str, op:
     let stick = Path::new(destination);
     let mut reservation = reserve_export(app, stick, None)?;
     reservation.xdj_r1_support = xdj_r1;
-    let selection = remote_selection(app, host, stick, op, delete, &reservation)?;
-    write_export_registered(app, stick, &selection, defaults, format, &reservation)
+    write_from_host(app, host, stick, &op, delete, &reservation, |selection| {
+        write_export_registered(app, stick, selection, defaults, format, &reservation)
+    })
 }
 
 fn parse_call<A: DeserializeOwned, R: Runtime>(app: &AppHandle<R>, body: &[u8]) -> AppResult<(Host, A)> {
     let call: Call<A> = serde_json::from_slice(body).map_err(|e| AppError::new(ErrorKind::Malformed, e.to_string()))?;
-    Ok((Host::new(&call.host, app.package_info().version.to_string())?, call.args))
+    Ok((host_at(&call.host, app.package_info().version.to_string())?, call.args))
 }
 
 fn to_value(value: impl Serialize) -> AppResult<Value> {
@@ -784,7 +670,7 @@ async fn run<R: Runtime>(app: &AppHandle<R>, command: &str, body: &[u8]) -> AppR
             let mut state = to_value(crate::commands::device_sync_state(app.state::<Arc<AppState>>(), args.path.clone()).await?)?;
             let stick = PathBuf::from(&args.path);
             let theirs: Value = crate::commands::blocking("remote usb sync state", move || {
-                host.post("/usb/sync-state", &serde_json::json!({ "stick": snapshot(&stick) }))
+                host.post("/usb/sync-state", &serde_json::json!({ "stick": snapshot(&stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)
             })
             .await?;
             for key in ["selected", "automatic"] {
@@ -862,68 +748,6 @@ mod tests {
             assert!(!cache_path(cache, Path::new(sneaky)).components().any(|c| c == Component::ParentDir), "{sneaky}");
         }
         assert_eq!(cache_path(cache, Path::new("")), PathBuf::new(), "no audio stays no audio");
-    }
-
-    #[test]
-    fn a_cached_copy_is_reused_only_at_the_hosts_size_and_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("a.mp3");
-        std::fs::write(&local, b"12345").unwrap();
-        let time = filetime::FileTime::from_unix_time(1_700_000_000, 123_456_789);
-        filetime::set_file_mtime(&local, time).unwrap();
-        let listed = HostFile { path: "/x/a.mp3".into(), size: 5, modified_ns: 1_700_000_000_123_456_789 };
-        assert!(fresh(&local, &listed));
-        assert!(!fresh(&local, &HostFile { size: 6, ..listed.clone() }), "another size");
-        assert!(!fresh(&local, &HostFile { modified_ns: listed.modified_ns + 1, ..listed.clone() }), "another time");
-        assert!(!fresh(&dir.path().join("b.mp3"), &listed), "not cached");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fetching_copies_a_listed_file_once_with_the_hosts_time() {
-        let app = tauri::test::mock_app();
-        let (_stop, stop) = tokio::sync::watch::channel(());
-        let ctx = Ctx { app: app.handle().clone(), token: "t".into(), version: "v".into(), stop };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let service = super::super::server::router(ctx).into_make_service_with_connect_info::<std::net::SocketAddr>();
-        tokio::spawn(async move { axum::serve(listener, service).await });
-
-        let host_dir = tempfile::tempdir().unwrap();
-        let source = host_dir.path().join("Music/a.mp3");
-        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        std::fs::write(&source, b"first").unwrap();
-        filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(1_700_000_000, 5)).unwrap();
-        let listed = host_files(&[rbl_export::SourceTrack { source_path: source.clone(), ..Default::default() }]);
-        assert_eq!(listed.len(), 1);
-
-        let cache = tempfile::tempdir().unwrap();
-        let cached = cache_path(cache.path(), &source);
-        let run = |files: Vec<HostFile>, cancel: bool| {
-            let (handle, base, cache) = (app.handle().clone(), base.clone(), cache.path().to_path_buf());
-            tokio::task::spawn_blocking(move || {
-                let host = Host { base, name: "test".into(), token: "t".into(), version: "v".into() };
-                fetch(&handle, &host, Path::new("/Volumes/STICK"), &cache, &files, &AtomicBool::new(cancel))
-            })
-        };
-
-        run(listed.clone(), false).await.unwrap().unwrap();
-        assert_eq!(std::fs::read(&cached).unwrap(), b"first");
-        assert!(fresh(&cached, &listed[0]), "the host's size and time");
-
-        std::fs::write(&source, b"other").unwrap();
-        run(listed.clone(), false).await.unwrap().unwrap();
-        assert_eq!(std::fs::read(&cached).unwrap(), b"first", "same size and time: not fetched again");
-
-        let wrong_size = vec![HostFile { size: 99, modified_ns: 1, ..listed[0].clone() }];
-        assert!(run(wrong_size, false).await.unwrap().is_err());
-        assert_eq!(std::fs::read(&cached).unwrap(), b"first", "a short copy never replaces the cache");
-        assert_eq!(std::fs::read_dir(cached.parent().unwrap()).unwrap().count(), 1, "no partial file left");
-
-        let changed = vec![HostFile { modified_ns: 1, ..listed[0].clone() }];
-        let stopped = run(changed.clone(), true).await.unwrap().unwrap_err();
-        assert_eq!(stopped.kind, ErrorKind::Cancelled);
-        run(changed, false).await.unwrap().unwrap();
-        assert_eq!(std::fs::read(&cached).unwrap(), b"other", "a new time fetches again");
     }
 
     #[test]

@@ -298,8 +298,8 @@ pub(crate) fn refuse_oversize(
         };
         let probed = match cache {
             Some(cache) => cache.properties(&track.source_path),
-            None => rbl_audio::compatibility::inspect(&track.source_path)
-                .map_err(crate::audio_probe_error),
+            None => crate::fork_sources::ready(&track.source_path).map_err(crate::ExportError::from) // fork: remote-usb
+                .and_then(|()| rbl_audio::compatibility::inspect(&track.source_path).map_err(crate::audio_probe_error)),
         };
         let properties = match probed {
             Ok(properties) => properties,

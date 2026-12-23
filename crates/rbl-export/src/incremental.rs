@@ -81,6 +81,7 @@ pub fn revision(path: &Path) -> std::io::Result<Option<FileRevision>> {
 
 pub fn revision_fresh(path: &Path) -> std::io::Result<Option<FileRevision>> {
     METRICS.with(|m| m.borrow_mut().metadata_lookups += 1);
+    if let Some(revision) = crate::fork_sources::revision(path) { return Ok(Some(revision)); } // fork: remote-usb
     let meta = match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
@@ -193,6 +194,7 @@ pub fn manifest_structure(manifest: &Manifest) -> Result<String> {
 }
 
 pub fn request(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>) -> Result<String> {
+    let tracks = &*crate::fork_sources::named(tracks); // fork: remote-usb
     // Preserve current dev's OFF digest, including DB IDs and PDB layout.
     let normal = (tracks, playlists, tags, options.compatibility, options.keep_unlisted,
         format!("{:?}", options.sync), options.db_id_override, options.my_tag_master_db_id_override,
@@ -529,11 +531,12 @@ pub fn analysis_recipe_with_revision(track: &SourceTrack, audio: &str, audio_rev
         analysis_paths(base).map(|(ext, path)| Ok((ext, revision(&path)?))).into_iter()
             .collect::<std::io::Result<Vec<_>>>()
     }).transpose()?;
-    digest(&(audio, &track.cues, &track.analysis, &track.analysis_source, revisions, audio_revision, TRANSFORM_VERSION))
+    let analysis_source = track.analysis_source.as_deref().map(crate::fork_sources::name); // fork: remote-usb
+    digest(&(audio, &track.cues, &track.analysis, &analysis_source, revisions, audio_revision, TRANSFORM_VERSION))
 }
 
 pub fn load_analysis(track: &SourceTrack) -> Result<Vec<(String, Vec<u8>)>> {
-    load_analysis_with(track, |path| std::fs::read(path))
+    load_analysis_with(track, |path| { crate::fork_sources::ready(path)?; std::fs::read(path) }) // fork: remote-usb
 }
 
 fn load_analysis_with(track: &SourceTrack, read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Result<Vec<(String, Vec<u8>)>> {
@@ -567,7 +570,7 @@ impl SourceAnalysis {
 /// companion. Retained USB analysis still uses the strict reader.
 pub(crate) fn load_source_analysis(track: &SourceTrack) -> Result<SourceAnalysis> {
     let allow_partial = !track.device.as_ref().is_some_and(|device| device.preserve);
-    read_source_analysis(track, |path| std::fs::read(path), allow_partial)
+    read_source_analysis(track, |path| { crate::fork_sources::ready(path)?; std::fs::read(path) }, allow_partial) // fork: remote-usb
 }
 
 fn read_source_analysis(
