@@ -27,7 +27,8 @@ prune_target_cache() {
   if [[ -d "$dir/debug/deps" ]]; then
     find "$dir/debug/deps" -maxdepth 1 -type f -perm +111 ! -name '*.dylib' ! -name '*.so' -delete 2>/dev/null || true
     find "$dir/debug/deps" -maxdepth 1 -name '*.dSYM' -exec rm -rf {} + 2>/dev/null || true
-    find "$dir/debug" -type f -mtime +3 -delete 2>/dev/null || true
+    # Not debug/build: cargo does not notice a build script's missing output (libsqlite3-sys's bindgen.rs), so it never reruns it.
+    find "$dir/debug" -type f -mtime +3 ! -path "$dir/debug/build/*" -delete 2>/dev/null || true
   fi
   local size_kb
   size_kb="$(du -sk "$dir" 2>/dev/null | awk '{print $1}')"
