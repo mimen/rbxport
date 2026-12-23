@@ -53,9 +53,13 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `crates/rbl-export/src/estimate.rs` | Upstream fix carried: a track carried from the stick whose file is still at its own path counts as kept, not copied, as the export already treats it (`retained_audio`). Without it the first sync of a stick rekordbox exported asks for space for every track already on it |
 | `crates/rbl-export/tests/rekordbox_stick.rs` | The test for that fix |
 | `crates/rbl-export/src/plan.rs` | That fix, in upstream's legacy-owner test: it checked `reuse_bytes == 0` to mean track 42's old copy is not adopted, which the stick's own catalog track now adds to; the test checks track 42's action instead |
-| `crates/rbl-core/src/durable.rs`, `crates/rbl-core/src/lib.rs` | Pulled sticks: a replaced file is copied aside, not moved, before the new one takes its name, in a publication and its rollback. A moved song goes back in its place in the order |
+| `crates/rbl-core/src/lib.rs` | Pulled sticks: `mod fork_keep;` |
+| `crates/rbl-core/src/durable.rs` | Pulled sticks: a replaced file is copied aside, not moved, before the new one takes its name, in a publication and its rollback. A moved song goes back in its place in the order |
 | `crates/rbl-export/src/lib.rs` | Pulled sticks: `fork_order::sort` and `old_names`. Remote USB: `fork_sources::ready` before a source is read, `name` in artwork recipes, `published` for the sealed manifest |
-| `crates/rbl-export/src/incremental.rs`, `crates/rbl-export/src/manifest.rs`, `crates/rbl-export/src/cache.rs`, `crates/rbl-export/src/fat_limit.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
+| `crates/rbl-export/src/incremental.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
+| `crates/rbl-export/src/manifest.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
+| `crates/rbl-export/src/cache.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
+| `crates/rbl-export/src/fat_limit.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
 | `src/ipc/invoke.ts` | Server mode: `tauriInvoke` wraps its function in `withRemote` |
 | `src/ipc/client.ts` | Server mode: `subscribe` takes host events, `getBackend` wraps the backend, native drag-out off on a client |
 | `src/ipc/artwork.ts` | Server mode: artwork from the host on a client |
