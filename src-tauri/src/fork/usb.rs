@@ -771,4 +771,186 @@ mod tests {
         assert_eq!((back.playlists[0].id, back.playlists[0].parent_id, &back.playlists[0].track_indices), (3, 2, &vec![0]));
         assert_eq!((back.tracks[0].id, back.tracks[0].source_path.as_path()), (7, Path::new("/a.mp3")));
     }
+
+    /// A whole remote sync in one process: a generated library served by the
+    /// real server, and this client writing real mounted disk images.
+    #[cfg(target_os = "macos")]
+    mod whole {
+        use super::*;
+        use rbl_db::fixture::{self, Shape};
+        use std::collections::BTreeMap;
+        use std::process::Command;
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Default)]
+        struct Sent { audio: AtomicU64, files: AtomicU64, bytes: AtomicU64 }
+        impl Sent {
+            fn take(&self) -> (u64, u64, u64) {
+                (self.audio.swap(0, Ordering::SeqCst), self.files.swap(0, Ordering::SeqCst), self.bytes.swap(0, Ordering::SeqCst))
+            }
+        }
+
+        struct Stick { _dir: tempfile::TempDir, mount: PathBuf }
+        impl Stick {
+            fn new(format: &str) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let (image, mount) = (dir.path().join("stick.dmg"), dir.path().join("mnt"));
+                std::fs::create_dir_all(&mount).unwrap();
+                let hdiutil = |args: &[&std::ffi::OsStr]| assert!(Command::new("hdiutil").args(args).status().unwrap().success());
+                hdiutil(&["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "120m".as_ref(), "-fs".as_ref(), format.as_ref(), "-volname".as_ref(), "FORKTEST".as_ref(), "-o".as_ref(), image.as_ref()]);
+                hdiutil(&["attach".as_ref(), "-quiet".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), mount.as_ref(), image.as_ref()]);
+                Self { _dir: dir, mount }
+            }
+
+            /// Every file but the ones that hold a random id or this run's times.
+            fn contents(&self) -> BTreeMap<String, String> {
+                fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+                    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                        if name.starts_with('.') || ["exportLibrary.db", "export.pdb", "manifest.json"].contains(&&*name) || name.starts_with("playlists3") {
+                            continue;
+                        }
+                        if path.is_dir() { walk(root, &path, out) } else {
+                            out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), blake3::hash(&std::fs::read(&path).unwrap()).to_string());
+                        }
+                    }
+                }
+                let mut out = BTreeMap::new();
+                walk(&self.mount, &self.mount, &mut out);
+                out
+            }
+        }
+        impl Drop for Stick {
+            fn drop(&mut self) {
+                let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+            }
+        }
+
+        fn wav(path: &Path, seed: u8) {
+            let data: Vec<u8> = (0..352_800_u32).map(|n| (n as u8).wrapping_mul(seed) ^ (n >> 9) as u8).collect();
+            let mut out = b"RIFF".to_vec();
+            out.extend((36 + data.len() as u32).to_le_bytes());
+            out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+            out.extend(44_100_u32.to_le_bytes());
+            out.extend(176_400_u32.to_le_bytes());
+            out.extend(b"\x04\0\x10\0data");
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+            std::fs::write(path, out).unwrap();
+        }
+
+        fn load(state: &AppState, location: &rbl_db::LibraryLocation) {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            let (library, _) = rbl_index::load(&db).unwrap();
+            state.set_library_from_db(library, false, 0, &db).unwrap();
+        }
+
+        const N: usize = 5;
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_stick_filled_here_is_the_stick_the_host_would_fill() {
+            let dir = tempfile::tempdir().unwrap();
+            let location = fixture::build(dir.path(), Shape { tracks: N, playlists: 1, tracks_per_playlist: N, history_sessions: 0, start_usn: 1000 }).unwrap();
+            for i in 0..N {
+                let path = dir.path().join(format!("music/Träck {i}.wav"));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                wav(&path, 3 + 2 * i as u8);
+                fixture::point_at_audio(&location, i, path.to_str().unwrap(), 2).unwrap();
+                let rel = format!("/PIONEER/USBANLZ/{i:03}/0000{i:04}/ANLZ0000.DAT");
+                let dat = location.share_root.join(rel.trim_start_matches('/'));
+                std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+                let beats: Vec<_> = (0..4_u32).map(|n| rbl_anlz::Beat { beat_number: n as u16 + 1, tempo_x100: 12000, time_ms: n * 500 }).collect();
+                let mut analysis = rbl_anlz::AnlzBuilder::new();
+                analysis.path("/x.wav").beat_grid(&beats).waveform_preview(b"PWAV", &[12; 1200]);
+                std::fs::write(&dat, analysis.finish()).unwrap();
+                std::fs::write(dat.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").finish()).unwrap();
+                fixture::set_analysis_path(&location, i, &rel).unwrap();
+            }
+            let host_app = tauri::test::mock_app();
+            let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+            load(&state, &location);
+            host_app.manage(Arc::clone(&state));
+            let sent = Arc::new(Sent::default());
+            let (_stop, stop) = tokio::sync::watch::channel(());
+            let ctx = Ctx { app: host_app.handle().clone(), token: "t".into(), version: "v".into(), stop };
+            let count = Arc::clone(&sent);
+            let router = super::super::super::server::router(ctx).layer(axum::middleware::from_fn(move |request: Request, next: axum::middleware::Next| {
+                let count = Arc::clone(&count);
+                async move {
+                    let (get, uri) = (request.method() == axum::http::Method::GET, request.uri().to_string());
+                    let response = next.run(request).await;
+                    if get && uri.starts_with("/usb/file") {
+                        count.files.fetch_add(1, Ordering::SeqCst);
+                        count.audio.fetch_add(u64::from(uri.contains(".wav")), Ordering::SeqCst);
+                        let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+                        count.bytes.fetch_add(length, Ordering::SeqCst);
+                    }
+                    response
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
+            let client = tauri::test::mock_app();
+            let name = format!("whole-{}.ts.net", uuid::Uuid::new_v4());
+            let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&name);
+
+            for format in ["MS-DOS FAT32", "ExFAT"] {
+                let (stick, twin) = (Stick::new(format), Stick::new(format));
+                let remote = || {
+                    let (app, mount) = (client.handle().clone(), stick.mount.clone());
+                    let host = Host { base: base.clone(), name: name.clone(), token: "t".into(), version: "v".into() };
+                    tokio::task::spawn_blocking(move || export_to(&app, &host, mount.to_str().unwrap(), Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, false, None, None, false).unwrap())
+                };
+                let local = || {
+                    let (app, state, mount) = (host_app.handle().clone(), Arc::clone(&state), twin.mount.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let library = state.library().unwrap();
+                        let chosen = ExportSelection::from_playlists(&state, &library, &state.share_root(), &[fixture::playlist_id(0)], false).unwrap();
+                        let reservation = reserve_export(&app, &mount, None).unwrap();
+                        write_export_registered(&app, &mount, &chosen, None, None, &reservation).unwrap()
+                    })
+                };
+                let _ = std::fs::remove_dir_all(&cache);
+                sent.take();
+                let report = remote().await.unwrap();
+                assert!(report.verified && report.skipped.is_empty() && report.failed.is_empty(), "{format}: {report:?}");
+                assert_eq!(sent.take().0, N as u64, "{format}: each song once");
+                local().await.unwrap();
+                assert_eq!(stick.contents(), twin.contents(), "{format}: first sync");
+                let record = std::fs::read_to_string(rbl_export::Manifest::path(&stick.mount)).unwrap();
+                assert!(!record.contains("fork-remote"), "{format}: the record names the host's files");
+
+                assert!(remote().await.unwrap().up_to_date, "{format}: nothing changed");
+                let _ = std::fs::remove_dir_all(&cache);
+                sent.take();
+                assert!(remote().await.unwrap().up_to_date, "{format}: nothing changed, from a Mac that never saw it");
+                assert_eq!(sent.take(), (0, 0, 0), "{format}");
+
+                fixture::add_raw_cue(&location, 2, 777 + format.len() as i64).unwrap();
+                load(&state, &location);
+                let _ = std::fs::remove_dir_all(&cache);
+                sent.take();
+                let report = remote().await.unwrap();
+                let (audio, files, bytes) = sent.take();
+                assert_eq!((audio, report.bytes_copied), (0, 0), "{format}: a cue needs no song");
+                assert!(files <= 6 && bytes < 100_000, "{format}: {files} files, {bytes} bytes");
+                local().await.unwrap();
+                assert_eq!(stick.contents(), twin.contents(), "{format}: after a cue");
+
+                // Another recording with the same size and date.
+                let song = dir.path().join("music/Träck 4.wav");
+                let time = filetime::FileTime::from_last_modification_time(&std::fs::metadata(&song).unwrap());
+                wav(&song, 101 + format.len() as u8);
+                filetime::set_file_mtime(&song, time).unwrap();
+                sent.take();
+                remote().await.unwrap();
+                assert_eq!(sent.take().0, 1, "{format}: the replaced song only");
+                let want = blake3::hash(&std::fs::read(&song).unwrap()).to_string();
+                assert!(stick.contents().values().any(|hash| *hash == want), "{format}: the new recording is on the stick");
+                load(&state, &location);
+            }
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+    }
 }
