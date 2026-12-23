@@ -26,7 +26,10 @@ if (host) {
   }
   // The first render asks for artwork URLs, which name the local forward's port.
   await reachHost(host).catch(() => undefined);
-  if ("__TAURI_INTERNALS__" in window && getCurrentWindow().label === "main") {
+  if ("__TAURI_INTERNALS__" in window && getCurrentWindow().label !== "main") {
+    // The other windows stop asking an absent host too, without a notice of their own.
+    watchHost(() => {});
+  } else if ("__TAURI_INTERNALS__" in window) {
     // The host answers again: the library view starts over, as after a change of host.
     const link = watchHost(() => void logStatus(false, `Reached the library on ${name} again.`).finally(() => window.location.reload()));
     if (link) showUnreachable(link, name);

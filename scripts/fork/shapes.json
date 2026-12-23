@@ -1,0 +1,3082 @@
+{
+ "compat": 1,
+ "commands": {
+  "add_cue": {
+   "args": {
+    "track": "String",
+    "kind": "CueKind",
+    "position_ms": "u32"
+   },
+   "answer": "AppResult<String>"
+  },
+  "add_loop": {
+   "args": {
+    "track": "String",
+    "kind": "CueKind",
+    "in_ms": "u32",
+    "out_ms": "u32",
+    "beats": "Option<f64>"
+   },
+   "answer": "AppResult<String>"
+  },
+  "add_to_tag_list": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "add_tracks_to_playlist": {
+   "args": {
+    "playlist": "String",
+    "tracks": "Vec<String>",
+    "allow_duplicates": "Option<bool>",
+    "transaction": "Option<String>"
+   },
+   "answer": "AppResult<AddTracksResultDto>"
+  },
+  "analyse_track": {
+   "args": {
+    "track_id": "String",
+    "mode": "Option<String>",
+    "settings": "Option<AnalysisSettings>",
+    "key_tag": "Option<key_tag::KeyNotation>",
+    "drawing": "Option<bool>",
+    "key_display": "Option<key_tag::KeyNotation>"
+   },
+   "answer": "AppResult<AnalysisResultDto>"
+  },
+  "analysis_stages": {
+   "args": {},
+   "answer": "AppResult<Vec<rbl_analysis::stages::StageDescriptor>>"
+  },
+  "any_analysis_locked": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<bool>"
+  },
+  "any_analysis_unlocked": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<bool>"
+  },
+  "apply_device_playlist_migration": {
+   "args": {
+    "path": "String",
+    "volume_id": "String",
+    "revision": "String",
+    "excluded": "BTreeSet<rbl_export::device_library::MigrationChoice>"
+   },
+   "answer": "AppResult<String>"
+  },
+  "back_up_library": {
+   "args": {},
+   "answer": "AppResult<String>"
+  },
+  "backup_device_catalogs": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "backup_device_library": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "backup_directory": {
+   "args": {},
+   "answer": "String"
+  },
+  "backup_progress": {
+   "args": {},
+   "answer": "backups::BackupProgress"
+  },
+  "backup_sizes": {
+   "args": {
+    "refresh": "Option<bool>"
+   },
+   "answer": "AppResult<backup_sizes::BackupSizes>"
+  },
+  "begin_browser_relocation": {
+   "args": {
+    "tracks": "Vec<String>",
+    "context": "String"
+   },
+   "answer": "AppResult<String>"
+  },
+  "cancel_auto_relocate": {
+   "args": {
+    "id": "&str"
+   },
+   "answer": "()"
+  },
+  "cancel_backup": {
+   "args": {},
+   "answer": "()"
+  },
+  "clear_artwork": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  },
+  "clear_duplicate_hot_cue": {
+   "args": {
+    "track": "String",
+    "letter": "char",
+    "expected": "Vec<String>"
+   },
+   "answer": "AppResult<()>"
+  },
+  "clear_tag_list": {
+   "args": {},
+   "answer": "AppResult<u32>"
+  },
+  "color_names": {
+   "args": {
+    "path": "Option<String>",
+    "format": "Option<String>"
+   },
+   "answer": "AppResult<Vec<String>>"
+  },
+  "convert_memory_cues_to_hot": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "create_folder": {
+   "args": {
+    "name": "String",
+    "parent": "String",
+    "index": "Option<usize>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "create_library": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "create_my_tag": {
+   "args": {
+    "category": "String"
+   },
+   "answer": "AppResult<NewMyTagDto>"
+  },
+  "create_playlist": {
+   "args": {
+    "name": "String",
+    "parent": "String",
+    "index": "Option<usize>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "create_playlist_with_result": {
+   "args": {
+    "name": "String",
+    "parent": "String",
+    "index": "Option<usize>",
+    "context": "String"
+   },
+   "answer": "AppResult<CreatedPlaylistDto>"
+  },
+  "create_smart_playlist": {
+   "args": {
+    "name": "String",
+    "parent": "String",
+    "rule": "SmartRuleDto",
+    "index": "Option<usize>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "database_drives": {
+   "args": {},
+   "answer": "AppResult<Vec<DatabaseDriveDto>>"
+  },
+  "deck_move_grid": {
+   "args": {
+    "deck": "String",
+    "grid_times_ms": "Vec<f64>",
+    "beats": "f64"
+   },
+   "answer": "AppResult<()>"
+  },
+  "deck_move_loop": {
+   "args": {
+    "deck": "String",
+    "in_ms": "f64",
+    "out_ms": "f64",
+    "head_by_ms": "f64",
+    "grid_times_ms": "Vec<f64>",
+    "beats": "f64"
+   },
+   "answer": "AppResult<()>"
+  },
+  "delete_backup": {
+   "args": {
+    "path": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "delete_cue": {
+   "args": {
+    "cue": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "delete_my_tag": {
+   "args": {
+    "id": "String",
+    "comments": "Option<Vec<String>>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "delete_playlist": {
+   "args": {
+    "id": "String"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "delete_playlist_children": {
+   "args": {
+    "roots": "Vec<String>",
+    "expected": "Vec<String>",
+    "context": "String"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "device_catalog_backups": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<Vec<DeviceCatalogBackup>>"
+  },
+  "device_library_backups": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<LocalDeviceBackups>"
+  },
+  "device_playlist_add_collection": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "playlist": "String",
+    "tracks": "Vec<String>",
+    "options": "CollectionDropOptions"
+   },
+   "answer": "AppResult<DeviceEditResultDto>"
+  },
+  "device_playlist_add_files": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "playlist": "String",
+    "tracks": "Vec<String>",
+    "xdj_r1_support": "Option<bool>",
+    "key_display": "Option<key_tag::KeyNotation>",
+    "revision": "Option<String>"
+   },
+   "answer": "AppResult<DeviceEditResultDto>"
+  },
+  "device_playlist_collection_tracks": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<Vec<Option<String>>>"
+  },
+  "device_playlist_duplicates": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "playlist": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<Vec<String>>"
+  },
+  "device_playlist_import_plan": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "id": "String",
+    "destination": "Option<String>"
+   },
+   "answer": "AppResult<DeviceImportPlanDto>"
+  },
+  "device_track_cues": {
+   "args": {
+    "path": "String",
+    "format": "String",
+    "device_track_id": "u32",
+    "track": "String"
+   },
+   "answer": "AppResult<Vec<CueDto>>"
+  },
+  "disable_read_only": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "discover_path_roots": {
+   "args": {
+    "parent": "Option<String>"
+   },
+   "answer": "AppResult<Vec<RootCandidate>>"
+  },
+  "edit_phrase": {
+   "args": {
+    "track_id": "String",
+    "beat": "u16",
+    "action": "String"
+   },
+   "answer": "AppResult<bool>"
+  },
+  "explorer_children": {
+   "args": {
+    "path": "String"
+   },
+   "answer": "AppResult<ExplorerChildrenDto>"
+  },
+  "explorer_roots": {
+   "args": {},
+   "answer": "AppResult<Vec<ExplorerRootDto>>"
+  },
+  "fetch_rows": {
+   "args": {
+    "view_id": "u32",
+    "offset": "u32",
+    "len": "u32",
+    "extra_columns": "Option<Vec<String>>"
+   },
+   "answer": "AppResult<Vec<RowDto>>"
+  },
+  "filter_values": {
+   "args": {
+    "spec": "ViewSpecDto"
+   },
+   "answer": "AppResult<FilterValuesDto>"
+  },
+  "find_duplicates": {
+   "args": {
+    "limit": "u32"
+   },
+   "answer": "AppResult<DuplicatesDto>"
+  },
+  "get_path_mappings": {
+   "args": {},
+   "answer": "AppResult<PathMappingsDto>"
+  },
+  "grid_edit": {
+   "args": {
+    "track": "String",
+    "edit": "GridEdit",
+    "from_ms": "Option<u32>",
+    "deck": "Option<String>",
+    "options": "Option<GridOptions>"
+   },
+   "answer": "AppResult<GridStateDto>"
+  },
+  "grid_lock": {
+   "args": {
+    "track": "String",
+    "on": "bool"
+   },
+   "answer": "AppResult<GridStateDto>"
+  },
+  "grid_redo": {
+   "args": {
+    "track": "String",
+    "deck": "Option<String>",
+    "device_source": "Option<dto::DeviceTrackSourceDto>"
+   },
+   "answer": "AppResult<GridStateDto>"
+  },
+  "grid_state": {
+   "args": {
+    "track": "String",
+    "device_source": "Option<dto::DeviceTrackSourceDto>"
+   },
+   "answer": "AppResult<GridStateDto>"
+  },
+  "grid_undo": {
+   "args": {
+    "track": "String",
+    "deck": "Option<String>",
+    "device_source": "Option<dto::DeviceTrackSourceDto>"
+   },
+   "answer": "AppResult<GridStateDto>"
+  },
+  "inspect_device_catalogs": {
+   "args": {
+    "path": "String",
+    "review_migration": "Option<bool>",
+    "volume_id": "Option<String>"
+   },
+   "answer": "AppResult<rbl_export::catalogs::CatalogInspection>"
+  },
+  "itunes_default_library": {
+   "args": {},
+   "answer": "AppResult<Option<ItunesLibraryDto>>"
+  },
+  "jog_image": {
+   "args": {
+    "path": "Option<String>",
+    "volume_id": "Option<String>",
+    "action": "String",
+    "source": "Option<String>"
+   },
+   "answer": "AppResult<JogImageDto>"
+  },
+  "library_problem": {
+   "args": {},
+   "answer": "Option<LibraryProblemDto>"
+  },
+  "library_summary": {
+   "args": {},
+   "answer": "AppResult<LibrarySummaryDto>"
+  },
+  "link_peers": {
+   "args": {},
+   "answer": "AppResult<Vec<link::PeerDto>>"
+  },
+  "link_status": {
+   "args": {},
+   "answer": "AppResult<LinkStatusDto>"
+  },
+  "list_backups": {
+   "args": {},
+   "answer": "AppResult<Vec<BackupDto>>"
+  },
+  "merge_duplicates": {
+   "args": {
+    "representative": "String",
+    "others": "Vec<String>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "missing_files_ready": {
+   "args": {
+    "id": "String",
+    "opened": "bool"
+   },
+   "answer": "AppResult<bool>"
+  },
+  "missing_tracks": {
+   "args": {
+    "offset": "u32",
+    "limit": "u32",
+    "rescan": "bool",
+    "keep_order": "Option<bool>",
+    "snapshot": "Option<String>"
+   },
+   "answer": "AppResult<MissingTracksDto>"
+  },
+  "move_cue": {
+   "args": {
+    "cue": "String",
+    "position_ms": "u32"
+   },
+   "answer": "AppResult<()>"
+  },
+  "move_hot_cue": {
+   "args": {
+    "cue": "String",
+    "kind": "CueKind"
+   },
+   "answer": "AppResult<()>"
+  },
+  "move_my_tag": {
+   "args": {
+    "tag": "String",
+    "category": "String",
+    "index": "u32"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  },
+  "move_playlist": {
+   "args": {
+    "id": "String",
+    "parent": "String",
+    "index": "Option<usize>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "open_missing_files": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "open_view": {
+   "args": {
+    "spec": "ViewSpecDto"
+   },
+   "answer": "AppResult<ViewHandleDto>"
+  },
+  "plan_mapped_path_write": {
+   "args": {},
+   "answer": "AppResult<MappedPathWritePlanDto>"
+  },
+  "played_tracks": {
+   "args": {},
+   "answer": "Vec<String>"
+  },
+  "playlist_deletion_context": {
+   "args": {},
+   "answer": "AppResult<String>"
+  },
+  "playlist_duplicates": {
+   "args": {
+    "playlist": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<Vec<String>>"
+  },
+  "playlist_tree": {
+   "args": {},
+   "answer": "AppResult<Vec<TreeNodeDto>>"
+  },
+  "playlist_tree_snapshot": {
+   "args": {},
+   "answer": "AppResult<PlaylistTreeSnapshotDto>"
+  },
+  "preview_device_catalog_restore": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<String>"
+  },
+  "preview_path_mappings": {
+   "args": {
+    "rules": "Vec<PathRule>"
+   },
+   "answer": "AppResult<PathMappingPreviewDto>"
+  },
+  "preview_play": {
+   "args": {
+    "track": "String",
+    "position_ms": "f64"
+   },
+   "answer": "AppResult<()>"
+  },
+  "preview_state": {
+   "args": {},
+   "answer": "AppResult<preview::PreviewStateDto>"
+  },
+  "preview_stop": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "put_my_tag": {
+   "args": {
+    "tracks": "Vec<String>",
+    "tag": "String",
+    "on": "bool",
+    "comments": "Option<bool>"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  },
+  "record_play": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "recover_device_catalogs": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "redo_edit": {
+   "args": {},
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "rekordbox_browse_settings": {
+   "args": {},
+   "answer": "Option<String>"
+  },
+  "rekordbox_view_colours": {
+   "args": {},
+   "answer": "RekordboxViewColours"
+  },
+  "reload_library": {
+   "args": {},
+   "answer": "AppResult<u32>"
+  },
+  "reload_tags": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "relocate_by_location": {
+   "args": {
+    "tracks": "Vec<String>",
+    "from": "String",
+    "to": "String",
+    "snapshot": "Option<String>"
+   },
+   "answer": "AppResult<RelocateReportDto>"
+  },
+  "relocation_targets": {
+   "args": {
+    "tracks": "Vec<String>",
+    "snapshot": "Option<String>"
+   },
+   "answer": "AppResult<Vec<MissingTrackDto>>"
+  },
+  "remove_device_duplicates": {
+   "args": {
+    "path": "String",
+    "volume_id": "String",
+    "revision": "String",
+    "selected": "BTreeSet<u32>"
+   },
+   "answer": "AppResult<usize>"
+  },
+  "remove_from_collection": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "remove_from_history": {
+   "args": {
+    "history": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "remove_from_tag_list": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "remove_missing_tracks": {
+   "args": {
+    "tracks": "Option<Vec<String>>",
+    "snapshot": "Option<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "remove_tracks_from_playlist": {
+   "args": {
+    "playlist": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "rename_my_tag": {
+   "args": {
+    "id": "String",
+    "name": "String",
+    "comments": "Option<Vec<String>>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "rename_playlist": {
+   "args": {
+    "id": "String",
+    "name": "String"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "reorder_playlist": {
+   "args": {
+    "playlist": "String",
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "reset_play_count": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "reset_played_tracks": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "restore_device_catalogs": {
+   "args": {
+    "path": "String",
+    "volume_id": "String",
+    "backup_id": "String",
+    "revision": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "restore_device_library": {
+   "args": {
+    "path": "String",
+    "volume_id": "String",
+    "backup_id": "String",
+    "revision": "String",
+    "audio_folder": "Option<String>"
+   },
+   "answer": "AppResult<()>"
+  },
+  "review_device_duplicates": {
+   "args": {
+    "path": "String",
+    "volume_id": "String"
+   },
+   "answer": "AppResult<rbl_export::device_library::DuplicatePreview>"
+  },
+  "save_path_mappings": {
+   "args": {
+    "rules": "Vec<PathRule>"
+   },
+   "answer": "AppResult<PathMappingsDto>"
+  },
+  "selection_details": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<SelectionDetailsDto>"
+  },
+  "selection_my_tags": {
+   "args": {
+    "tracks": "Vec<String>"
+   },
+   "answer": "AppResult<Vec<String>>"
+  },
+  "set_active_loop": {
+   "args": {
+    "cue": "String",
+    "on": "bool"
+   },
+   "answer": "AppResult<()>"
+  },
+  "set_color_name": {
+   "args": {
+    "id": "u8",
+    "name": "String"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "set_cue_colour": {
+   "args": {
+    "cue": "String",
+    "colour": "Option<u8>"
+   },
+   "answer": "AppResult<()>"
+  },
+  "set_cue_comment": {
+   "args": {
+    "cue": "String",
+    "comment": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "set_device_library_backup_on_eject": {
+   "args": {
+    "path": "String",
+    "volume_id": "String",
+    "enabled": "bool"
+   },
+   "answer": "AppResult<()>"
+  },
+  "set_hot_cue_colour": {
+   "args": {
+    "colour": "String"
+   },
+   "answer": "()"
+  },
+  "set_keyboard_capture": {
+   "args": {
+    "active": "bool"
+   },
+   "answer": "Result<(), String>"
+  },
+  "set_menu_targets": {
+   "args": {
+    "targets": "Targets"
+   },
+   "answer": "Result<(), String>"
+  },
+  "set_my_tags": {
+   "args": {
+    "track": "String",
+    "tags": "Vec<String>",
+    "comments": "Option<bool>"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  },
+  "set_reset_link_colors_on_exit": {
+   "args": {
+    "reset": "bool"
+   },
+   "answer": "AppResult<()>"
+  },
+  "set_smart_rule": {
+   "args": {
+    "playlist": "String",
+    "rule": "SmartRuleDto"
+   },
+   "answer": "AppResult<u32>"
+  },
+  "set_track_color": {
+   "args": {
+    "tracks": "Vec<String>",
+    "color": "Option<String>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "set_track_comment": {
+   "args": {
+    "tracks": "Vec<String>",
+    "comment": "String"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "set_track_field": {
+   "args": {
+    "tracks": "Vec<String>",
+    "field": "String",
+    "value": "String",
+    "write_key_tag": "Option<bool>",
+    "write_metadata_tags": "Option<bool>"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  },
+  "set_track_rating": {
+   "args": {
+    "tracks": "Vec<String>",
+    "stars": "u8"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "set_update_channel": {
+   "args": {
+    "channel": "UpdateChannel"
+   },
+   "answer": "()"
+  },
+  "show_window": {
+   "args": {},
+   "answer": "Result<(), String>"
+  },
+  "smart_rule": {
+   "args": {
+    "playlist": "String"
+   },
+   "answer": "AppResult<SmartRuleDto>"
+  },
+  "sort_missing_tracks": {
+   "args": {
+    "column": "MissingColumn",
+    "forwards": "bool",
+    "snapshot": "Option<String>"
+   },
+   "answer": "AppResult<()>"
+  },
+  "sort_playlist_items": {
+   "args": {
+    "folder": "String",
+    "language": "Option<String>"
+   },
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "start_backup": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "startup_milestone": {
+   "args": {
+    "phase": "String",
+    "detail": "Option<String>"
+   },
+   "answer": "()"
+  },
+  "stop_link_export": {
+   "args": {},
+   "answer": "AppResult<LinkStatusDto>"
+  },
+  "switch_library": {
+   "args": {
+    "master_db": "String"
+   },
+   "answer": "AppResult<()>"
+  },
+  "test_eval_result": {
+   "args": {
+    "id": "u64",
+    "value": "Option<String>",
+    "error": "Option<String>"
+   },
+   "answer": "()"
+  },
+  "track_beats": {
+   "args": {
+    "track": "String",
+    "device_source": "Option<dto::DeviceTrackSourceDto>"
+   },
+   "answer": "AppResult<tauri::ipc::Response>"
+  },
+  "track_cues": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<Vec<CueDto>>"
+  },
+  "track_details": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<TrackDetailsDto>"
+  },
+  "track_histories": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<Vec<RelatedPlaylistDto>>"
+  },
+  "track_lookups": {
+   "args": {},
+   "answer": "AppResult<TrackLookupsDto>"
+  },
+  "track_missing": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<Option<bool>>"
+  },
+  "track_pcm_waveform": {
+   "args": {
+    "track_id": "String",
+    "from_ms": "f64",
+    "to_ms": "f64",
+    "columns": "u32"
+   },
+   "answer": "AppResult<tauri::ipc::Response>"
+  },
+  "track_phrases": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<Vec<PhraseDto>>"
+  },
+  "track_playlists": {
+   "args": {
+    "track": "String"
+   },
+   "answer": "AppResult<Vec<RelatedPlaylistDto>>"
+  },
+  "track_vocals": {
+   "args": {
+    "track": "String",
+    "from": "Option<u32>",
+    "len": "Option<u32>"
+   },
+   "answer": "AppResult<tauri::ipc::Response>"
+  },
+  "track_waveform": {
+   "args": {
+    "track_id": "String",
+    "kind": "String",
+    "from": "Option<u32>",
+    "len": "Option<u32>"
+   },
+   "answer": "AppResult<tauri::ipc::Response>"
+  },
+  "unanalysed_tracks": {
+   "args": {
+    "from": "u32",
+    "limit": "u32"
+   },
+   "answer": "AppResult<UnanalysedTracksDto>"
+  },
+  "undo_edit": {
+   "args": {},
+   "answer": "AppResult<EditHistoryDto>"
+  },
+  "use_default_library": {
+   "args": {},
+   "answer": "AppResult<()>"
+  },
+  "validate_export_files": {
+   "args": {
+    "playlists": "Vec<String>"
+   },
+   "answer": "AppResult<Vec<MissingExportFileDto>>"
+  },
+  "view_ids_in_range": {
+   "args": {
+    "view_id": "u32",
+    "from": "u32",
+    "to": "u32"
+   },
+   "answer": "AppResult<Vec<String>>"
+  },
+  "write_mapped_paths": {
+   "args": {
+    "confirm": "bool",
+    "backup": "bool",
+    "expected_tracks": "u32"
+   },
+   "answer": "AppResult<MappedPathWriteReportDto>"
+  },
+  "write_my_tag_comments": {
+   "args": {
+    "on": "bool"
+   },
+   "answer": "AppResult<dto::EditHistoryDto>"
+  }
+ },
+ "types": {
+  "AddTracksResultDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "generation": "u32",
+     "added": "usize"
+    }
+   }
+  ],
+  "AnalysisResultDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "analysis_artifacts": "serde(skip_serializing_if = \"collections::BTreeMap::is_empty\") collections::BTreeMap<String, serde_json::Value>",
+     "completed_stages": "serde(skip_serializing_if = \"Vec::is_empty\") Vec<String>",
+     "track_id": "String",
+     "analysed": "u8",
+     "bpm_x100": "u32",
+     "key": "String",
+     "beats": "u32",
+     "peak": "f32",
+     "duration_sec": "u32",
+     "elapsed_ms": "u64",
+     "analysis_path": "String",
+     "added_first_beat_cue": "serde(skip) bool",
+     "detected_key": "serde(skip) Option<key_tag::DetectedKey>"
+    }
+   }
+  ],
+  "AnalysisSettings": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(default, rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "bpm_grid": "bool",
+     "key": "bool",
+     "high_precision": "bool",
+     "min_bpm": "f64",
+     "max_bpm": "f64",
+     "first_beat_cue": "bool",
+     "stage_order": "Option<Vec<String>>",
+     "extension_stages": "Vec<String>",
+     "stage_settings": "collections::BTreeMap<String, serde_json::Value>"
+    }
+   }
+  ],
+  "Answer": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "selection": "Selection",
+     "files": "Vec<HostFile>"
+    }
+   }
+  ],
+  "BackupDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "created_at": "u64",
+     "includes_analysis": "bool",
+     "includes_artwork": "bool",
+     "path": "String",
+     "name": "String",
+     "bytes": "u64"
+    }
+   }
+  ],
+  "BackupProgress": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "running": "bool",
+     "phase": "String",
+     "copied_bytes": "u64",
+     "total_bytes": "u64",
+     "error": "Option<String>",
+     "path": "Option<String>",
+     "current_item": "Option<String>"
+    }
+   }
+  ],
+  "BackupSizes": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "updated_at": "u64",
+     "track_count": "u32",
+     "artwork": "u64",
+     "vocals": "u64",
+     "database": "u64",
+     "waveforms": "u64",
+     "cues": "u64",
+     "beat_grids": "u64",
+     "phrases": "u64",
+     "other": "u64"
+    }
+   }
+  ],
+  "BpmFilterDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "values": "serde(default) Vec<u32>",
+     "tolerance_pct": "serde(default) u8",
+     "master_bpm_x100": "serde(default) Option<u32>"
+    }
+   }
+  ],
+  "CatalogDifference": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "MissingPlayerCatalog": "",
+     "PlayerTracks": "",
+     "PlayerPlaylists": "",
+     "PlayerHistory": "",
+     "PlayerMyTagOwner": "",
+     "SyncCoreTracks": "",
+     "SyncCorePlaylists": "",
+     "SyncCoreHistory": "",
+     "SyncCoreCues": "",
+     "SyncCoreHotCueBanks": "",
+     "SyncCoreMyTags": "",
+     "SyncCoreRecommendations": "",
+     "SyncCoreArtwork": "",
+     "SyncCoreSettings": ""
+    }
+   }
+  ],
+  "CatalogFile": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "name": "String",
+     "bytes": "u64",
+     "coordination": "bool"
+    }
+   }
+  ],
+  "CatalogInspection": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "state": "CatalogState",
+     "files": "Vec<CatalogFile>",
+     "one_library": "Option<SqliteCatalog>",
+     "sync_core": "Option<SqliteCatalog>",
+     "differences": "Vec<CatalogDifference>",
+     "publication_pending": "serde(default) bool",
+     "track_changes": "serde(default, skip_serializing_if = \"Option::is_none\") Option<TrackChanges>",
+     "playlist_changes": "serde(default, skip_serializing_if = \"Option::is_none\") Option<PlaylistChanges>",
+     "proposed_renames": "Vec<PlaylistRename>",
+     "migration_conflicts": "serde(default, skip_serializing_if = \"Vec::is_empty\") Vec<MigrationConflict>",
+     "migration_revision": "serde(default, skip_serializing_if = \"Option::is_none\") Option<String>"
+    }
+   }
+  ],
+  "CatalogState": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Empty": "",
+     "BeforeSyncCore": "",
+     "InSync": "",
+     "PendingDifferences": "",
+     "Unreadable": "",
+     "Busy": ""
+    }
+   }
+  ],
+  "ChangeCounts": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "additions": "usize",
+     "deletions": "usize",
+     "edits": "usize"
+    }
+   }
+  ],
+  "CollectionDropOptions": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "revision": "String",
+     "duplicates": "bool",
+     "compatibility_format": "Option<rbl_export::CompatibilityFormat>",
+     "xdj_r1_support": "bool"
+    }
+   }
+  ],
+  "ComparedPlaylist": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "name": "String",
+     "parent": "Vec<String>",
+     "folder": "bool",
+     "position": "u32",
+     "tracks": "Vec<ComparedTrack>"
+    }
+   }
+  ],
+  "ComparedTrack": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "title": "String",
+     "path": "String"
+    }
+   }
+  ],
+  "CompatibilityFormat": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"lowercase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Wav": "",
+     "Aiff": "",
+     "Mp3": ""
+    }
+   }
+  ],
+  "CountedDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "value": "T",
+     "count": "u32"
+    }
+   }
+  ],
+  "CreatedPlaylistDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "generation": "u32"
+    }
+   }
+  ],
+  "CueDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "comment": "String",
+     "id": "String",
+     "position_ms": "u32",
+     "out_ms": "u32",
+     "letter": "String",
+     "memory": "bool",
+     "active_loop": "bool",
+     "colour": "Option<String>"
+    }
+   }
+  ],
+  "DatabaseDriveDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "master_db": "String",
+     "current": "bool"
+    }
+   }
+  ],
+  "DeviceCatalogBackup": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "created_unix_seconds": "u64"
+    }
+   }
+  ],
+  "DeviceEditResultDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "changed": "u32"
+    }
+   }
+  ],
+  "DeviceImportPlanDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "listed": "u32",
+     "missing": "u32",
+     "files": "u32",
+     "bytes": "u64",
+     "destination": "String",
+     "free_bytes": "Option<u64>"
+    }
+   }
+  ],
+  "DeviceTrack": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "id": "u32",
+     "master_db_id": "u64",
+     "master_content_id": "u64",
+     "audio": "String",
+     "analysis_dir": "String",
+     "preserve": "bool",
+     "exported": "bool"
+    }
+   }
+  ],
+  "DeviceTrackSourceDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "path": "String",
+     "format": "String",
+     "track_id": "u32"
+    }
+   }
+  ],
+  "DuplicateGroup": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "parent": "Vec<String>",
+     "playlists": "Vec<DuplicatePlaylist>",
+     "tracks": "Vec<String>"
+    }
+   }
+  ],
+  "DuplicateGroupDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "title": "String",
+     "artist": "String",
+     "tracks": "Vec<DuplicateTrackDto>"
+    }
+   }
+  ],
+  "DuplicatePlaylist": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "u32",
+     "position": "u32"
+    }
+   }
+  ],
+  "DuplicatePreview": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "revision": "String",
+     "can_remove": "bool",
+     "groups": "Vec<DuplicateGroup>"
+    }
+   }
+  ],
+  "DuplicatesDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "groups": "u32",
+     "extra": "u32",
+     "shown": "Vec<DuplicateGroupDto>"
+    }
+   }
+  ],
+  "DuplicateTrackDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "path": "String",
+     "duration_sec": "u32",
+     "present": "bool"
+    }
+   }
+  ],
+  "EditHistoryDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "generation": "u32",
+     "can_undo": "bool",
+     "can_redo": "bool",
+     "undo_label": "Option<String>",
+     "redo_label": "Option<String>",
+     "tag_write": "serde(skip_serializing_if = \"Option::is_none\") Option<tag_write::TagWriteReport>"
+    }
+   }
+  ],
+  "ExplorerChildrenDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "names": "Vec<String>",
+     "total": "u32"
+    }
+   }
+  ],
+  "ExplorerRootDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "path": "String"
+    }
+   }
+  ],
+  "ExportCue": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "kind": "u8",
+     "time_ms": "u32",
+     "loop_time_ms": "Option<u32>",
+     "color_id": "u8",
+     "color_code": "u8",
+     "comment": "String",
+     "active_loop": "bool",
+     "loop_numerator": "u16",
+     "loop_denominator": "u16",
+     "default_colour": "serde(default, skip_serializing_if = \"Option::is_none\") Option<u8>"
+    }
+   }
+  ],
+  "ExportMetadata": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "audio_file_type": "serde(default, skip_serializing_if = \"Option::is_none\") Option<u16>",
+     "track_number": "u32",
+     "disc_number": "u16",
+     "bit_depth": "u16",
+     "play_count": "u32",
+     "analysed": "u32",
+     "hot_cue_auto_load": "bool",
+     "date_created": "String",
+     "isrc": "String",
+     "content_link": "serde(default) u32"
+    }
+   }
+  ],
+  "FilterValuesDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "bpms": "Vec<CountedDto<u32>>",
+     "keys": "Vec<CountedDto<String>>",
+     "tags": "Vec<TagCategoryDto>"
+    }
+   }
+  ],
+  "GridEdit": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(tag = \"kind\", rename_all = \"camelCase\", rename_all_fields = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Nudge": "{ ms: i32 }",
+     "Double": "",
+     "Halve": "",
+     "Downbeat": "{ time_ms: u32 }",
+     "Tempo": "{ bpm_x100: u16, anchor_ms: u32 }",
+     "Stretch": "{ by_ms: i32, time_ms: u32 }",
+     "Tap": "{ bpm: f64, anchor_ms: u32 }",
+     "Align": "{ time_ms: u32 }",
+     "FirstBar": "{ time_ms: u32 }"
+    }
+   }
+  ],
+  "GridOptions": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "allow_dynamic": "serde(default) bool",
+     "transaction": "Option<String>",
+     "duration_ms": "Option<u32>",
+     "registered": "serde(skip) Option<String>",
+     "metadata_bpm": "serde(skip) Option<u32>",
+     "device_source": "Option<dto::DeviceTrackSourceDto>"
+    }
+   }
+  ],
+  "GridStateDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "bpm_x100": "u32",
+     "beats": "u32",
+     "can_undo": "bool",
+     "can_redo": "bool",
+     "undo_label": "Option<&'static str>",
+     "redo_label": "Option<&'static str>",
+     "locked": "bool",
+     "lockable": "bool",
+     "first_bar_ms": "Option<u32>"
+    }
+   }
+  ],
+  "HostFile": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "path": "PathBuf",
+     "size": "u64",
+     "modified_ns": "i64"
+    }
+   }
+  ],
+  "InterfaceDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "address": "String",
+     "adapter": "Option<String>",
+     "connection": "Option<String>"
+    }
+   }
+  ],
+  "ItunesLibraryDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "path": "String",
+     "tree": "Vec<TreeNodeDto>"
+    }
+   }
+  ],
+  "JogImageDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "mode": "Option<&'static str>",
+     "image": "Option<String>",
+     "image_present": "bool",
+     "image_error": "Option<String>"
+    }
+   }
+  ],
+  "KeyNotation": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"lowercase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Classic": "",
+     "Alphanumeric": ""
+    }
+   }
+  ],
+  "LibraryProblemDto": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(tag = \"kind\", rename_all = \"camelCase\", rename_all_fields = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "Missing": "{ master_db: String }",
+     "Unavailable": "{ master_db: String, default_master_db: String }",
+     "Failed": "{ message: String }"
+    }
+   }
+  ],
+  "LibrarySummaryDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "track_count": "u32",
+     "playlist_count": "u32",
+     "read_only": "bool",
+     "db_version": "Option<i64>",
+     "load_ms": "u64"
+    }
+   }
+  ],
+  "LinkStatusDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "on": "bool",
+     "problem": "Option<String>",
+     "interface": "Option<InterfaceDto>",
+     "players": "Vec<PlayerDto>",
+     "interfaces": "Vec<InterfaceDto>",
+     "master": "bool",
+     "master_bpm": "f64",
+     "state": "String",
+     "number": "Option<u8>"
+    }
+   }
+  ],
+  "ListTotalsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "tracks": "u32",
+     "seconds": "u64",
+     "bytes": "u64"
+    }
+   }
+  ],
+  "LoadedDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "title": "String",
+     "artist": "String"
+    }
+   }
+  ],
+  "LocalDeviceBackup": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "device_name": "String",
+     "created_unix_seconds": "u64",
+     "current_device": "bool"
+    }
+   }
+  ],
+  "LocalDeviceBackups": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "on_eject": "bool",
+     "backups": "Vec<LocalDeviceBackup>"
+    }
+   }
+  ],
+  "MappedPathChangeDto": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "before": "String",
+     "after": "String"
+    }
+   }
+  ],
+  "MappedPathWritePlanDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "tracks": "u32",
+     "samples": "Vec<MappedPathChangeDto>",
+     "skipped": "SkipCountsDto"
+    }
+   }
+  ],
+  "MappedPathWriteReportDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "written": "u32",
+     "skipped": "u32",
+     "skipped_by": "SkippedByDto",
+     "backup": "Option<String>"
+    }
+   }
+  ],
+  "MigrationChoice": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "catalog": "PlayerCatalog",
+     "id": "u32"
+    }
+   }
+  ],
+  "MigrationConflict": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "name": "String",
+     "parent": "Vec<String>",
+     "versions": "Vec<PlaylistVersion>"
+    }
+   }
+  ],
+  "MissingColumn": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Title": "",
+     "Artist": "",
+     "Album": "",
+     "Location": ""
+    }
+   }
+  ],
+  "MissingExportFileDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "title": "String",
+     "path": "String",
+     "playlists": "Vec<MissingExportPlaylistDto>"
+    }
+   }
+  ],
+  "MissingExportPlaylistDto": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "path": "String"
+    }
+   }
+  ],
+  "MissingTrackDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "title": "String",
+     "artist": "String",
+     "album": "String",
+     "path": "String"
+    }
+   }
+  ],
+  "MissingTracksDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "snapshot": "String",
+     "total": "u32",
+     "tracks": "Vec<MissingTrackDto>"
+    }
+   }
+  ],
+  "MyTagCategoryDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "name": "String",
+     "tags": "Vec<MyTagDto>"
+    }
+   }
+  ],
+  "MyTagDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "name": "String"
+    }
+   }
+  ],
+  "NewMyTagDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "name": "String"
+    }
+   }
+  ],
+  "Op": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Sync": "{ playlists: Vec<String>, automatic: bool }",
+     "Playlist": "{ playlist: String }",
+     "Tracks": "{ tracks: Vec<String> }"
+    }
+   }
+  ],
+  "Overlap": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "broad": "PathRule",
+     "narrow": "PathRule"
+    }
+   }
+  ],
+  "PathMappingPreviewDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "counts": "serde(flatten) Preview",
+     "overlaps": "Vec<Overlap>"
+    }
+   }
+  ],
+  "PathMappingsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "rules": "Vec<PathRule>",
+     "overlaps": "Vec<Overlap>",
+     "warning": "Option<String>"
+    }
+   }
+  ],
+  "PathRule": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "source": "String",
+     "target": "String"
+    }
+   }
+  ],
+  "PeerDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "number": "u8",
+     "name": "String",
+     "kind": "String",
+     "address": "String"
+    }
+   }
+  ],
+  "PhraseDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "beat": "u32",
+     "label": "String",
+     "kind": "u16",
+     "time_ms": "Option<u32>"
+    }
+   }
+  ],
+  "PlayerCatalog": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "DeviceLibrary": "",
+     "OneLibrary": ""
+    }
+   }
+  ],
+  "PlayerDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "number": "u8",
+     "name": "String",
+     "kind": "String",
+     "address": "String",
+     "loaded": "Option<LoadedDto>",
+     "playing": "bool",
+     "master": "bool",
+     "sync": "bool",
+     "cued": "bool",
+     "link_cue": "bool",
+     "mounted": "bool"
+    }
+   }
+  ],
+  "Playlist": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "device_id": "u32",
+     "device_only": "bool",
+     "id": "u64",
+     "history_id": "u64",
+     "name": "String",
+     "parent_id": "u64",
+     "folder": "bool",
+     "track_indices": "Vec<usize>",
+     "entries_changed_ms": "Option<u64>"
+    }
+   },
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "id": "u32",
+     "parent": "u32",
+     "name": "String",
+     "folder": "bool",
+     "sequence": "u32",
+     "tracks": "Vec<u32>"
+    }
+   }
+  ],
+  "PlaylistChanges": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "device_library_only": "ChangeCounts",
+     "one_library_only": "ChangeCounts",
+     "matching": "ChangeCounts",
+     "compatible_edits": "usize",
+     "divergent": "usize",
+     "delete_versus_edit": "usize",
+     "ambiguous": "usize",
+     "conflicts": "serde(default, skip_serializing_if = \"Vec::is_empty\") Vec<PlaylistConflict>"
+    }
+   }
+  ],
+  "PlaylistConflict": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "id": "u32",
+     "reason": "PlaylistConflictReason",
+     "baseline": "ComparedPlaylist",
+     "device_library": "Option<ComparedPlaylist>",
+     "one_library": "Option<ComparedPlaylist>"
+    }
+   }
+  ],
+  "PlaylistConflictReason": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "DifferentEdits": "",
+     "DeleteVersusEdit": ""
+    }
+   }
+  ],
+  "PlaylistOccurrence": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "id": "u32",
+     "title": "Option<String>",
+     "path": "Option<String>"
+    }
+   }
+  ],
+  "PlaylistRename": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "id": "u32",
+     "sync_core_name": "String",
+     "device_library_name": "String",
+     "one_library_name": "String",
+     "proposed_name": "String",
+     "decision": "RenameDecision"
+    }
+   }
+  ],
+  "PlaylistTreeSnapshotDto": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": false,
+    "fields": {
+     "nodes": "Vec<TreeNodeDto>",
+     "context": "Option<String>"
+    }
+   }
+  ],
+  "PlaylistVersion": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "catalog": "PlayerCatalog",
+     "id": "u32",
+     "keep_all_name": "String",
+     "tracks": "Vec<PlaylistOccurrence>"
+    }
+   }
+  ],
+  "Preview": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "total": "u32",
+     "mapped": "u32",
+     "mapped_found": "u32",
+     "mapped_missing": "u32",
+     "found_before": "u32",
+     "missing_before": "u32",
+     "found_after": "u32",
+     "missing_after": "u32",
+     "samples": "Vec<Translation>",
+     "per_rule": "Vec<RuleCount>"
+    }
+   }
+  ],
+  "PreviewStateDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "track": "Option<String>",
+     "playing": "bool",
+     "position_ms": "f64",
+     "duration_ms": "f64"
+    }
+   }
+  ],
+  "RekordboxViewColours": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "hot_cue_color_type": "Option<i64>",
+     "waveform_color_type": "Option<i64>"
+    }
+   }
+  ],
+  "RelatedPlaylistDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "name": "String",
+     "path": "String"
+    }
+   }
+  ],
+  "RelocateReportDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "relocated": "u32",
+     "cancelled": "bool",
+     "unsearched": "u32",
+     "inaccessible": "u32",
+     "unsupported": "Vec<String>",
+     "google_drive_notice": "bool",
+     "unresolved": "u32",
+     "in_collection": "Vec<String>",
+     "in_collection_total": "u32"
+    }
+   }
+  ],
+  "RenameDecision": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "DeviceLibrary": "",
+     "OneLibrary": "",
+     "Both": "",
+     "OneLibraryConflict": ""
+    }
+   }
+  ],
+  "RootCandidate": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "source": "String",
+     "tracks": "u32",
+     "missing": "u32",
+     "samples": "Vec<String>"
+    }
+   }
+  ],
+  "RowCueDto": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": false,
+    "fields": {
+     "0": "char",
+     "1": "u32",
+     "2": "Option<String>",
+     "3": "bool"
+    }
+   }
+  ],
+  "RowDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "track_no": "u32",
+     "title": "String",
+     "artist": "String",
+     "album": "String",
+     "genre": "String",
+     "label": "String",
+     "comment": "String",
+     "bpm_x100": "u32",
+     "key": "String",
+     "duration_sec": "u32",
+     "rating": "u8",
+     "analysed": "u8",
+     "analysis_locked": "serde(skip_serializing_if = \"ops::Not::not\") bool",
+     "date_added": "String",
+     "release_date": "String",
+     "date_labels": "serde(skip_serializing_if = \"collections::BTreeMap::is_empty\") collections::BTreeMap<String, String>",
+     "hot_cues": "Vec<RowCueDto>",
+     "memory_cues": "Vec<u32>",
+     "memory_cue_colours": "serde(skip_serializing_if = \"Vec::is_empty\") Vec<u8>",
+     "artwork_hue": "u16",
+     "has_artwork": "bool",
+     "file_name": "String",
+     "missing": "serde(skip_serializing_if = \"ops::Not::not\") bool",
+     "extra": "serde(skip_serializing_if = \"Option::is_none\") Option<serde_json::Map<String, serde_json::Value>>",
+     "device_source": "serde(skip_serializing_if = \"Option::is_none\") Option<DeviceTrackSourceDto>"
+    }
+   }
+  ],
+  "RuleCount": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "tracks": "u32",
+     "found": "u32",
+     "missing": "u32"
+    }
+   }
+  ],
+  "SearchField": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "All": "",
+     "Title": "",
+     "Artist": "",
+     "Album": "",
+     "Genre": "",
+     "Year": "",
+     "Bpm": "",
+     "Composer": "",
+     "AlbumArtist": "",
+     "Remixer": "",
+     "Label": "",
+     "Comment": "",
+     "OriginalArtist": "",
+     "MixName": ""
+    }
+   }
+  ],
+  "Selection": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "tracks": "Vec<rbl_export::SourceTrack>",
+     "playlists": "Vec<Playlist>",
+     "my_tags": "Vec<rbl_export::SourceMyTag>",
+     "db_id": "u64",
+     "tree": "Vec<(u64, u64, u8)>",
+     "automatic": "bool",
+     "cloud_db_id": "u32",
+     "keep_unlisted": "bool",
+     "invalid_playlist_timestamps": "collections::BTreeSet<u64>",
+     "histories": "Vec<u64>",
+     "color_names": "Vec<String>"
+    }
+   }
+  ],
+  "SelectionDetailsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "first": "TrackDetailsDto",
+     "count": "u32",
+     "mixed": "Vec<String>"
+    }
+   }
+  ],
+  "SelectionRequest": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "op": "Op",
+     "delete_unlisted_music": "bool",
+     "stick": "Vec<StickFile>"
+    }
+   }
+  ],
+  "SkipCountsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "no_file": "u32",
+     "cloud_shared": "u32",
+     "unstorable": "u32"
+    }
+   }
+  ],
+  "SkippedByDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "no_file": "u32",
+     "cloud_shared": "u32",
+     "unstorable": "u32",
+     "changed": "u32"
+    }
+   }
+  ],
+  "SmartConditionDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "property": "String",
+     "operator": "String",
+     "left": "String",
+     "right": "String",
+     "unit": "String"
+    }
+   }
+  ],
+  "SmartRuleDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "logic": "String",
+     "conditions": "Vec<SmartConditionDto>"
+    }
+   }
+  ],
+  "SourceMyTag": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "id": "u64",
+     "seq": "u32",
+     "name": "String",
+     "attribute": "u8",
+     "parent": "u64"
+    }
+   }
+  ],
+  "SourceTrack": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "metadata": "rbl_core::ExportMetadata",
+     "cues": "Option<Vec<rbl_anlz::cues::ExportCue>>",
+     "device": "Option<DeviceTrack>",
+     "master_origin": "serde(default, skip_serializing_if = \"Option::is_none\") Option<(u32, u32)>",
+     "id": "u64",
+     "source_path": "PathBuf",
+     "title": "String",
+     "artist": "String",
+     "album": "String",
+     "genre": "String",
+     "label": "String",
+     "key": "String",
+     "comment": "String",
+     "date_added": "String",
+     "release_date": "String",
+     "bpm_x100": "u32",
+     "duration_sec": "u16",
+     "rating": "u8",
+     "color_id": "u8",
+     "year": "u16",
+     "bitrate": "u32",
+     "sample_rate": "u32",
+     "file_size": "u64",
+     "analysis": "Vec<(String, Vec<u8>)>",
+     "analysis_source": "serde(default) Option<PathBuf>",
+     "source_unavailable": "serde(default) bool",
+     "fallback": "serde(skip) Option<Box<SourceTrack>>",
+     "prepared_audio": "serde(skip) Option<PathBuf>",
+     "preparation_error": "serde(skip) Option<String>",
+     "retained_reason": "serde(skip) Option<String>",
+     "cache_bypass": "serde(skip) bool",
+     "artwork": "Option<PathBuf>",
+     "my_tags": "Vec<u64>"
+    }
+   }
+  ],
+  "SqliteCatalog": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "db_version": "Option<String>",
+     "app_name": "Option<String>",
+     "app_version": "Option<String>",
+     "recognized_73": "bool",
+     "tracks": "Option<usize>",
+     "playlists": "Option<usize>"
+    }
+   }
+  ],
+  "StageDescriptor": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "label": "String",
+     "description": "String",
+     "requires": "Vec<String>",
+     "produces": "Vec<String>",
+     "default_enabled": "bool",
+     "requires_full_track": "bool",
+     "revision": "String"
+    }
+   }
+  ],
+  "StickFile": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "path": "String",
+     "base64": "String"
+    }
+   }
+  ],
+  "SyncStateRequest": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "stick": "Vec<StickFile>"
+    }
+   }
+  ],
+  "TagCategoryDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "tags": "Vec<String>"
+    }
+   }
+  ],
+  "TagPickDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "category": "usize",
+     "any": "serde(default) bool",
+     "tags": "serde(default) Vec<String>"
+    }
+   }
+  ],
+  "TagSkip": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "name": "String",
+     "reason": "String"
+    }
+   }
+  ],
+  "TagWriteReport": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "written": "u32",
+     "unchanged": "u32",
+     "skipped": "Vec<TagSkip>"
+    }
+   }
+  ],
+  "TrackChanges": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "device_library_only": "ChangeCounts",
+     "one_library_only": "ChangeCounts",
+     "matching": "ChangeCounts",
+     "compatible_edits": "serde(default) usize",
+     "divergent": "usize",
+     "delete_versus_edit": "usize",
+     "ambiguous": "usize",
+     "conflicts": "serde(default, skip_serializing_if = \"Vec::is_empty\") Vec<TrackConflict>",
+     "ambiguous_paths": "serde(default, skip_serializing_if = \"Vec::is_empty\") Vec<Vec<String>>"
+    }
+   }
+  ],
+  "TrackConflict": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "reason": "TrackConflictReason",
+     "title": "String",
+     "path": "String",
+     "fields": "Vec<TrackFieldConflict>"
+    }
+   }
+  ],
+  "TrackConflictReason": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "DifferentEdits": "",
+     "DeleteVersusEdit": ""
+    }
+   }
+  ],
+  "TrackDetailsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "title": "String",
+     "artist": "String",
+     "album": "String",
+     "album_artist": "String",
+     "original_artist": "String",
+     "composer": "String",
+     "remixer": "String",
+     "lyricist": "String",
+     "genre": "String",
+     "label": "String",
+     "key": "String",
+     "comment": "String",
+     "mix_name": "String",
+     "message": "String",
+     "color": "String",
+     "rating": "u8",
+     "bpm_x100": "u32",
+     "duration_sec": "u32",
+     "year": "u32",
+     "track_number": "u32",
+     "disc_number": "u32",
+     "play_count": "u32",
+     "file_type": "u32",
+     "file_size": "u64",
+     "bitrate": "u32",
+     "sample_rate": "u32",
+     "bit_depth": "u32",
+     "date_created": "String",
+     "date_created_label": "String",
+     "release_date": "String",
+     "path": "String",
+     "hot_cue_auto_load": "bool",
+     "publish": "bool",
+     "has_artwork": "bool",
+     "my_tags": "Vec<String>"
+    }
+   }
+  ],
+  "TrackField": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Artist": "",
+     "Album": "",
+     "Genre": "",
+     "Label": "",
+     "Key": "",
+     "Title": "",
+     "Analysis": "",
+     "Bpm": "",
+     "Rating": "",
+     "Color": "",
+     "Comment": ""
+    }
+   }
+  ],
+  "TrackFieldConflict": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "field": "TrackField",
+     "baseline": "Option<TrackFieldValue>",
+     "device_library": "Option<TrackFieldValue>",
+     "one_library": "Option<TrackFieldValue>"
+    }
+   }
+  ],
+  "TrackFieldValue": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(untagged)"
+    ],
+    "reads": true,
+    "fields": {
+     "Number": "(u32)",
+     "Text": "(String)"
+    }
+   }
+  ],
+  "TrackFilterDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "bpm": "serde(default) Option<BpmFilterDto>",
+     "keys": "serde(default) Option<Vec<String>>",
+     "ratings": "serde(default) Option<Vec<u8>>",
+     "colors": "serde(default) Option<Vec<u8>>",
+     "tags": "serde(default) Vec<TagPickDto>"
+    }
+   }
+  ],
+  "TrackLookupsDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "keys": "Vec<String>",
+     "genres": "Vec<String>",
+     "my_tag_categories": "Vec<MyTagCategoryDto>"
+    }
+   }
+  ],
+  "TrackSourceDto": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"camelCase\", tag = \"kind\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Collection": "serde(rename = \"collection\")",
+     "Playlist": "serde(rename = \"playlist\") { id: String }",
+     "PlaylistFolder": "serde(rename = \"playlistFolder\") { id: String }",
+     "History": "serde(rename = \"history\") { id: String }",
+     "Folder": "serde(rename = \"folder\") { path: String }",
+     "Related": "serde(rename = \"related\") { track: String, criterion: String }",
+     "TagList": "serde(rename = \"tagList\")",
+     "Device": "serde(rename = \"device\") { path: String, format: String, playlist: String }"
+    }
+   }
+  ],
+  "Translation": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "stored": "String",
+     "local": "String",
+     "found": "bool"
+    }
+   }
+  ],
+  "TreeNodeDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "name": "String",
+     "kind": "&'static str",
+     "depth": "u32",
+     "expanded": "serde(skip_serializing_if = \"Option::is_none\") Option<bool>",
+     "child_count": "serde(skip_serializing_if = \"Option::is_none\") Option<u32>"
+    }
+   }
+  ],
+  "UnanalysedTrackDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "id": "String",
+     "title": "String"
+    }
+   }
+  ],
+  "UnanalysedTracksDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "tracks": "Vec<UnanalysedTrackDto>",
+     "next": "Option<u32>"
+    }
+   }
+  ],
+  "UpdateChannel": [
+   {
+    "kind": "enum",
+    "serde": [
+     "serde(rename_all = \"lowercase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "Stable": "",
+     "Nightly": ""
+    }
+   }
+  ],
+  "ViewHandleDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": false,
+    "fields": {
+     "view_id": "u32",
+     "len": "u32",
+     "gen": "u32",
+     "totals": "serde(skip_serializing_if = \"Option::is_none\") Option<ListTotalsDto>"
+    }
+   }
+  ],
+  "ViewSpecDto": [
+   {
+    "kind": "struct",
+    "serde": [
+     "serde(rename_all = \"camelCase\")"
+    ],
+    "reads": true,
+    "fields": {
+     "source": "TrackSourceDto",
+     "sort": "String",
+     "descending": "bool",
+     "query": "String",
+     "search_field": "serde(default) rbl_index::SearchField",
+     "filter": "serde(default) TrackFilterDto"
+    }
+   }
+  ]
+ }
+}

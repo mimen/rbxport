@@ -7,7 +7,9 @@
 //! USB exports from the host's library, on the `rbxfork://` scheme.
 
 pub mod commands;
+pub mod compat;
 pub mod forward;
+pub mod idle;
 pub mod server;
 pub mod settings;
 pub mod usb;
@@ -61,6 +63,9 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
                 let response = match request.uri().path() {
                     "/forward" => forward_to(&app, &request),
                     "/reach" => reach(&request).await,
+                    "/up" => wait(&request, true).await,
+                    "/idle" => json(StatusCode::OK, &serde_json::json!({ "busy": idle::busy(&app).await })),
+                    "/gone" => wait(&request, false).await,
                     path if path.starts_with("/usb/") => usb::handle(&app, &request).await,
                     _ => preferences(&app, request).await,
                 };
@@ -197,6 +202,18 @@ async fn reach(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         Err(e) => Some(forward::Unreachable { reason: "other", message: e.to_string() }),
     };
     json(StatusCode::OK, &answer)
+}
+
+/// `rbxfork://localhost/up` and `/gone`: POST a `Target`; answers once the
+/// host takes connections, or once it stops, so a client that cannot use its
+/// host waits here instead of asking it over and over.
+async fn wait(request: &Request<Vec<u8>>, up: bool) -> Response<Vec<u8>> {
+    let happened = match serde_json::from_slice::<Target>(request.body()) {
+        Ok(target) if up => forward::up(&target.host, target.port).await,
+        Ok(target) => forward::gone(&target.host, target.port).await,
+        Err(_) => false,
+    };
+    json(if happened { StatusCode::OK } else { StatusCode::REQUEST_TIMEOUT }, &happened)
 }
 
 fn json(status: StatusCode, body: &impl Serialize) -> Response<Vec<u8>> {

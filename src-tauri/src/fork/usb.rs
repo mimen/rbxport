@@ -382,6 +382,7 @@ impl Host {
             .post(format!("{}{path}", self.base))
             .header("authorization", format!("Bearer {}", self.token))
             .header(VERSION_HEADER, &self.version)
+            .header(super::compat::HEADER, super::compat::COMPAT.to_string())
             .header("content-type", "application/json")
             .send(&body[..])
             .map_err(|e| self.unreachable(&e))?;
@@ -399,6 +400,7 @@ impl Host {
             .query("path", path.to_string_lossy())
             .header("authorization", format!("Bearer {}", self.token))
             .header(VERSION_HEADER, &self.version)
+            .header(super::compat::HEADER, super::compat::COMPAT.to_string())
             .call()
             .map_err(|e| self.unreachable(&e))
     }

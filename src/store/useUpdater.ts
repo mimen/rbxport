@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
+import { useRecheck } from "@/fork/recheck"; // fork: server-mode
 import type { UpdateChannel, UpdateFrequency } from "@/lib/preferences";
 import { channelAllows } from "@/lib/updateChannel";
 import type { UpdateCheck, UpdateProgress, UpdateReady } from "@/ipc/types";
@@ -286,6 +287,19 @@ export function useUpdater(
     }, AUTO_CHECK_AFTER_MS);
     return () => clearTimeout(timer);
   }, [autoCheck, frequency, check]);
+
+  // fork: server-mode. An app left open for days would otherwise never hear of an update.
+  useRecheck(autoCheck, () => {
+    if (!checkDue(frequency, lastCheck(), Date.now())) return;
+    noteCheck(Date.now());
+    const current = latest.current;
+    if (current.phase !== "ready") { check(false); return; }
+    void getBackend().then((backend) => backend.checkForUpdate(latestChannel.current)).then((found) => {
+      if (latest.current !== current || found.version === null || found.version === current.check.version) return;
+      sequence.current += 1;
+      setState({ phase: "available", check: found });
+    }).catch(() => {});
+  });
 
   const dismiss = useCallback(() => setOpen(false), []);
 

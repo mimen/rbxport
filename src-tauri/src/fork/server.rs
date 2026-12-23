@@ -29,6 +29,8 @@ use tower_http::services::ServeFile;
 
 use crate::state::AppState;
 
+use super::compat;
+
 /// The header a client names its build in; the WebSocket, which cannot set
 /// headers, sends it as `?v=`.
 pub const VERSION_HEADER: &str = "x-rbxport-version";
@@ -57,7 +59,7 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
         .route("/events", get(events::<R>))
         .route("/usb/selection", post(super::usb::selection::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route("/usb/sync-state", post(super::usb::sync_state::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
-        .route_layer(middleware::from_fn_with_state(ctx.clone(), same_version::<R>));
+        .route_layer(middleware::from_fn_with_state(ctx.clone(), compatible::<R>));
     Router::new()
         .merge(versioned)
         .route("/version", get(version::<R>))
@@ -102,19 +104,25 @@ async fn authorized<R: Runtime>(
     next: Next,
 ) -> Response {
     let presented = bearer(request.headers()).or_else(|| query_value(request.uri(), "token"));
+    let page_or_file = !matches!(request.uri().path(), "/version" | "/events");
     let allowed = match presented {
         Some(token) => same_secret(token.as_bytes(), ctx.token.as_bytes()),
         None => trusted_local(peer, request.headers()),
     };
     tracing::debug!(%peer, path = request.uri().path(), allowed, "library server request");
     if allowed {
-        next.run(request).await
+        let response = next.run(request).await;
+        // A refused build's retries do not keep this app from updating.
+        if page_or_file && response.status() != StatusCode::CONFLICT {
+            super::idle::served();
+        }
+        response
     } else {
         refuse(StatusCode::UNAUTHORIZED, "unauthorized", "The host refused the token. Copy it again from the host's Preferences › Server.")
     }
 }
 
-async fn same_version<R: Runtime>(
+async fn compatible<R: Runtime>(
     State(ctx): State<Ctx<R>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
@@ -126,23 +134,23 @@ async fn same_version<R: Runtime>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| query_value(request.uri(), "v"));
-    match theirs {
-        Some(v) if *v == *ctx.version => next.run(request).await,
-        None if trusted_local(peer, request.headers()) => next.run(request).await,
-        theirs => refuse(
-            StatusCode::CONFLICT,
-            "versionMismatch",
-            format!(
-                "The host runs rbxport {}, and this app is {}. Install the same version on both machines.",
-                ctx.version,
-                theirs.as_deref().unwrap_or("an unknown version"),
-            ),
-        ),
+    let number = request
+        .headers()
+        .get(compat::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| query_value(request.uri(), "c"));
+    if theirs.is_none() && number.is_none() && trusted_local(peer, request.headers()) {
+        return next.run(request).await;
+    }
+    match compat::refusal(number.as_deref(), theirs.as_deref(), &ctx.version) {
+        None => next.run(request).await,
+        Some(message) => refuse(StatusCode::CONFLICT, "versionMismatch", message),
     }
 }
 
 async fn version<R: Runtime>(State(ctx): State<Ctx<R>>) -> Response {
-    Json(json!({ "version": &*ctx.version })).into_response()
+    Json(json!({ "version": &*ctx.version, "compat": compat::COMPAT })).into_response()
 }
 
 async fn invoke<R: Runtime>(State(ctx): State<Ctx<R>>, Path(command): Path<String>, body: Bytes) -> Response {
@@ -205,9 +213,13 @@ async fn events<R: Runtime>(State(ctx): State<Ctx<R>>, upgrade: WebSocketUpgrade
 
 /// The client names the events it wants, `{"listen":"library:changed"}` and
 /// `{"unlisten":…}`; each arrives as `{"event":…,"payload":…}`.
+///
+/// `{"watch":true}` also sends `rbxfork:state` with the answers the page
+/// polls for, whenever one changes, and `rbxfork:alive` while nothing does.
 async fn forward<R: Runtime>(mut ctx: Ctx<R>, mut socket: WebSocket) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut listening: HashMap<String, tauri::EventId> = HashMap::new();
+    let mut watching: Option<tauri::async_runtime::JoinHandle<()>> = None;
     loop {
         tokio::select! {
             incoming = socket.recv() => {
@@ -225,6 +237,8 @@ async fn forward<R: Runtime>(mut ctx: Ctx<R>, mut socket: WebSocket) {
                     listening.insert(name.to_owned(), id);
                 } else if let Some(name) = request.get("unlisten").and_then(Value::as_str) {
                     if let Some(id) = listening.remove(name) { ctx.app.unlisten(id); }
+                } else if request.get("watch").is_some() && watching.is_none() {
+                    watching = Some(tauri::async_runtime::spawn(watch(ctx.app.clone(), tx.clone())));
                 }
             }
             Some(text) = rx.recv() => {
@@ -233,8 +247,39 @@ async fn forward<R: Runtime>(mut ctx: Ctx<R>, mut socket: WebSocket) {
             _ = ctx.stop.changed() => break,
         }
     }
+    if let Some(task) = watching {
+        task.abort();
+    }
     for id in listening.into_values() {
         ctx.app.unlisten(id);
+    }
+}
+
+/// What upstream's page polls while idle, and how many half seconds apart.
+/// A client's page is answered from these instead of asking the host.
+const WATCHED: [(&str, u32); 2] = [("backup_progress", 1), ("library_summary", 4)];
+/// Half seconds between signs of life, which a client misses when the host sleeps.
+const ALIVE_EVERY: u32 = 20;
+
+async fn watch<R: Runtime>(app: AppHandle<R>, tx: tokio::sync::mpsc::UnboundedSender<String>) {
+    let mut last: HashMap<&str, String> = HashMap::new();
+    for tick in 0_u32.. {
+        for (command, every) in WATCHED {
+            if tick % every != 0 {
+                continue;
+            }
+            let Ok(InvokeResponseBody::Json(value)) = dispatch(&app, command.to_owned(), json!({})).await else { continue };
+            if last.get(command) != Some(&value) {
+                if tx.send(format!(r#"{{"event":"rbxfork:state","payload":{{"command":"{command}","value":{value}}}}}"#)).is_err() {
+                    return;
+                }
+                last.insert(command, value);
+            }
+        }
+        if tick % ALIVE_EVERY == 0 && tx.send(r#"{"event":"rbxfork:alive","payload":null}"#.to_owned()).is_err() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -426,9 +471,15 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["kind"], "versionMismatch");
         let message = body["message"].as_str().unwrap();
-        assert!(message.contains(VERSION) && message.contains("1.2.2"), "{message}");
+        assert!(message.contains(VERSION) && message.contains("1.2.2") && message.starts_with("Update rbxport on this Mac."), "{message}");
         let (status, _) = send(&router, post("/invoke/playlist_tree", TAILNET, &[auth])).await;
         assert_eq!(status, StatusCode::CONFLICT, "no version at all");
+        let (ours, theirs) = (compat::COMPAT.to_string(), (compat::COMPAT + 1).to_string());
+        let (status, body) = send(&router, post("/invoke/playlist_tree", TAILNET, &[auth, (VERSION_HEADER, VERSION), (compat::HEADER, &theirs)])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the number decides, not the version");
+        assert!(body["message"].as_str().unwrap().starts_with("Update rbxport on the library's Mac."), "{body}");
         assert!(seen.lock().unwrap().is_empty());
+        let (status, _) = send(&router, post("/invoke/playlist_tree", TAILNET, &[auth, (VERSION_HEADER, "9.9.9"), (compat::HEADER, &ours)])).await;
+        assert_eq!(status, StatusCode::OK, "another version with the same number");
     }
 }

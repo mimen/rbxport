@@ -61,6 +61,33 @@ pub async fn reach(host: &str, port: u16) -> Result<(), Unreachable> {
     connect(&format!("{host}:{port}")).await.map(drop)
 }
 
+/// How often `up` tries the host. Each try is one bare connection, no request and no log line.
+const TRY_EVERY: Duration = Duration::from_secs(1);
+/// `up` and `gone` give up after this, so one left behind by a reloaded page ends.
+const WAIT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Waits until `host:port` takes a connection.
+pub async fn up(host: &str, port: u16) -> bool {
+    tailnet_name(host) && tokio::time::timeout(WAIT_LIMIT, answers(&format!("{host}:{port}"))).await.is_ok()
+}
+
+async fn answers(target: &str) {
+    while connect(target).await.is_err() {
+        tokio::time::sleep(TRY_EVERY).await;
+    }
+}
+
+/// Waits until the app at `host:port` goes away, on one silent connection.
+pub async fn gone(host: &str, port: u16) -> bool {
+    tailnet_name(host) && tokio::time::timeout(WAIT_LIMIT, closes(&format!("{host}:{port}"))).await.is_ok()
+}
+
+async fn closes(target: &str) {
+    if let Ok(mut stream) = connect(target).await {
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut [0_u8; 1]).await;
+    }
+}
+
 /// The local port for `host:port`, listening from the first call on.
 pub fn local_port(forwards: &Forwards, host: &str, port: u16) -> Result<u16, String> {
     if !tailnet_name(host) {
@@ -88,6 +115,8 @@ async fn serve(listener: StdTcpListener, target: String) {
             return;
         }
     };
+    // A page retrying against a closed host would otherwise fill the log.
+    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         let mut page = match listener.accept().await {
             Ok((page, _)) => page,
@@ -97,12 +126,18 @@ async fn serve(listener: StdTcpListener, target: String) {
             }
         };
         let target = target.clone();
+        let failing = std::sync::Arc::clone(&failing);
         tauri::async_runtime::spawn(async move {
             match connect(&target).await {
                 Ok(mut host) => {
+                    failing.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = tokio::io::copy_bidirectional(&mut page, &mut host).await;
                 }
-                Err(e) => tracing::warn!(reason = e.reason, error = %e.message, %target, "could not reach the library host"),
+                Err(e) => {
+                    if !failing.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(reason = e.reason, error = %e.message, %target, "could not reach the library host; further failures are not logged until it answers");
+                    }
+                }
             }
         });
     }
@@ -120,6 +155,25 @@ mod tests {
             assert!(!tailnet_name(host), "{host}");
             assert!(local_port(&Forwards::default(), host, 80).is_err(), "{host}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_ends_when_the_host_comes_and_when_it_goes() {
+        let address = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        let coming = tokio::spawn(async move { answers(&address.to_string()).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!coming.is_finished(), "nothing listens yet");
+        let host = TcpListener::bind(address).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), coming).await.unwrap().unwrap();
+        let _probe = host.accept().await.unwrap();
+
+        let going = tokio::spawn(async move { closes(&address.to_string()).await });
+        let (held, _) = host.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!going.is_finished(), "the host is still there");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), going).await.unwrap().unwrap();
+        assert!(!up("example.com", 80).await && !gone("example.com", 80).await, "only a Tailscale name");
     }
 
     #[tokio::test(flavor = "multi_thread")]

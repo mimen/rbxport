@@ -9,7 +9,8 @@
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { IpcError } from "../invoke";
-import { createLink, type Link, type Outcome } from "./link";
+import { COMPAT, COMPAT_HEADER, mismatch, type HostBuild } from "./compat";
+import { createLink, type Link, type Outcome, type Reason } from "./link";
 
 export interface RemoteHost {
   /** `http://<tailscale name>:<port>`, no trailing slash. The page reaches it through `reachHost`. */
@@ -19,7 +20,7 @@ export interface RemoteHost {
 
 const HOST_KEY = "rbxfork.remoteHost";
 
-/** The header the host checks the build against; must match `server.rs`. */
+/** Names this build to the host; `COMPAT_HEADER` decides whether they work together. Must match `server.rs`. */
 const VERSION_HEADER = "x-rbxport-version";
 
 export const BUILD_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
@@ -227,6 +228,7 @@ async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {})
         authorization: `Bearer ${host.token}`,
         "content-type": "application/json",
         [VERSION_HEADER]: BUILD_VERSION,
+        [COMPAT_HEADER]: String(COMPAT),
       },
     });
   } catch (error) {
@@ -240,8 +242,32 @@ async function refusal(response: Response): Promise<IpcError> {
   return new IpcError(body ?? { kind: "remote", message: `The library host answered ${response.status}.` });
 }
 
-/** Set in the main window only, by `watchHost`; the other windows have nothing to show it in. */
+/** Set by `watchHost` in every window; only the main one shows it. */
 let link: Link | null = null;
+
+/**
+ * What upstream's page polls, as the host last said it: pushed over the
+ * events socket (`watch` in server.rs), or answered to a request. Anything
+ * this window does, and any change to the library, forgets them, so a read
+ * after an edit is always the host's own. Without a live socket to keep
+ * them true they are not used.
+ */
+const WATCHED: ReadonlySet<string> = new Set(["backup_progress", "library_summary"]);
+const watched = new Map<string, unknown>();
+let watching = false;
+
+async function askHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
+  const state = link?.state();
+  if (state?.status === "unreachable") throw new IpcError({ kind: "remote", message: state.message });
+  if (!WATCHED.has(command)) {
+    watched.clear();
+    return callHost<T>(host, command, args).finally(() => watched.clear());
+  }
+  if (watching && watched.has(command)) return { ...(watched.get(command) as object) } as T;
+  const answer = await callHost<T>(host, command, args);
+  watched.set(command, { ...answer });
+  return answer;
+}
 
 async function callHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
   const response = await hostFetch(host, `/invoke/${command}`, { method: "POST", body: JSON.stringify(args ?? {}) })
@@ -286,7 +312,7 @@ export function withRemote(local: Invoke): Invoke {
       case "hostOnly": throw new IpcError({ kind: "hostOnly", message: HOST_ONLY_NOTE });
       case "usb": return callUsb<T>(host, command, args);
       case "noEstimate": return noEstimate<T>(args);
-      default: return callHost<T>(host, command, args);
+      default: return askHost<T>(host, command, args);
     }
   };
 }
@@ -298,21 +324,26 @@ export function isHostEvent(event: string): boolean {
 
 type Listener = (payload: unknown) => void;
 
+/** The host says something at least every 10 s; after this long without, it is asleep or gone. */
+const SILENCE_MS = 25_000;
+
 /** One WebSocket per window, reconnecting, re-sending its subscriptions. */
 const hostEvents = (() => {
   const listeners = new Map<string, Set<Listener>>();
   let socket: WebSocket | null = null;
   let started = false;
-  let retryMs = 500;
+  let failures = 0;
 
   const send = (message: object) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   };
 
+  // Waits for the host to take connections before each try. One that takes
+  // them and still refuses the socket is tried less and less often.
   const retry = (host: RemoteHost) => {
     socket = null;
-    setTimeout(() => connect(host), retryMs);
-    retryMs = Math.min(retryMs * 2, 10_000);
+    const delay = Math.min(500 * 2 ** failures++, 300_000);
+    setTimeout(() => void hostWait(host, "up").finally(() => connect(host)), delay);
   };
 
   const connect = (host: RemoteHost) => {
@@ -321,24 +352,50 @@ const hostEvents = (() => {
       url.protocol = "ws:";
       url.searchParams.set("token", host.token);
       url.searchParams.set("v", BUILD_VERSION);
+      url.searchParams.set("c", String(COMPAT));
       const opened = new WebSocket(url);
       socket = opened;
       let open = false;
-      opened.onopen = () => {
-        open = true;
-        link?.answered();
-        retryMs = 500;
-        for (const event of listeners.keys()) send({ listen: event });
-      };
-      opened.onmessage = (message) => {
-        const { event, payload } = JSON.parse(String(message.data)) as { event: string; payload: unknown };
-        for (const listener of listeners.get(event) ?? []) listener(payload);
-      };
-      opened.onclose = () => {
+      let over = false;
+      let silence: ReturnType<typeof setTimeout> | undefined;
+      const ended = () => {
+        if (over) return;
+        over = true;
+        clearTimeout(silence);
+        watching = false;
+        watched.clear();
         // One that never opened is the host still away, and the link is already checking.
         if (open) link?.failed();
         retry(host);
       };
+      const heard = () => {
+        clearTimeout(silence);
+        // A socket to a sleeping host never closes by itself.
+        silence = setTimeout(() => { ended(); opened.close(); }, SILENCE_MS);
+      };
+      opened.onopen = () => {
+        open = true;
+        failures = 0;
+        link?.answered();
+        for (const event of listeners.keys()) send({ listen: event });
+        send({ watch: true });
+      };
+      opened.onmessage = (message) => {
+        const { event, payload } = JSON.parse(String(message.data)) as { event: string; payload: unknown };
+        if (watching || event === "rbxfork:alive") heard();
+        if (event === "rbxfork:alive") {
+          watching = true;
+          return;
+        }
+        if (event === "rbxfork:state") {
+          const { command, value } = payload as { command: string; value: unknown };
+          if (WATCHED.has(command)) watched.set(command, value);
+          return;
+        }
+        if (event === "library:changed") watched.clear();
+        for (const listener of listeners.get(event) ?? []) listener(payload);
+      };
+      opened.onclose = ended;
     }).catch(() => retry(host));
   };
 
@@ -381,17 +438,28 @@ function mediaUrl(kind: "artwork" | "audio", trackId: string): string | undefine
 export const remoteArtworkUrl = (trackId: string) => mediaUrl("artwork", trackId);
 export const remoteAudioUrl = (trackId: string) => mediaUrl("audio", trackId);
 
-/** Checks a host before it is saved: reachable, the token accepted, the same build. */
+/** Checks a host before it is saved: reachable, the token accepted, a build this one works with. */
 export async function probeHost(host: RemoteHost): Promise<void> {
   const response = await hostFetch(host, "/version");
   if (!response.ok) throw await refusal(response);
-  const { version } = (await response.json()) as { version: string };
-  if (version !== BUILD_VERSION) {
-    throw new IpcError({
-      kind: "versionMismatch",
-      message: `The host runs rbxport ${version}, and this app is ${BUILD_VERSION}. Install the same version on both machines.`,
-    });
-  }
+  const why = mismatch((await response.json()) as HostBuild, BUILD_VERSION, hostName(host).split(".")[0] ?? "the library's Mac");
+  if (why !== null) throw new IpcError({ kind: "versionMismatch", message: why });
+}
+
+/** Resolves once the host takes connections (`up`) or its app goes away (`gone`), or in five minutes. */
+async function hostWait(host: RemoteHost, until: "up" | "gone"): Promise<void> {
+  const { hostname, port } = new URL(host.url);
+  await fetch(`${convertFileSrc("", "rbxfork")}${until}`, {
+    method: "POST",
+    headers: { "content-type": "text/plain" },
+    body: JSON.stringify({ host: hostname, port: Number(port || 80) }),
+  });
+}
+
+/** A host that refused this Mac's token or build has to restart before another check can end differently. */
+async function worthChecking(host: RemoteHost, reason: Reason): Promise<void> {
+  if (reason === "tokenRefused" || reason === "versionMismatch") await hostWait(host, "gone");
+  await hostWait(host, "up");
 }
 
 /** The forward's own connection to the host, then `probeHost`. */
@@ -415,16 +483,22 @@ export async function checkHost(host: RemoteHost): Promise<Outcome> {
 }
 
 /**
- * Starts checking the host for the main window's notice, and returns what
+ * Starts checking the host, for the main window's notice too, and returns what
  * the notice follows. `recovered` runs when the host answers again after
  * it could not be reached.
  */
 export function watchHost(recovered: () => void): Link | null {
   const host = remoteHost();
   if (host === null) return null;
-  link ??= createLink({ check: () => checkHost(host), recovered });
+  link ??= createLink({ check: () => checkHost(host), recovered, wait: (reason) => worthChecking(host, reason) });
   link.check();
   return link;
+}
+
+/** What this app is in the middle of, or null when it may restart itself (`idle.rs`). */
+export async function appBusy(): Promise<string | null> {
+  const response = await fetch(`${convertFileSrc("", "rbxfork")}idle`);
+  return response.ok ? ((await response.json()) as { busy: string | null }).busy : "it could not be asked";
 }
 
 /** This machine's own server, as the host's Preferences pane shows it. */

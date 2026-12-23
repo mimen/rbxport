@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IpcError } from "../invoke";
+import { COMPAT } from "./compat";
 import { BUILD_VERSION, checkHost, isHostEvent, NO_ESTIMATE_NOTE, reachHost, remoteArtworkUrl, remoteHost, setRemoteHost, watchHost, withRemote } from "./remote";
 
 const store = new Map<string, string>();
@@ -46,7 +47,7 @@ describe("withRemote", () => {
     const [url, init] = fetch.mock.calls.find(([called]) => called !== FORWARD) ?? [];
     expect(url).toBe("http://127.0.0.1:50123/invoke/playlist_tree");
     expect(init?.body).toBe('{"a":1}');
-    expect(init?.headers).toMatchObject({ authorization: "Bearer t0k", "x-rbxport-version": BUILD_VERSION });
+    expect(init?.headers).toMatchObject({ authorization: "Bearer t0k", "x-rbxport-version": BUILD_VERSION, "x-rbxport-compat": String(COMPAT) });
     expect(ran).toEqual([]);
   });
 
@@ -181,7 +182,11 @@ describe("checking the host", () => {
     answers(null, () => Promise.resolve(Response.json({ kind: "unauthorized", message: "The host refused the token." }, { status: 401 })));
     await expect(checkHost(host)).resolves.toMatchObject({ ok: false, reason: "tokenRefused" });
     answers(null, () => Promise.resolve(Response.json({ version: "0.0.1" })));
-    await expect(checkHost(host)).resolves.toMatchObject({ ok: false, reason: "versionMismatch", message: expect.stringContaining("0.0.1") });
+    await expect(checkHost(host)).resolves.toMatchObject({ ok: false, reason: "versionMismatch", message: expect.stringMatching(/^Update rbxport on host\..*0\.0\.1/) });
+    answers(null, () => Promise.resolve(Response.json({ version: "9.9.9", compat: COMPAT })));
+    await expect(checkHost(host)).resolves.toEqual({ ok: true });
+    answers(null, () => Promise.resolve(Response.json({ version: "9.9.9", compat: COMPAT + 1 })));
+    await expect(checkHost(host)).resolves.toMatchObject({ reason: "versionMismatch", message: expect.stringMatching(/^Update rbxport on this Mac\./) });
   });
 
   it("checks when a request to the host fails", async () => {
@@ -191,5 +196,15 @@ describe("checking the host", () => {
     answers({ reason: "refused", message: "Connection refused" });
     await expect(withRemote(local)("playlist_tree")).rejects.toMatchObject({ kind: "remote" });
     await vi.waitFor(() => expect(link?.state()).toMatchObject({ status: "unreachable", reason: "refused" }));
+  });
+
+  it("asks an unreachable host nothing", async () => {
+    const link = watchHost(() => {});
+    expect(link?.state().status).toBe("unreachable");
+    fetch.mockClear();
+    for (const command of ["backup_progress", "library_summary", "playlist_tree"]) {
+      await expect(withRemote(local)(command)).rejects.toMatchObject({ kind: "remote" });
+    }
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes("/invoke/"))).toEqual([]);
   });
 });

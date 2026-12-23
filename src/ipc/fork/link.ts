@@ -8,6 +8,9 @@
  * runs a check, and an answered request counts as one that passed, so a
  * host that answers checks but fails requests cannot reload the window in
  * a loop.
+ *
+ * Between failed checks it waits for `deps.wait`, which knows when another
+ * is worth making, rather than asking the host again and again.
  */
 export type Reason = "refused" | "timedOut" | "tokenRefused" | "versionMismatch" | "other";
 
@@ -29,14 +32,16 @@ export interface Link {
   failed(): void;
 }
 
-/** 1 s, 2 s, 4 s and so on between checks, at most 15 s. */
-export const retryDelay = (failures: number) => Math.min(1000 * 2 ** (failures - 1), 15_000);
+/** Before the next check: 1, 2, then 4 s, and a minute once a host that answers has failed eight times. */
+export const retryDelay = (failures: number) => (failures > 8 ? 60_000 : Math.min(1000 * 2 ** (failures - 1), 4000));
 
-export function createLink(deps: { check: () => Promise<Outcome>; recovered: () => void }): Link {
+export function createLink(deps: { check: () => Promise<Outcome>; recovered: () => void; wait?: (reason: Reason) => Promise<unknown> }): Link {
   let state: LinkState = { status: "connecting" };
   let failures = 0;
   let checking = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  /** Counts outcomes, so a wait from an earlier one starts nothing. */
+  let outcomes = 0;
   const listeners = new Set<(state: LinkState) => void>();
 
   const set = (next: LinkState) => {
@@ -46,6 +51,7 @@ export function createLink(deps: { check: () => Promise<Outcome>; recovered: () 
 
   const settle = (outcome: Outcome) => {
     clearTimeout(retry);
+    const mine = ++outcomes;
     if (outcome.ok) {
       failures = 0;
       if (state.status === "connected") return;
@@ -56,7 +62,17 @@ export function createLink(deps: { check: () => Promise<Outcome>; recovered: () 
     }
     failures += 1;
     set({ status: "unreachable", reason: outcome.reason, message: outcome.message, checking: false });
-    retry = setTimeout(check, retryDelay(failures));
+    const again = () => {
+      if (mine === outcomes) retry = setTimeout(check, retryDelay(failures));
+    };
+    if (!deps.wait) return again();
+    const began = Date.now();
+    const waited = () => {
+      // A wait that took a while saw something change, so check right away.
+      if (mine === outcomes && Date.now() - began > 1500) check();
+      else again();
+    };
+    void deps.wait(outcome.reason).then(waited, again);
   };
 
   const check = () => {

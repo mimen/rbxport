@@ -54,8 +54,30 @@ describe("the host link", () => {
     expect(check).toHaveBeenCalledTimes(4);
   });
 
-  it("caps the backoff at 15 seconds", () => {
-    expect([1, 2, 3, 4, 5, 9].map(retryDelay)).toEqual([1000, 2000, 4000, 8000, 15_000, 15_000]);
+  it("caps the backoff at 4 seconds, then checks a host that keeps failing once a minute", () => {
+    expect([1, 2, 3, 4, 8, 9].map(retryDelay)).toEqual([1000, 2000, 4000, 4000, 4000, 60_000]);
+  });
+
+  it("asks nothing while it waits for the host, then checks at once", async () => {
+    let came: () => void = () => {};
+    const check = vi.fn().mockResolvedValueOnce(refused).mockResolvedValue(ok);
+    const recovered = vi.fn();
+    const link = createLink({ check, recovered, wait: () => new Promise<void>((resolve) => { came = resolve; }) });
+    link.check();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(check).toHaveBeenCalledTimes(1);
+    came();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(recovered).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to the timer when it cannot wait", async () => {
+    const check = vi.fn().mockResolvedValueOnce(refused).mockResolvedValue(ok);
+    const link = createLink({ check, recovered: vi.fn(), wait: () => Promise.reject(new Error("no route")) });
+    link.check();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(check).toHaveBeenCalledTimes(2);
   });
 
   it("shows a check under way, and runs one at a time", async () => {

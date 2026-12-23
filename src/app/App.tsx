@@ -75,6 +75,7 @@ import { useLimiter } from "@/store/useLimiter";
 import { onPreviewError, stopPreview } from "@/store/usePreview";
 import { releaseNotesUrl } from "@/lib/updateChannel";
 import { useUpdater } from "@/store/useUpdater";
+import { useRestartWhenIdle } from "@/fork/restartWhenIdle"; // fork: server-mode
 import { UpdateReadyNotice } from "@/views/update/UpdateReadyNotice";
 import { MasterOutputProvider, MasterOutputConnection, useMasterControls, useMasterDisplay } from "@/store/MasterOutput";
 import { asLayout, deckCount, hidesSecondDeck, isFullDeck, type PlayerLayout } from "@/lib/layout";
@@ -755,6 +756,7 @@ function AppBody() {
     analysisPrefs,
     analysisHeld,
   );
+  useRestartWhenIdle(updater, exportRunning || syncing || ejectingDeviceId !== null || backupJob.progress.running || analysis.running); // fork: server-mode
   // What is in flight out of the browser: a playlist takes the ids, a deck
   // takes the one row under the hand.
   const [draggedTracks, setDraggedTracks] = useState<TrackDrag | null>(null);
