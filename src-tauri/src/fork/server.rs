@@ -24,6 +24,8 @@ use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::webview::InvokeRequest;
 use tauri::{AppHandle, Listener, Manager, Runtime};
 use tower::ServiceExt as _;
+use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeFile;
 
@@ -64,9 +66,14 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
     Router::new()
         .merge(versioned)
         .route("/version", get(version::<R>))
+        .route("/rows/{view}", get(rows::<R>))
         .route("/artwork/{track}", get(artwork::<R>))
         .route("/audio/{track}", get(audio::<R>))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), authorized::<R>))
+        // Music and covers are compressed already; the rest shrinks to about a sixth.
+        .layer(CompressionLayer::new().compress_when(
+            SizeAbove::new(1024).and(NotForContentType::const_new("audio/")).and(NotForContentType::IMAGES).and(NotForContentType::const_new("video/")).and(NotForContentType::const_new("application/octet-stream")),
+        ))
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(ctx)
 }
@@ -306,6 +313,40 @@ async fn artwork<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String
     response.map(Body::from)
 }
 
+/// Rows a client asks for at once. Upstream caps `fetch_rows` at 128, for a page on this Mac.
+const ROWS_AT_ONCE: u32 = 4096;
+
+/// `GET /rows/<view>?from=&len=&columns=a,b`: what `fetch_rows` answers for
+/// each part of the span, as one list, so a client can hold a whole view.
+async fn rows<R: Runtime>(State(ctx): State<Ctx<R>>, Path(view): Path<u32>, request: Request) -> Response {
+    let number = |key| query_value(request.uri(), key).and_then(|v| v.parse::<u32>().ok());
+    let (Some(from), Some(len)) = (number("from"), number("len").filter(|len| *len <= ROWS_AT_ONCE)) else {
+        return refuse(StatusCode::BAD_REQUEST, "badRequest", "Rows need from and len.");
+    };
+    let columns: Vec<String> = query_value(request.uri(), "columns").unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect();
+    let mut out = String::from("[");
+    for offset in (from..from.saturating_add(len)).step_by(crate::commands::MAX_ROWS as usize) {
+        let part = crate::commands::MAX_ROWS.min(from + len - offset);
+        let args = json!({ "viewId": view, "offset": offset, "len": part, "extraColumns": columns });
+        match dispatch(&ctx.app, "fetch_rows".to_owned(), args).await {
+            Ok(InvokeResponseBody::Json(rows)) => {
+                let rows = rows.trim().trim_start_matches('[').trim_end_matches(']');
+                if rows.is_empty() {
+                    break;
+                }
+                if out.len() > 1 {
+                    out.push(',');
+                }
+                out.push_str(rows);
+            }
+            Ok(InvokeResponseBody::Raw(_)) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(error)).into_response(),
+        }
+    }
+    out.push(']');
+    ([(header::CONTENT_TYPE, "application/json")], out).into_response()
+}
+
 async fn audio<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>, request: Request) -> Response {
     if !library_track(&track) {
         return refuse(StatusCode::BAD_REQUEST, "badRequest", "Not a library track id.");
@@ -317,8 +358,19 @@ async fn audio<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>,
     let Some(path) = path else {
         return refuse(StatusCode::NOT_FOUND, "notFound", "No such track.");
     };
+    // Which recording this is, so a client never joins the start of one to the rest of another.
+    let revision = rbl_export::incremental::revision_fresh(&path).ok().flatten().map(|now| super::fetch::tag(&now));
+    if query_value(request.uri(), "rev").is_some_and(|theirs| Some(theirs) != revision) {
+        return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
+    }
     match ServeFile::new(path).oneshot(request).await {
-        Ok(response) => response.map(Body::new),
+        Ok(response) => {
+            let mut response = response.map(Body::new);
+            if let Some(revision) = revision.and_then(|revision| header::HeaderValue::from_str(&revision).ok()) {
+                response.headers_mut().insert(super::near::REVISION, revision);
+            }
+            response
+        }
         Err(never) => match never {},
     }
 }
