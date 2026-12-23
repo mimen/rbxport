@@ -949,7 +949,8 @@ impl Publication {
             let rejected = journal.join(".rejected").join(&path);
             if old.try_exists()? {
                 if target.try_exists()? && !rejected.try_exists()? {
-                    if !fork_keep::copy(&target, &rejected)? { // fork: pulled sticks
+                    // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps them.
+                    if !retire || !fork_keep::copy(&target, &rejected)? {
                         if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                         rename(&target, &rejected)?;
                         sync_dir(target.parent().unwrap_or(root))?;
