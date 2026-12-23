@@ -59,6 +59,7 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
     let versioned = Router::new()
         .route("/invoke/{command}", post(invoke::<R>))
         .route("/events", get(events::<R>))
+        .route("/rows/{view}", get(rows::<R>))
         .route("/usb/file", get(super::usb::file))
         .route("/usb/selection", post(super::usb::selection::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route("/usb/sync-state", post(super::usb::sync_state::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
@@ -66,7 +67,6 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
     Router::new()
         .merge(versioned)
         .route("/version", get(version::<R>))
-        .route("/rows/{view}", get(rows::<R>))
         .route("/artwork/{track}", get(artwork::<R>))
         .route("/audio/{track}", get(audio::<R>))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), authorized::<R>))
@@ -330,7 +330,8 @@ async fn rows<R: Runtime>(State(ctx): State<Ctx<R>>, Path(view): Path<u32>, requ
         let args = json!({ "viewId": view, "offset": offset, "len": part, "extraColumns": columns });
         match dispatch(&ctx.app, "fetch_rows".to_owned(), args).await {
             Ok(InvokeResponseBody::Json(rows)) => {
-                let rows = rows.trim().trim_start_matches('[').trim_end_matches(']');
+                let rows = rows.trim();
+                let rows = rows.strip_prefix('[').and_then(|rows| rows.strip_suffix(']')).unwrap_or(rows);
                 if rows.is_empty() {
                     break;
                 }

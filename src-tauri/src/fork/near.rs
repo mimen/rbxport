@@ -8,8 +8,9 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
@@ -41,6 +42,9 @@ struct Song {
     revision: String,
     file: Mutex<std::fs::File>,
     held: Mutex<Vec<bool>>,
+    /// When the host was last asked whether this is still the song.
+    checked: Mutex<Option<Instant>>,
+    replaced: AtomicBool,
 }
 
 impl Song {
@@ -154,8 +158,27 @@ impl Near {
             revision: text(REVISION).unwrap_or_default(),
             file: Mutex::new(tempfile::tempfile().map_err(|_| Lost::Gone)?),
             held: Mutex::new(vec![false; usize::try_from(size.div_ceil(PIECE)).map_err(|_| Lost::Gone)?]),
+            checked: Mutex::new(None),
+            replaced: AtomicBool::new(false),
         };
         Ok((Some(song), response))
+    }
+
+    /// Asks, without holding up the player, whether this is still the song: one
+    /// held whole would otherwise play on after another took its place.
+    fn check(self: &Arc<Self>, song: &Arc<Song>, track: &str, token: &str, key: &str) {
+        let mut checked = song.checked.lock();
+        if checked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *checked = Some(Instant::now());
+        let (near, song, track, token, key) = (Arc::clone(self), Arc::clone(song), track.to_owned(), token.to_owned(), key.to_owned());
+        tauri::async_runtime::spawn(async move {
+            if matches!(near.ask(&track, &token, Some(&song), 0, Some(0)).await, Err(Lost::Replaced)) {
+                song.replaced.store(true, Ordering::Relaxed);
+                near.forget(&key);
+            }
+        });
     }
 
     /// Fetches pieces `first..=last` unless they are held.
@@ -295,7 +318,13 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
     let mut coming: Option<reqwest::Response> = None;
     let mut pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };
     let mut failures = 0;
+    near.check(&song, &track, &token, &key);
     while index <= last {
+        if song.replaced.load(Ordering::Relaxed) {
+            // Breaks the response off, which the player reports.
+            let _ = send.send(Err(std::io::ErrorKind::ConnectionReset.into())).await;
+            return;
+        }
         if let Some(held) = piece.take().or_else(|| song.piece(index)) {
             if send.send(Ok(cut(index, &held))).await.is_err() {
                 return;
@@ -430,7 +459,7 @@ async fn pass(State(near): State<Arc<Near>>, request: Request) -> Response {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use tower_http::services::ServeFile;
     use tower::ServiceExt as _;
 
@@ -490,7 +519,8 @@ mod tests {
         while asked.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(10)).await }
         tokio::time::sleep(Duration::from_millis(100)).await;
         let (status, head) = read(&base, Some("bytes=0-1")).await;
-        assert_eq!((status, head.as_slice(), asked.load(Ordering::SeqCst)), (StatusCode::PARTIAL_CONTENT, &bytes[..2], 1));
+        assert_eq!((status, head.as_slice()), (StatusCode::PARTIAL_CONTENT, &bytes[..2]));
+        assert!(asked.load(Ordering::SeqCst) <= 2, "at most asked whether it is still the song");
         assert_eq!(read(&base, None).await, (StatusCode::OK, bytes.clone()));
         for (from, to) in [(0, 999_999), (65_535, 65_536), (400_001, 700_002), (999_999, 999_999)] {
             assert_eq!(read(&base, Some(&format!("bytes={from}-{to}"))).await.1, bytes[from..=to], "{from}-{to}");
@@ -512,6 +542,24 @@ mod tests {
         *revision.lock() = "two".into();
         assert_eq!(read(&base, Some("bytes=200000-200009")).await.1, [2; 10]);
         assert_eq!(read(&base, None).await.1, vec![2_u8; 300_000]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_song_held_whole_is_still_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, vec![1_u8; 100_000]).unwrap();
+        let revision = Arc::new(Mutex::new("one".to_owned()));
+        let (target, _) = host(song.clone(), Arc::clone(&revision)).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, None).await.1, vec![1_u8; 100_000]);
+        std::fs::write(&song, vec![2_u8; 100_000]).unwrap();
+        *revision.lock() = "two".into();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // The first play may begin from what is held. The one after is the new song.
+        let _ = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).send().await.unwrap().bytes().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(read(&base, None).await.1, vec![2_u8; 100_000]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
