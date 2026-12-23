@@ -2000,6 +2000,7 @@ fn export_cancellable_inner(
     let mut analysis_cue_receipts = BTreeMap::new();
     let mut artwork_recipes = BTreeMap::new();
     let mut obsolete = Vec::new();
+    let mut renamed_audio: Vec<(PathBuf, PathBuf)> = Vec::new(); // fork: pulled sticks
     let mut moved_audio: Vec<PathBuf> = Vec::new();
     let mut relocated_sources = BTreeSet::new();
     let mut artists = Intern::default();
@@ -2152,6 +2153,7 @@ fn export_cancellable_inner(
             let to = PathBuf::from(place.audio.trim_start_matches('/'));
             publication.stage_move(&from, &to)?;
             relocated_sources.insert(from.to_string_lossy().into_owned());
+            renamed_audio.push((from.clone(), to.clone())); // fork: pulled sticks
             moved_audio.push(to);
         }
         let recorded_row = recorded_rows.get(&export_id).filter(|row| preserved
@@ -3005,6 +3007,7 @@ fn export_cancellable_inner(
         obsolete.push((path.clone(), false));
         files.push(path.into());
     }
+    files.extend(fork_order::old_names(destination, &renamed_audio)); // fork: pulled sticks
     fork_order::sort(&mut files, destination, publication.stage(), &moved_audio.into_iter().collect()); // fork: pulled sticks
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {

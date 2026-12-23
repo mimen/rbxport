@@ -1,5 +1,6 @@
 //! Durable replacement through a unique sibling, with data flushed before
 //! rename and the containing directory flushed afterwards on Unix.
+use crate::fork_keep; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -911,26 +912,36 @@ impl Publication {
         validate_paths(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())?;
         let rollback_journals = rollback_journal_guards(journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
-        for (to, from) in Self::moves(journal)? {
-            check(&from, RecoveryPoint::Before)?;
-            check(&to, RecoveryPoint::Before)?;
-            let source = root.join(&from);
-            let moved = root.join(&to);
+        // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
+        let moves = Self::moves(journal)?;
+        let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<()> {
+            check(from, RecoveryPoint::Before)?;
+            check(to, RecoveryPoint::Before)?;
+            let source = root.join(from);
+            let moved = root.join(to);
             if moved.try_exists()? && !source.try_exists()? {
                 if let Some(parent) = source.parent() { create_dir_all(parent)?; }
                 rename(&moved, &source)?;
                 sync_dir(source.parent().unwrap_or(root))?;
                 if !retire { sync_dir(moved.parent().unwrap_or(root))?; }
-                check(&from, RecoveryPoint::After)?;
+                check(from, RecoveryPoint::After)?;
             } else if moved.try_exists()? && source.try_exists()? {
                 return Err(std::io::Error::other("Relocated audio changed during rollback; recovery data retained"));
             }
+            Ok(())
+        };
+        for (to, from) in moves.iter().filter(|(to, _)| !entries.iter().any(|entry| publish_as(journal, entry) == **to)) {
+            move_back(to, from, check)?;
         }
         for entry in entries.iter().rev() {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during rollback"));
             }
             let path = publish_as(journal, entry);
+            if let Some(from) = moves.get(&path) {
+                move_back(&path, from, check)?;
+                continue;
+            }
             check(&path, RecoveryPoint::Before)?;
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
             let old = journal.join(".previous").join(&path);
@@ -938,9 +949,11 @@ impl Publication {
             let rejected = journal.join(".rejected").join(&path);
             if old.try_exists()? {
                 if target.try_exists()? && !rejected.try_exists()? {
-                    if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
-                    rename(&target, &rejected)?;
-                    sync_dir(target.parent().unwrap_or(root))?;
+                    if !fork_keep::copy(&target, &rejected)? { // fork: pulled sticks
+                        if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
+                        rename(&target, &rejected)?;
+                        sync_dir(target.parent().unwrap_or(root))?;
+                    }
                     if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
                     check(&path, RecoveryPoint::After)?;
                 }
@@ -1466,7 +1479,8 @@ impl Publication {
                                 entry.path.display()
                             )));
                         }
-                        if previous.try_exists()? {
+                        // fork: pulled sticks. An equal copy is this step's own, stopped before the switch.
+                        if previous.try_exists()? && !same_file_contents(&target, &previous)? {
                             return Err(std::io::Error::other(format!(
                                 "Publication conflict at {}; recovery data was retained",
                                 entry.path.display()
@@ -1478,11 +1492,14 @@ impl Publication {
                                 entry.path.display()
                             )));
                         }
-                        if let Some(parent) = previous.parent() {
-                            create_dir_all(parent)?;
+                        // fork: pulled sticks. The name is never without a file: the new image replaces it below.
+                        if !previous.try_exists()? && !fork_keep::copy(&target, &previous).map_err(at("keep the previous", &target))? {
+                            if let Some(parent) = previous.parent() {
+                                create_dir_all(parent)?;
+                            }
+                            rename(&target, &previous).map_err(at("set aside the previous", &target))?;
+                            sync_dir(target.parent().unwrap_or(root))?;
                         }
-                        rename(&target, &previous).map_err(at("set aside the previous", &target))?;
-                        sync_dir(target.parent().unwrap_or(root))?;
                     }
                     if let Some(parent) = target.parent() {
                         create_dir_all(parent).map_err(at("create the folder", parent))?;

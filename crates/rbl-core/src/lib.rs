@@ -3,6 +3,7 @@
 //! Shared types and durable filesystem publication; no network or Tauri.
 
 pub mod durable;
+mod fork_keep; // fork: pulled sticks
 pub mod file_system;
 pub mod ids;
 pub mod mp4;
