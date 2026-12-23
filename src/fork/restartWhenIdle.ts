@@ -8,6 +8,7 @@ import { useEffect, useRef } from "react";
 
 import { getBackend } from "@/ipc/client";
 import { appBusy } from "@/ipc/fork/remote";
+import { inGigHold } from "./gigHold";
 import type { Updater } from "@/store/useUpdater";
 
 const EVERY_MS = 60_000;
@@ -23,7 +24,7 @@ export function editing(): boolean {
 }
 
 export async function mayRestart(version: string, busy: boolean): Promise<boolean> {
-  if (busy || editing() || localStorage.getItem(TRIED_KEY) === version) return false;
+  if (busy || editing() || localStorage.getItem(TRIED_KEY) === version || inGigHold()) return false;
   if ((await (await getBackend()).previewState()).playing) return false;
   return (await appBusy()) === null;
 }

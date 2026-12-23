@@ -22,6 +22,9 @@ dry_run=false
 [[ "${1:-}" == "--dry-run" ]] && { dry_run=true; shift; }
 ref="${1:-origin/main}"
 
+# Nothing ships right before a gig (FORK.md, Gig hold). Exit 75 is a hold, not a failure.
+$dry_run || scripts/fork/gig-hold.mjs || exit 75
+
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 git -C "$root" fetch -q origin
 git -C "$root" fetch -q --tags upstream
@@ -70,6 +73,7 @@ trap 'git -C "$root" worktree remove --force "$work" >/dev/null 2>&1 || true' EX
 cd "$work"
 pnpm install --frozen-lockfile
 node scripts/sync-version.mjs --version "$version"
+node scripts/fork/gig-hold.mjs --days > src/fork/heldDays.json
 
 # The CSP overlay: upstream's, less its bug-report origin, plus server mode's host.
 csp_config="$(node scripts/fork/csp.mjs)"

@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
+import { inGigHold } from "@/fork/gigHold"; // fork: gig hold
 import { useRecheck } from "@/fork/recheck"; // fork: server-mode
 import type { UpdateChannel, UpdateFrequency } from "@/lib/preferences";
 import { channelAllows } from "@/lib/updateChannel";
@@ -282,6 +283,7 @@ export function useUpdater(
     checkedOnStart.current = true;
     if (!checkDue(frequency, lastCheck(), Date.now())) return;
     const timer = setTimeout(() => {
+      if (inGigHold()) return; // fork: gig hold
       noteCheck(Date.now());
       check(false);
     }, AUTO_CHECK_AFTER_MS);
@@ -290,7 +292,7 @@ export function useUpdater(
 
   // fork: server-mode. An app left open for days would otherwise never hear of an update.
   useRecheck(autoCheck, () => {
-    if (!checkDue(frequency, lastCheck(), Date.now())) return;
+    if (!checkDue(frequency, lastCheck(), Date.now()) || inGigHold()) return;
     noteCheck(Date.now());
     const current = latest.current;
     if (current.phase !== "ready") { check(false); return; }
