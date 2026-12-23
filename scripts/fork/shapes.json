@@ -1623,6 +1623,19 @@
     }
    }
   ],
+  "FileRevision": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "size": "u64",
+     "modified": "u128",
+     "changed": "Option<i128>",
+     "identity": "Option<(u64, u64)>"
+    }
+   }
+  ],
   "FilterValuesDto": [
    {
     "kind": "struct",
@@ -1704,7 +1717,8 @@
     "fields": {
      "path": "PathBuf",
      "size": "u64",
-     "modified_ns": "i64"
+     "modified_ns": "i64",
+     "revision": "serde(default, skip_serializing_if = \"Option::is_none\") Option<FileRevision>"
     }
    }
   ],
