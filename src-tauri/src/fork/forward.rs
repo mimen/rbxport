@@ -147,7 +147,7 @@ async fn serve(listener: StdTcpListener, target: String) {
             // The events socket is piped as it is. Everything else goes through `near.rs`.
             if !is_events(&page).await {
                 let service = hyper_util::service::TowerToHyperService::new(near);
-                let served = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                let served = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(page), service).await;
                 if let Err(e) = served {
                     tracing::debug!(error = %e, "a page's connection ended early");
