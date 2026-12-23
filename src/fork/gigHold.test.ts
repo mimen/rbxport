@@ -3,17 +3,23 @@ import { expect, it } from "vitest";
 import { gigs, heldDays, mark, shows } from "../../scripts/fork/gig-hold.mjs";
 import { inGigHold } from "./gigHold";
 
-const ledger = `| Date | Gig | City | Stage |
-|---|---|---|---|
-| | A past one | | paid |
-| 2026-12-31 to 2027-01-01 | New Year | W | |
-| 2027-01-31 | One | X | confirmed |
-| 2027-04-30 to 2027-05-03 | Two | Y | invited |
-| 2027-06-10 | Three | Z | declined, too far |`;
+const ledger = `| Date | Gig | City | Milestone | Notes |
+|---|---|---|---|---|
+| | A past one | | paid | |
+| 2026-12-31 to 2027-01-01 | New Year | W | | |
+| 2027-01-31 | One | X | confirmed | Cancelled the hotel, not the gig |
+| 2027-04-30 to 2027-05-03 | Two | Y | invited | |
+| 2027-06-10 | Three | Z | declined, too far | |
+
+## Listeners
+
+| Window | Listeners |
+|---|---|
+| 2027-07-01 to 2027-07-28 | 5 |`;
 const days = heldDays(gigs(ledger)) as string[];
 const marks = days.map(mark as (day: string) => string);
 
-it("reads dated gigs, ranges included, and skips the declined", () => {
+it("reads the gig table alone, and only its milestone says a gig is off", () => {
   expect(gigs(ledger)).toEqual([["2026-12-31", "2027-01-01"], ["2027-01-31", "2027-01-31"], ["2027-04-30", "2027-05-03"]]);
 });
 
@@ -37,4 +43,15 @@ it.each([
 
 it("reads each show's day from the site once", () => {
   expect(shows('<time datetime="2027-01-16">Jan 16</time><a href="/e/2027-01-16"></a> 2027-03-18T20:00')).toEqual([["2027-01-16", "2027-01-16"], ["2027-03-18", "2027-03-18"]]);
+});
+
+it("skips a day the calendar does not have, and keeps the rest", () => {
+  expect(shows("2027-02-31 2027-00-10 2027-01-16")).toEqual([["2027-01-16", "2027-01-16"]]);
+});
+
+it("takes a table with no gigs yet, and refuses one it cannot read", () => {
+  const table = (date: string) => `| Dates | Why |\n|---|---|\n${date && `| ${date} | x |`}`;
+  expect(gigs(table(""))).toEqual([]);
+  for (const date of ["Jan 31", "2027-02-31", "2027-05-03 to 2027-04-30"]) expect(() => gigs(table(date)) as unknown, date).toThrow("line 3");
+  expect(() => gigs("| Window |\n|---|\n| 2027-01-01 |") as unknown).toThrow("no table");
 });

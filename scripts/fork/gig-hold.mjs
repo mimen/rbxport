@@ -10,7 +10,7 @@
 // This repository and its builds are public, so a build carries scrambled days and no date belongs
 // here: one that is not announced goes in the vault. RBXFORK_NOW, RBXFORK_GIGS (a folder)
 // and RBXFORK_SITE (a file) are for tests.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,16 +33,35 @@ export function mark(day) {
   return `${a.toString(16)}-${b.toString(16)}`;
 }
 
-/** First and last day of each row that begins with a date. A lapsed or declined one is no gig. */
+const real = (day) => {
+  const at = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === day;
+};
+
+/**
+ * First and last day of each row in the table whose first column is headed Date or Dates; other
+ * tables hold other dates. Only the Milestone column can say a gig is off, since the notes of a
+ * real one may begin with "Cancelled". A date this cannot read is an error, never a gig missed.
+ */
 export function gigs(ledger) {
-  return ledger.split("\n").flatMap((row) => {
-    const found = /^\|\s*(\d{4}-\d{2}-\d{2})(?:\s+to\s+(\d{4}-\d{2}-\d{2}))?\s*\|/.exec(row);
-    return found && !/\|\s*(?:declined|lapsed|cancelled)\b/i.test(row) ? [[found[1], found[2] ?? found[1]]] : [];
-  });
+  const lines = ledger.split("\n");
+  const cells = (line) => line.split("|").slice(1).map((cell) => cell.trim());
+  const top = lines.findIndex((line) => /^\|\s*Dates?\s*\|/i.test(line));
+  if (top < 0) throw new Error("it has no table that starts with a Date column");
+  const milestone = cells(lines[top]).findIndex((name) => /^milestone$/i.test(name));
+  const found = [];
+  for (let at = top + 1; lines[at]?.startsWith("|"); at++) {
+    const row = cells(lines[at]);
+    if (/^:?-*:?$/.test(row[0]) || /^(?:declined|lapsed|cancelled|canceled)\b/i.test(row[milestone] ?? "")) continue;
+    const [, first, last = first] = /^(\d{4}-\d{2}-\d{2})(?:\s+to\s+(\d{4}-\d{2}-\d{2}))?$/.exec(row[0]) ?? [];
+    if (!first || !real(first) || !real(last) || last < first) throw new Error(`the date on line ${at + 1} is not one`);
+    found.push([first, last]);
+  }
+  return found;
 }
 
 /** Every day a page of the site puts a date on. More holds than shows costs nothing. */
-export const shows = (page) => [...new Set(page.match(/\b20\d{2}-[01]\d-[0-3]\d(?!\d)/g) ?? [])].map((day) => [day, day]);
+export const shows = (page) => [...new Set(page.match(/\b20\d{2}-[01]\d-[0-3]\d(?!\d)/g) ?? [])].filter(real).map((day) => [day, day]);
 
 export function heldDays(events) {
   const days = new Set();
@@ -52,15 +71,19 @@ export function heldDays(events) {
   return [...days].sort();
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Real paths: started through a link, it must not end quietly with "go ahead".
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const now = process.env.RBXFORK_NOW ? new Date(process.env.RBXFORK_NOW) : new Date();
   let days;
   try {
     const events = [];
     for (const table of TABLES) {
-      const found = gigs(readFileSync(join(process.env.RBXFORK_GIGS ?? VAULT, table), "utf8"));
-      if (found.length === 0) throw new Error(`no date in ${table}`);
-      events.push(...found);
+      const text = readFileSync(join(process.env.RBXFORK_GIGS ?? VAULT, table), "utf8");
+      try {
+        events.push(...gigs(text));
+      } catch (error) {
+        throw new Error(`${table}: ${error.message}`);
+      }
     }
     const pages = process.env.RBXFORK_SITE ? [readFileSync(process.env.RBXFORK_SITE, "utf8")]
       : await Promise.all(SITE.map(async (url) => {
@@ -72,7 +95,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (listed.length === 0) throw new Error("no show on AUF's site");
     days = heldDays([...events, ...listed]);
   } catch (error) {
-    console.log(`held: the gig dates could not be read (${error.message})`);
+    // With --days the output goes into a file, where nobody would see why.
+    (process.argv[2] === "--days" ? console.error : console.log)(`held: the gig dates could not be read (${error.message})`);
     process.exit(75);
   }
   const today = dayIn(now);

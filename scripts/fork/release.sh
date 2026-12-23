@@ -22,10 +22,14 @@ dry_run=false
 [[ "${1:-}" == "--dry-run" ]] && { dry_run=true; shift; }
 ref="${1:-origin/main}"
 
-# Nothing ships right before a gig (FORK.md, Gig hold). Exit 75 is a hold, not a failure.
-$dry_run || scripts/fork/gig-hold.mjs || exit 75
-
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+# Nothing ships right before a gig (FORK.md, Gig hold). Exit 75 is a hold; any other is a failure.
+if ! $dry_run; then
+  held=0
+  "$root/scripts/fork/gig-hold.mjs" || held=$?
+  [[ $held -eq 0 || $held -eq 75 ]] || echo "release: the gig hold check itself failed (exit $held), so nothing was released" >&2
+  [[ $held -eq 0 ]] || exit "$held"
+fi
 git -C "$root" fetch -q origin
 git -C "$root" fetch -q --tags upstream
 sha="$(git -C "$root" rev-parse --verify "$ref^{commit}")"

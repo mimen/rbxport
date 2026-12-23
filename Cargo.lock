@@ -4319,6 +4319,7 @@ dependencies = [
  "drag",
  "filetime",
  "fs2",
+ "http-body",
  "icu_collator",
  "icu_locale_core",
  "if-addrs",

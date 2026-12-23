@@ -3,10 +3,12 @@
 //! script used the server lately, and nobody has touched the Mac.
 //! `restartWhenIdle.ts` adds what only the page knows.
 
+use std::pin::Pin;
 use std::process::Command;
-use std::sync::LazyLock;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, Bytes, HttpBody};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tauri::ipc::InvokeResponseBody;
@@ -16,11 +18,79 @@ use tauri::{AppHandle, Manager as _, Runtime};
 const SERVER_QUIET: Duration = Duration::from_secs(5 * 60);
 const MAC_QUIET: Duration = Duration::from_secs(10 * 60);
 
-static SERVED: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Default::default);
+/// What clients and scripts are doing with the server.
+pub struct Usage(Mutex<(usize, Option<Instant>)>);
 
-/// The server took a request it accepted.
-pub fn served() {
-    *SERVED.lock() = Some(Instant::now());
+pub static SERVER: Usage = Usage::new();
+
+impl Usage {
+    const fn new() -> Self {
+        Self(Mutex::new((0, None)))
+    }
+
+    /// Counts a request until the answer is dropped: a command can run for longer than `SERVER_QUIET`.
+    pub fn begin(&'static self) -> Running {
+        self.0.lock().0 += 1;
+        Running { usage: self, refused: false }
+    }
+
+    fn used(&self) {
+        self.0.lock().1 = Some(Instant::now());
+    }
+
+    fn busy(&self, now: Instant) -> bool {
+        let (running, last) = *self.0.lock();
+        running > 0 || last.is_some_and(|at| now.saturating_duration_since(at) < SERVER_QUIET)
+    }
+}
+
+pub struct Running {
+    usage: &'static Usage,
+    /// A refused build's retries do not keep this app from updating.
+    pub refused: bool,
+}
+
+impl Running {
+    /// Every piece of a body counts as use when it is sent, so a file on slow Wi-Fi keeps the app
+    /// here, and a paused player that holds its connection open for hours does not.
+    pub fn sending(&self, body: Body) -> Body {
+        Body::new(Sending { usage: self.usage, body })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.usage.0.lock().0 -= 1;
+        if !self.refused {
+            self.usage.used();
+        }
+    }
+}
+
+struct Sending {
+    usage: &'static Usage,
+    body: Body,
+}
+
+impl HttpBody for Sending {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        if polled.is_ready() {
+            self.usage.used();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// How long since anyone used this Mac's keyboard or pointer.
@@ -58,7 +128,7 @@ pub async fn busy<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
     if app.webview_windows().len() > 1 {
         return Some("another window is open");
     }
-    if SERVED.lock().is_some_and(|at| at.elapsed() < SERVER_QUIET) {
+    if SERVER.busy(Instant::now()) {
         return Some("another Mac or a script is using the library");
     }
     let ask = |command: &'static str| async move {
@@ -79,6 +149,7 @@ pub async fn busy<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -96,6 +167,28 @@ mod tests {
         assert!(working(None, Some(&none), Some(&rested), Some(&json!({ "on": false }))).is_some(), "an unreadable answer is not idle");
         assert!(ask(&json!({}), &none, &rested).is_some());
         assert!(working(Some(&still), Some(&none), Some(&rested), Some(&json!({ "on": true }))).is_some(), "CDJs may be playing from here");
+    }
+
+    #[tokio::test]
+    async fn a_long_command_and_a_slow_file_are_use() {
+        let usage: &'static Usage = Box::leak(Box::new(Usage::new()));
+        let later = || Instant::now() + SERVER_QUIET;
+        assert!(!usage.busy(Instant::now()));
+        let running = usage.begin();
+        assert!(usage.busy(later()), "a command still running is use however long it takes");
+        let mut body = running.sending(Body::from("song"));
+        assert_eq!(body.size_hint().exact(), Some(4), "the length still reaches the client");
+        drop(running);
+        assert!(usage.busy(Instant::now()) && !usage.busy(later()));
+
+        usage.0.lock().1 = None;
+        assert!(!usage.busy(Instant::now()), "a body nobody reads is not use");
+        std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.unwrap().unwrap();
+        assert!(usage.busy(Instant::now()), "each piece sent is");
+
+        usage.0.lock().1 = None;
+        usage.begin().refused = true;
+        assert!(!usage.busy(Instant::now()), "a refused build is not");
     }
 
     #[test]

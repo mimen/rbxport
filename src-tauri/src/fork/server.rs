@@ -111,12 +111,13 @@ async fn authorized<R: Runtime>(
     };
     tracing::debug!(%peer, path = request.uri().path(), allowed, "library server request");
     if allowed {
-        let response = next.run(request).await;
-        // A refused build's retries do not keep this app from updating.
-        if page_or_file && response.status() != StatusCode::CONFLICT {
-            super::idle::served();
+        if !page_or_file {
+            return next.run(request).await;
         }
-        response
+        let mut running = super::idle::SERVER.begin();
+        let response = next.run(request).await;
+        running.refused = response.status() == StatusCode::CONFLICT;
+        if running.refused { response } else { response.map(|body| running.sending(body)) }
     } else {
         refuse(StatusCode::UNAUTHORIZED, "unauthorized", "The host refused the token. Copy it again from the host's Preferences › Server.")
     }
