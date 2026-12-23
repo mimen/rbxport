@@ -11,6 +11,7 @@ pub mod compat;
 pub mod fetch;
 pub mod forward;
 pub mod idle;
+pub mod near;
 pub mod server;
 pub mod settings;
 pub mod steady;

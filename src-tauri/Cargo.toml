@@ -79,9 +79,11 @@ if-addrs = "0.15"
 http-body = "1"
 tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "fs"] }
 # fork: remote-usb (src-tauri/src/fork/usb.rs): a client fetches the host's files over plain http on the tailnet
-reqwest = { version = "0.12", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+futures-util = { version = "0.3", default-features = false }
+hyper-util = { version = "0.1", features = ["http1", "server-auto", "service", "tokio"] }
 filetime = "0.2"
 
 [dev-dependencies]

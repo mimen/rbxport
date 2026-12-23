@@ -107,6 +107,20 @@ pub fn local_port(forwards: &Forwards, host: &str, port: u16) -> Result<u16, Str
     Ok(local)
 }
 
+/// Whether a connection opens with the events socket, read without taking it.
+async fn is_events(page: &TcpStream) -> bool {
+    const START: &[u8] = b"GET /events";
+    let mut head = [0_u8; START.len()];
+    for _ in 0..200 {
+        match page.peek(&mut head).await {
+            Ok(n) if n >= START.len() || !START.starts_with(&head[..n]) || n == 0 => return head == START,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 async fn serve(listener: StdTcpListener, target: String) {
     let listener = match TcpListener::from_std(listener) {
         Ok(listener) => listener,
@@ -115,6 +129,7 @@ async fn serve(listener: StdTcpListener, target: String) {
             return;
         }
     };
+    let near = super::near::Near::new(&target).router();
     // A page retrying against a closed host would otherwise fill the log.
     let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
@@ -127,7 +142,18 @@ async fn serve(listener: StdTcpListener, target: String) {
         };
         let target = target.clone();
         let failing = std::sync::Arc::clone(&failing);
+        let near = near.clone();
         tauri::async_runtime::spawn(async move {
+            // The events socket is piped as it is. Everything else goes through `near.rs`.
+            if !is_events(&page).await {
+                let service = hyper_util::service::TowerToHyperService::new(near);
+                let served = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(hyper_util::rt::TokioIo::new(page), service).await;
+                if let Err(e) = served {
+                    tracing::debug!(error = %e, "a page's connection ended early");
+                }
+                return;
+            }
             match connect(&target).await {
                 Ok(mut host) => {
                     failing.store(false, std::sync::atomic::Ordering::Relaxed);
