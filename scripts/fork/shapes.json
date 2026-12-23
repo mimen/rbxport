@@ -1104,6 +1104,23 @@
     }
    }
   ],
+  "AudioProperties": [
+   {
+    "kind": "struct",
+    "serde": [],
+    "reads": true,
+    "fields": {
+     "mp4_file_type": "serde(default, skip_serializing_if = \"Option::is_none\") Option<u16>",
+     "compatible": "bool",
+     "sample_rate": "Option<u32>",
+     "bit_depth": "Option<u32>",
+     "channels": "Option<u32>",
+     "frames": "Option<u64>",
+     "mp3_gapless": "serde(default, skip_serializing_if = \"Option::is_none\") Option<bool>",
+     "conversion_frames": "serde(default, skip_serializing_if = \"Option::is_none\") Option<u64>"
+    }
+   }
+  ],
   "BackupDto": [
    {
     "kind": "struct",
@@ -1718,7 +1735,8 @@
      "path": "PathBuf",
      "size": "u64",
      "modified_ns": "i64",
-     "revision": "serde(default, skip_serializing_if = \"Option::is_none\") Option<FileRevision>"
+     "revision": "serde(default, skip_serializing_if = \"Option::is_none\") Option<FileRevision>",
+     "probe": "serde(default, skip_serializing_if = \"Option::is_none\") Option<AudioProperties>"
     }
    }
   ],
@@ -2569,7 +2587,8 @@
     "fields": {
      "op": "Op",
      "delete_unlisted_music": "bool",
-     "stick": "Vec<StickFile>"
+     "stick": "Vec<StickFile>",
+     "probe": "serde(default) bool"
     }
    }
   ],
