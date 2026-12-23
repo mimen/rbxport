@@ -18,6 +18,7 @@ pub mod device_library;
 pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
+mod fork_order; // fork: pulled sticks
 pub mod manifest;
 pub mod incremental;
 pub mod cache;
@@ -1994,7 +1995,7 @@ fn export_cancellable_inner(
     let mut analysis_cue_receipts = BTreeMap::new();
     let mut artwork_recipes = BTreeMap::new();
     let mut obsolete = Vec::new();
-    let mut moved_audio = Vec::new();
+    let mut moved_audio: Vec<PathBuf> = Vec::new();
     let mut relocated_sources = BTreeSet::new();
     let mut artists = Intern::default();
     let mut albums = Intern::default();
@@ -2955,7 +2956,7 @@ fn export_cancellable_inner(
     .map_err(context("Could not write the rbxport manifest".to_owned()))?;
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
     let mut files = staged_files(publication.stage(), &named)?;
-    files.extend(moved_audio);
+    files.extend(moved_audio.iter().cloned()); // fork: pulled sticks
     // A rebuilt database never inherits WAL pages from its previous image.
     files.splice(0..0, [format!("{root_name}/rekordbox/exportLibrary.db-wal").into(), format!("{root_name}/rekordbox/exportLibrary.db-shm").into()]);
     // An advanced SyncCore is a whole new main file: its old WAL must go with it.
@@ -2999,7 +3000,7 @@ fn export_cancellable_inner(
         obsolete.push((path.clone(), false));
         files.push(path.into());
     }
-    files.sort(); files.dedup();
+    fork_order::sort(&mut files, destination, publication.stage(), &moved_audio.into_iter().collect()); // fork: pulled sticks
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {
             progress(&ExportProgress { stage: "copying", title: from.file_name().unwrap_or_default().to_string_lossy().into_owned(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, ..Default::default() });
