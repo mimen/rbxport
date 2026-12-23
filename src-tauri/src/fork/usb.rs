@@ -924,7 +924,7 @@ mod tests {
             let name = format!("whole-{}.ts.net", uuid::Uuid::new_v4());
             let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&name);
 
-            for format in ["MS-DOS FAT32", "ExFAT"] {
+            for (cued, format) in [(2, "MS-DOS FAT32"), (1, "ExFAT")] {
                 let (stick, twin) = (Stick::new(format), Stick::new(format));
                 let remote = || {
                     let (app, mount) = (client.handle().clone(), stick.mount.clone());
@@ -957,7 +957,7 @@ mod tests {
                 assert!(remote().await.unwrap().unwrap().up_to_date, "{format}: nothing changed, from a Mac that never saw it");
                 assert_eq!(sent.take(), (0, 0, 0), "{format}");
 
-                fixture::add_raw_cue(&location, 2, 777 + format.len() as i64).unwrap();
+                fixture::add_raw_cue(&location, cued, 777).unwrap();
                 load(&state, &location);
                 let _ = std::fs::remove_dir_all(&cache);
                 sent.take();
