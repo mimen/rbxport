@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { COMPAT, COMPAT_HEADER, mismatch } from "@/ipc/fork/compat";
+import { STEADY_VERSION } from "@/ipc/fork/remote";
 // @ts-expect-error a plain script, shared with the command line
 import { compare, current, SAVED } from "../../scripts/fork/shapes.mjs";
 
@@ -53,4 +54,9 @@ describe("mismatch", () => {
     expect(mismatch({ version: "0.1.0" }, "1.0.0", "m5")).toMatch(/^Update rbxport on m5\./);
     expect(mismatch({ version: "1.0.0" }, "1.0.0", "m5")).toBeNull();
   });
+});
+
+it("goes back to the same release on both sides", () => {
+  const steady = readFileSync(join(import.meta.dirname, "../../src-tauri/src/fork/steady.rs"), "utf8");
+  expect(steady).toContain(`pub const VERSION: &str = "${STEADY_VERSION}";`);
 });

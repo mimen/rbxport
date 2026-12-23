@@ -501,6 +501,15 @@ export async function appBusy(): Promise<string | null> {
   return response.ok ? ((await response.json()) as { busy: string | null }).busy : "it could not be asked";
 }
 
+/** The release `goBack` installs; `VERSION` in `steady.rs`. */
+export const STEADY_VERSION = "1.14.1-fork.20261223.2241";
+
+/** Installs the last proven release and restarts into it. Resolves never, or rejects with why not. */
+export async function goBack(): Promise<void> {
+  const response = await fetch(`${convertFileSrc("", "rbxfork")}steady`, { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" });
+  if (!response.ok) throw await refusal(response);
+}
+
 /** This machine's own server, as the host's Preferences pane shows it. */
 export interface ServerStatus {
   serve: boolean;

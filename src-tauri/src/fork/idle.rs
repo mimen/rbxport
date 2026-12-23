@@ -124,13 +124,8 @@ fn working(decks: Option<&Value>, exports: Option<&Value>, backup: Option<&Value
     (backup.get("running") != Some(&Value::Bool(false))).then_some("a backup is running")
 }
 
-pub async fn busy<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
-    if app.webview_windows().len() > 1 {
-        return Some("another window is open");
-    }
-    if SERVER.busy(Instant::now()) {
-        return Some("another Mac or a script is using the library");
-    }
+/// What the app is in the middle of, whoever is at the Mac.
+pub async fn at_work<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
     let ask = |command: &'static str| async move {
         match super::server::dispatch(app, command.to_owned(), json!({})).await {
             Ok(InvokeResponseBody::Json(text)) => serde_json::from_str::<Value>(&text).ok(),
@@ -138,7 +133,17 @@ pub async fn busy<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
         }
     };
     let (decks, exports, backup, link) = (ask("deck_state").await, ask("export_progress").await, ask("backup_progress").await, ask("link_status").await);
-    if let Some(why) = working(decks.as_ref(), exports.as_ref(), backup.as_ref(), link.as_ref()) {
+    working(decks.as_ref(), exports.as_ref(), backup.as_ref(), link.as_ref())
+}
+
+pub async fn busy<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
+    if app.webview_windows().len() > 1 {
+        return Some("another window is open");
+    }
+    if SERVER.busy(Instant::now()) {
+        return Some("another Mac or a script is using the library");
+    }
+    if let Some(why) = at_work(app).await {
         return Some(why);
     }
     match tauri::async_runtime::spawn_blocking(mac_idle).await {

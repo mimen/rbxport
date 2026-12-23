@@ -13,6 +13,7 @@ pub mod forward;
 pub mod idle;
 pub mod server;
 pub mod settings;
+pub mod steady;
 pub mod usb;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -66,6 +67,10 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
                     "/reach" => reach(&request).await,
                     "/up" => wait(&request, true).await,
                     "/idle" => json(StatusCode::OK, &serde_json::json!({ "busy": idle::busy(&app).await })),
+                    "/steady" if request.method() == tauri::http::Method::POST => match steady::go_back(&app).await {
+                        Ok(()) => json(StatusCode::OK, &()),
+                        Err(error) => json(StatusCode::UNPROCESSABLE_ENTITY, &error),
+                    },
                     "/gone" => wait(&request, false).await,
                     path if path.starts_with("/usb/") => usb::handle(&app, &request).await,
                     _ => preferences(&app, request).await,

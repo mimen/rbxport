@@ -6,9 +6,10 @@ import { useEffect, useState } from "react";
 import { Server } from "lucide-react";
 
 import {
-  BUILD_VERSION, changeServer, probeHost, remoteHost, serverStatus, setRemoteHost, type RemoteHost, type ServerStatus,
+  BUILD_VERSION, changeServer, goBack, probeHost, remoteHost, serverStatus, setRemoteHost, STEADY_VERSION, type RemoteHost, type ServerStatus,
 } from "@/ipc/fork/remote";
 import { errorMessage } from "@/lib/errorMessage";
+import { usePreferencesContext } from "@/store/usePreferences";
 import { Button, Note, Section, Toggle } from "@/views/settings/controls";
 import layout from "@/views/settings/PaneLayout.module.css";
 import styles from "./ServerPane.module.css";
@@ -87,8 +88,8 @@ function RemoteSection() {
   return (
     <Section title="Remote host">
       <p className={layout.help}>
-        Browse and edit the library on another machine that serves it. The decks, USB sticks, PRO DJ LINK, and importing
-        or exporting files stay with that machine. Both machines must run the same version ({BUILD_VERSION}).
+        Browse and edit the library on another machine that serves it, and fill a USB stick plugged in here from it. The
+        decks, PRO DJ LINK, and importing or exporting files stay with that machine. Different versions work together; if two ever cannot, this says which one to update. This is {BUILD_VERSION}.
       </p>
       <div className={styles.fields}>
         <label>
@@ -113,11 +114,38 @@ function RemoteSection() {
   );
 }
 
+function StickWriterSection() {
+  const { preferences, update } = usePreferencesContext();
+  const [state, setState] = useState<{ busy: boolean; failed: string | null }>({ busy: false, failed: null });
+  if (BUILD_VERSION === STEADY_VERSION) return null;
+  const back = () => {
+    const { checkUpdates } = preferences.advanced;
+    setState({ busy: true, failed: null });
+    // Off first: the older release looks for updates as soon as it starts.
+    update("advanced", { checkUpdates: false });
+    goBack().catch((e: unknown) => {
+      update("advanced", { checkUpdates });
+      setState({ busy: false, failed: errorMessage(e) });
+    });
+  };
+  return (
+    <Section title="Stick writer">
+      <p className={layout.help}>
+        This version writes USB sticks in a new way. To prepare a gig with the last proven version, go back to
+        {" "}{STEADY_VERSION}. It stays there until you turn automatic updates on again in Preferences › About.
+      </p>
+      <Button onClick={back} disabled={state.busy}>{state.busy ? "Going back…" : "Go back to the proven version"}</Button>
+      {state.failed && <Note failed>{state.failed}</Note>}
+    </Section>
+  );
+}
+
 export function ServerPane() {
   return (
     <>
       <ServeSection />
       <RemoteSection />
+      <StickWriterSection />
     </>
   );
 }
