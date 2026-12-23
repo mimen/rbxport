@@ -416,9 +416,12 @@ fn write_from_host<R: Runtime>(
         let mut selection = answer.selection;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
-            for path in input_paths(track).iter().map(|path| cache_path(&cache, path)).filter(|path| !revisions.contains_key(path)) {
-                rbl_export::fork_sources::forget(&path);
-                let _ = std::fs::remove_file(&path);
+            for name in input_paths(track) {
+                let path = cache_path(&cache, &name);
+                if !path.as_os_str().is_empty() && !revisions.contains_key(&path) {
+                    let _ = std::fs::remove_file(&path);
+                    rbl_export::fork_sources::missing(path, name);
+                }
             }
             localize(track, &cache);
         }

@@ -419,7 +419,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool)
                 // Gone since it was listed: missing here too, as it is there.
                 let _ = std::fs::remove_file(local);
                 let _ = std::fs::remove_file(&part);
-                rbl_export::fork_sources::forget(local);
+                rbl_export::fork_sources::missing(local.to_path_buf(), file.path.clone());
                 FILES.lock().remove(local);
                 return Ok(());
             }

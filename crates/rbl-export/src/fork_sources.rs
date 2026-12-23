@@ -25,8 +25,9 @@ pub type Fetch = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 #[derive(Clone)]
 struct Source {
     name: PathBuf,
-    revision: FileRevision,
-    fetch: Fetch,
+    /// `None` for a file the host does not have. A stick's record lists
+    /// those too, so they need the host's name as much as the others.
+    held: Option<(FileRevision, Fetch)>,
 }
 
 #[derive(Default)]
@@ -46,24 +47,23 @@ fn sources() -> RwLockReadGuard<'static, Registry> {
 pub fn register(local: PathBuf, name: PathBuf, revision: FileRevision, fetch: Fetch) {
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
     sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
-    sources.local.insert(local, Source { name, revision, fetch });
+    sources.local.insert(local, Source { name, held: Some((revision, fetch)) });
 }
 
-/// `local` is an ordinary path again, as when the host no longer has the file.
-pub fn forget(local: &Path) {
+/// Says that `local` stands for `name`, which the host does not have.
+pub fn missing(local: PathBuf, name: PathBuf) {
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some(source) = sources.local.remove(local) {
-        sources.named.remove(&*source.name.to_string_lossy());
-    }
+    sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
+    sources.local.insert(local, Source { name, held: None });
 }
 
 pub(crate) fn revision(local: &Path) -> Option<FileRevision> {
-    sources().local.get(local).map(|source| source.revision.clone())
+    sources().local.get(local)?.held.as_ref().map(|(revision, _)| revision.clone())
 }
 
 /// Call before reading a source. Free for a path that is not registered.
 pub(crate) fn ready(local: &Path) -> std::io::Result<()> {
-    let fetch = sources().local.get(local).map(|source| Arc::clone(&source.fetch));
+    let fetch = sources().local.get(local).and_then(|source| source.held.as_ref()).map(|(_, fetch)| Arc::clone(fetch));
     fetch.map_or(Ok(()), |fetch| fetch(local))
 }
 
