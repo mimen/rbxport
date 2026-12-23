@@ -70,6 +70,30 @@ pub(crate) fn old_names(destination: &Path, moves: &[(PathBuf, PathBuf)]) -> Vec
         .map(|(from, _)| from.clone()).collect()
 }
 
+/// Folds a database's log into it, in one rename, just before the first change.
+/// The log leaves before the database is replaced, and what rekordbox or a
+/// player had only written there would be gone if the stick were pulled in
+/// between. The log replays the same pages while it is still there. When this
+/// cannot be done the publication goes on as upstream's would.
+pub(crate) fn settle(database: &Path) {
+    let log = database.with_extension("db-wal");
+    if !std::fs::metadata(&log).is_ok_and(|meta| meta.len() > 0) {
+        return;
+    }
+    let settled = (|| -> crate::Result<()> {
+        let private = tempfile::tempdir()?;
+        let copy = private.path().join("library.db");
+        std::fs::copy(database, &copy)?;
+        std::fs::copy(&log, copy.with_extension("db-wal"))?;
+        rbl_onelibrary::playlists::checkpoint_copy(&copy).map_err(std::io::Error::other)?;
+        rbl_core::durable::write(database, &std::fs::read(&copy)?)?;
+        Ok(())
+    })();
+    if let Err(error) = settled {
+        tracing::warn!(%error, "could not fold the stick's database log into its database");
+    }
+}
+
 /// Where the stick keeps songs whose source is another recording by now. The
 /// new one gets a name of its own, and with it an analysis folder, so the old
 /// libraries go on naming the old song and its cues until they are replaced.

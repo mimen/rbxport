@@ -3073,7 +3073,9 @@ fn export_cancellable_inner(
         publication.commit_retained_staged_checked(&files, &required_absent, || {
             catalogs::require_no_catalog_rollback_journal(&db_dir)?;
             check_catalog_revision(destination, options.migration_catalog_revision)?;
-            incremental::check_publication_catalogs(destination, root_name, root, &initial_databases, checkpoint.as_deref(), cancelled)
+            incremental::check_publication_catalogs(destination, root_name, root, &initial_databases, checkpoint.as_deref(), cancelled)?;
+            fork_order::settle(&db_dir.join("exportLibrary.db")); // fork: pulled sticks
+            Ok(())
         })
     });
     if let Ok(staged_synced) = published {
