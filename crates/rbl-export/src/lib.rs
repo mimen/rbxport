@@ -1549,7 +1549,7 @@ fn render_export_analysis(
     // source.
     if extension.eq_ignore_ascii_case("DAT") && !converted {
         if let Some(at) = parsed.sections.iter().position(rbl_anlz::pvbr::is_empty_table) {
-            fork_sources::ready(&track.source_path)?; // fork: remote-usb
+            if track.source_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3")) { fork_sources::ready(&track.source_path)?; } // fork: remote-usb
             if let Some(table) = rbl_anlz::pvbr::from_path(&track.source_path) {
                 parsed.sections[at] = table;
             }
@@ -2058,7 +2058,7 @@ fn export_cancellable_inner(
         // cover the stick no longer gets.
         if let (Some(image), Some(entry)) = (track.artwork.as_deref().filter(|p| p.is_file()), stale.get(&key)) {
             if !shared_artwork.contains_key(image) && !carried_artwork.contains_key(image) {
-                artwork.keep(&image.to_string_lossy(), artwork_id_from_path(&entry.artwork));
+                artwork.keep(&fork_sources::name(image).to_string_lossy() /* fork: remote-usb */, artwork_id_from_path(&entry.artwork));
             }
         }
     }
@@ -3118,8 +3118,9 @@ fn export_cancellable_inner(
             } else {
                 None
             };
+            if let (Some(g), Some(structure)) = (&mut manifest.generation, structure) { g.structure = structure; }
+            let host_structure = fork_sources::structure(&manifest); // fork: remote-usb
             if let Some(g) = &mut manifest.generation {
-                if let Some(structure) = structure { g.structure = structure; }
                 g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
                 for path in retained_artwork.paths() {
                     let file = checked_under(destination, path)?;
@@ -3131,7 +3132,7 @@ fn export_cancellable_inner(
                 g.databases = incremental::databases(destination)?;
                 if let (Some(epoch), Some(rewrite)) = (&g.history_epoch, history_rewrite) {
                     let image = history_witness::CatalogImage::from_signatures(root_name, &g.databases);
-                    g.history_ordinal_rewrite = rewrite.seal(image.as_ref(), epoch, &g.structure);
+                    g.history_ordinal_rewrite = rewrite.seal(image.as_ref(), epoch, host_structure.as_ref().unwrap_or(&g.structure)); // fork: remote-usb
                 }
                 // No receipt for what the stick changed and no sync has
                 // seen: the next export reads it, and checks it.
@@ -4191,6 +4192,7 @@ fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio
     use rbl_audio::compatibility::{convert_to_target_classified, ConversionError};
     // Every conversion was shown to fit before the sync began; the limit is
     // the last guard, so no file past it is ever written to the stick.
+    if let Err(error) = fork_sources::ready(&track.source_path) { return Err(ExportError::AudioSourceIo(error)); } // fork: remote-usb
     let converted = convert_to_target_classified(&track.source_path, staged_audio, format, fat_limit::limit(destination), progress);
     #[cfg(all(test, any(unix, windows)))]
     let converted = converted.and_then(|bytes| {

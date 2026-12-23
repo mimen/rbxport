@@ -2484,7 +2484,7 @@ static EXPORT_PROGRESS: std::sync::LazyLock<std::sync::Mutex<std::collections::H
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 static EXPORT_CANCEL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-static EXPORT_CACHE: std::sync::LazyLock<rbl_export::cache::PreparationCache> = std::sync::LazyLock::new(|| {
+pub(crate) static EXPORT_CACHE: /* fork: remote-usb */ std::sync::LazyLock<rbl_export::cache::PreparationCache> = std::sync::LazyLock::new(|| {
     let cache = rbl_export::cache::PreparationCache::new(rbl_backup::state_dir().join("cache/usb-export"));
     if let Err(error) = cache.prune(8 * 1024 * 1024 * 1024) { tracing::warn!(%error, "could not prune export cache"); }
     cache
@@ -2824,7 +2824,8 @@ pub(crate) fn write_export_registered<R: tauri::Runtime>( // fork: remote-usb
     let cancel = &reservation.cancel;
     let started = reservation.started;
     let job_id = &reservation.id;
-    let sequence = std::cell::Cell::new(1_u64);
+    // Goes on from this job's last event: a remote sync may write twice. fork: remote-usb
+    let sequence = std::cell::Cell::new(EXPORT_PROGRESS.lock().ok().and_then(|jobs| jobs.get(&path).filter(|job| job.job_id == *job_id).map(|job| job.sequence)).unwrap_or(1));
     let last_emit = std::cell::Cell::new(started.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(started));
     let last_stage = std::cell::Cell::new("");
     let last_unit = std::cell::Cell::new("");
@@ -2879,11 +2880,11 @@ pub(crate) fn write_export_registered<R: tauri::Runtime>( // fork: remote-usb
             done.set(u32::try_from(p.done).unwrap_or(u32::MAX));
             emit(p.stage, done.get(), p.title.clone(), Some(p));
         },
-        &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+        &|| cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::fork::fetch::aborted(), // fork: remote-usb
     )
     .map_err(|error| disconnected_during_export(destination, error));
     let cancelled = result.as_ref().err().is_some_and(|e| matches!(e.kind, ErrorKind::Cancelled));
-    emit(if result.is_ok() { "done" } else if cancelled { "cancelled" } else { "failed" }, if result.is_ok() { total } else { done.get() },
+    emit(if result.is_ok() { "done" } else if crate::fork::fetch::aborted() { "preparing" /* fork: remote-usb */ } else if cancelled { "cancelled" } else { "failed" }, if result.is_ok() { total } else { done.get() },
         result.as_ref().err().map_or_else(String::new, |e| e.message.clone()), None);
     if let Ok(report) = &result {
         if let Ok(mut jobs) = EXPORT_PROGRESS.lock() {

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use parking_lot::{Condvar, Mutex};
+use rbl_audio::compatibility::AudioProperties;
 use rbl_export::incremental::FileRevision;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,9 @@ pub struct HostFile {
     /// Tells apart two files of one size and time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<FileRevision>,
+    /// What the host found looking into the song, when the client would have to fetch it to look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<AudioProperties>,
 }
 
 impl HostFile {
@@ -144,6 +148,11 @@ impl Host {
 
     /// Asks again through a dropped connection or a sleeping host until `PATIENCE` runs out.
     pub fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize, cancel: &AtomicBool) -> Result<T, Stop> {
+        self.post_within(PATIENCE, path, body, cancel)
+    }
+
+    /// `post`, giving up on a host that went away after `patience`.
+    pub fn post_within<T: DeserializeOwned>(&self, patience: Duration, path: &str, body: &impl Serialize, cancel: &AtomicBool) -> Result<T, Stop> {
         let failed = |e: AppError| Stop::Failed(e);
         let cancelled = || cancel.load(Ordering::Relaxed);
         let body = serde_json::to_vec(body).map_err(|e| failed(AppError::internal(e.to_string())))?;
@@ -175,7 +184,7 @@ impl Host {
                     Some(Ok((_, bytes))) => return Err(failed(refusal(&serde_json::from_slice(&bytes).unwrap_or(Value::Null), &self.name))),
                     Some(Err(_)) | None => {}
                 }
-                if answered.elapsed() > PATIENCE {
+                if answered.elapsed() > patience {
                     return Err(failed(self.gone()));
                 }
                 unless_cancelled(&cancelled, tokio::time::sleep(Duration::from_secs(1))).await?;
@@ -213,7 +222,7 @@ pub struct Waiting<'a> {
 /// One stick's sync, as the downloads made for it see it.
 pub struct Session {
     pub host: Host,
-    /// Set by Cancel, and by a download that ends the sync.
+    /// The user's Cancel, and nothing else.
     pub cancel: Arc<AtomicBool>,
     /// Whether the stick is still the one this began with.
     pub stick: Box<dyn Fn() -> bool + Send + Sync>,
@@ -236,18 +245,9 @@ impl Session {
         })
     }
 
-    /// Ends the sync with a reason. The exporter only knows "cancelled".
-    fn end(&self, stop: Stop) {
-        let mut reason = self.stop.lock();
-        if reason.is_none() && !self.cancel.load(Ordering::Relaxed) {
-            *reason = Some(stop);
-        }
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    /// Cancelled, or the exporter no longer needs anything.
+    /// Cancelled, ended, or the exporter no longer needs anything.
     fn quit(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed) || self.stop.lock().is_some()
     }
 
     /// Why this session ended the sync, if it did rather than the user.
@@ -259,6 +259,60 @@ impl Session {
 thread_local! {
     /// The sync this thread exports or fetches for.
     static SESSION: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
+}
+
+/// Whether a file this thread's export needs cannot come, so the export has
+/// to end. It hears of it where it asks about Cancel (`commands.rs`).
+pub fn aborted() -> bool {
+    SESSION.with_borrow(|session| session.as_ref().is_some_and(|session| session.stop.lock().is_some()))
+}
+
+/// The files that exports running now were promised, each at one revision,
+/// with how many of them hold it.
+static HELD: LazyLock<(Mutex<HashMap<PathBuf, (String, usize)>>, Condvar)> = LazyLock::new(Default::default);
+
+/// Keeps every file of one selection as it is for as long as this lives.
+#[derive(Debug)]
+pub struct Hold(Vec<PathBuf>);
+
+/// Takes `files`, each with its `tag`. `None` when another stick's sync holds
+/// one of them at another revision: it waited for that to end, and the
+/// caller's selection is old by now.
+pub fn hold(files: Vec<(PathBuf, String)>, cancel: &AtomicBool) -> Result<Option<Hold>, Stop> {
+    let mut held = HELD.0.lock();
+    let taken = |held: &HashMap<PathBuf, (String, usize)>| files.iter().any(|(path, tag)| held.get(path).is_some_and(|(theirs, _)| theirs != tag));
+    if taken(&held) {
+        while taken(&held) {
+            HELD.1.wait_for(&mut held, Duration::from_millis(100));
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Stop::Cancelled);
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(Hold(files.into_iter().map(|(path, tag)| {
+        held.entry(path.clone()).or_insert((tag, 0)).1 += 1;
+        path
+    }).collect())))
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut held = HELD.0.lock();
+        for path in &self.0 {
+            if let Some(entry) = held.get_mut(path) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    held.remove(path);
+                }
+            }
+        }
+        if held.is_empty() {
+            FILES.lock().clear();
+            rbl_export::fork_sources::clear();
+        }
+        HELD.1.notify_all();
+    }
 }
 
 /// Local path to the host file it stands for.
@@ -320,20 +374,23 @@ fn stamp(path: &Path, file: &HostFile) -> std::io::Result<()> {
 }
 
 /// Something for the exporter to see until the file is here: its size and
-/// time are the host's, and nobody can open it.
+/// time are the host's, and nobody can open it. It appears whole, and one
+/// that is already right stays, since another stick's sync may be looking.
 fn placeholder(local: &Path, file: &HostFile) -> std::io::Result<()> {
+    if std::fs::metadata(local).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0
+        && meta.len() == file.size && super::usb::modified_ns(&meta) == file.modified_ns) {
+        return Ok(());
+    }
     if let Some(dir) = local.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    match std::fs::remove_file(local) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let made = std::fs::File::create(local)?;
-    made.set_len(file.size)?;
-    drop(made);
-    stamp(local, file)?;
-    std::fs::set_permissions(local, std::fs::Permissions::from_mode(0o000))
+    let made = partial(local, file).with_extension("hold");
+    // One left by a sync that was killed cannot be opened.
+    let _ = std::fs::remove_file(&made);
+    std::fs::File::create(&made)?.set_len(file.size)?;
+    stamp(&made, file)?;
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o000))?;
+    std::fs::rename(&made, local)
 }
 
 /// Registers `files` with the exporter, each at `local(path)`.
@@ -350,26 +407,28 @@ pub fn register(files: &[HostFile], local: impl Fn(&Path) -> PathBuf) -> AppResu
             placeholder(&path, file).map_err(|e| AppError::internal(format!("Could not prepare this Mac's copy of {}: {e}", file.path.display())))?;
         }
         FILES.lock().insert(path.clone(), file.clone());
-        rbl_export::fork_sources::register(path, file.path.clone(), file.revision(), Arc::clone(&fetch));
+        rbl_export::fork_sources::register(path, file.path.clone(), file.revision(), file.probe.clone(), Arc::clone(&fetch));
     }
     Ok(())
 }
 
 /// Makes `local` the host's file, downloading what is missing of it.
-/// `shown` puts the wait on the screen, as the exporter's own does.
-fn get(session: &Session, local: &Path, shown: bool) -> Result<(), Stop> {
+/// `needed` is the exporter's own wait: it shows on the screen, and a file
+/// that cannot come ends the sync. One fetched ahead just is not here yet.
+fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
     let Some(file) = FILES.lock().get(local).cloned() else { return Ok(()) };
     if fresh(local, &file) {
         return Ok(());
     }
+    let since = Instant::now();
     let _claim = Claim::take(local, &|| session.quit())?;
     if fresh(local, &file) {
         return Ok(());
     }
-    let outcome = tauri::async_runtime::block_on(download(session, &file, local, shown));
-    if let Err(stop) = &outcome {
-        if !matches!(stop, Stop::Cancelled) {
-            session.end(stop.clone());
+    let outcome = tauri::async_runtime::block_on(download(session, &file, local, needed, since));
+    if let Err(stop @ (Stop::Changed(_) | Stop::Failed(_))) = &outcome {
+        if needed {
+            session.stop.lock().get_or_insert_with(|| stop.clone());
         }
     }
     outcome
@@ -387,9 +446,14 @@ enum Try {
     Missing,
     /// The connection failed; whatever arrived is kept.
     Dropped,
+    /// The host is there and has the file, and could not read it.
+    Unreadable,
 }
 
-async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool) -> Result<(), Stop> {
+/// How often the host may fail to read a file before it counts as unreadable.
+const READS: usize = 3;
+
+async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool, since: Instant) -> Result<(), Stop> {
     let here = |e: &std::io::Error| Stop::Failed(if e.raw_os_error() == Some(libc::ENOSPC) {
         AppError::new(ErrorKind::Internal, format!("This Mac's own disk is too full to hold the songs coming from {}. Free some space and sync again.", session.host.short()))
     } else {
@@ -409,6 +473,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool)
             });
         }
     };
+    let mut unread = 0;
     loop {
         if !(session.stick)() {
             return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
@@ -423,9 +488,20 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool)
                 FILES.lock().remove(local);
                 return Ok(());
             }
+            Try::Unreadable => {
+                unread += 1;
+                if unread == READS {
+                    // The placeholder stays: a file that is there and cannot be opened is what the
+                    // exporter would meet on the host, and it says so instead of leaving the song out.
+                    let _ = std::fs::remove_file(&part);
+                    FILES.lock().remove(local);
+                    return Ok(());
+                }
+            }
             Try::Dropped => {}
         }
-        if session.heard.lock().elapsed() > PATIENCE {
+        // From when this file was first wanted: the exporter may have asked for nothing for minutes.
+        if (*session.heard.lock()).max(since).elapsed() > PATIENCE {
             return Err(Stop::Failed(session.host.gone()));
         }
         say(&format!("Waiting for {} to answer", session.host.short()), true);
@@ -445,6 +521,13 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     let revision = tag(&file.revision());
     let ask = |method| session.host.request(method, "/usb/file").map(|r| r.query(&[("path", &*file.path.to_string_lossy()), ("rev", revision.as_str())])).map_err(Stop::Failed);
     let changed = || Stop::Changed(file.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    // Any answer that is not the file.
+    let other = |status: StatusCode| match status {
+        StatusCode::NOT_FOUND => Ok(Some(Try::Missing)),
+        StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => Err(changed()),
+        status if status.is_server_error() => Ok(Some(Try::Unreadable)),
+        _ => Ok(None),
+    };
     if have < file.size || file.size == 0 {
         let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={have}-"));
         let asked = if file.size == 0 { ask(reqwest::Method::GET)? } else { asked };
@@ -452,10 +535,10 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         match response.status() {
             StatusCode::OK => have = 0,
             StatusCode::PARTIAL_CONTENT => {}
-            StatusCode::NOT_FOUND => return Ok(Try::Missing),
-            StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => return Err(changed()),
-            status if status.is_server_error() => return Ok(Try::Missing),
-            _ => {
+            status => {
+                if let Some(outcome) = other(status)? {
+                    return Ok(outcome);
+                }
                 let body = response.bytes().await.unwrap_or_default();
                 return Err(Stop::Failed(refusal(&serde_json::from_slice(&body).unwrap_or(Value::Null), &session.host.name)));
             }
@@ -487,11 +570,17 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     }
     // An edit in place while the bytes were on their way.
     let Ok(Ok(still)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, ask(reqwest::Method::HEAD)?.send())).await? else { return Ok(Try::Dropped) };
-    if still.status() == StatusCode::PRECONDITION_FAILED {
-        let _ = std::fs::remove_file(part);
-        return Err(changed());
+    if still.status().is_success() {
+        return Ok(Try::Done);
     }
-    Ok(Try::Done)
+    match other(still.status()) {
+        Ok(Some(outcome)) => Ok(outcome),
+        Ok(None) => Err(Stop::Failed(refusal(&Value::Null, &session.host.name))),
+        Err(stop) => {
+            let _ = std::fs::remove_file(part);
+            Err(stop)
+        }
+    }
 }
 
 /// Runs `export` with its sources fetched on demand, and `ahead` before that.
@@ -520,9 +609,14 @@ pub fn exporting<T>(session: &Arc<Session>, ahead: Vec<PathBuf>, export: impl Fn
     })
 }
 
-/// Takes the least recently used copies out of `cache` until it fits.
+/// Takes the least recently used copies out of `cache` until it fits, unless
+/// another stick's sync is using it: the last one to end does it.
 pub fn prune(cache: &Path) {
-    prune_to(cache, CACHE_LIMIT);
+    // Held throughout, so none begins meanwhile.
+    let held = HELD.0.lock();
+    if held.is_empty() {
+        prune_to(cache, CACHE_LIMIT);
+    }
 }
 
 fn prune_to(cache: &Path, limit: u64) {
@@ -545,7 +639,7 @@ fn prune_to(cache: &Path, limit: u64) {
         if total <= limit {
             break;
         }
-        if !BUSY.0.lock().contains(&path) && std::fs::remove_file(&path).is_ok() {
+        if std::fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
         }
     }
@@ -597,7 +691,9 @@ mod tests {
     fn song(dir: &Path, size: usize) -> (PathBuf, HostFile) {
         let local = dir.join("Music/a.mp3");
         let revision = FileRevision { size: size as u64, modified: 1_700_000_000_000_000_005, changed: Some(7), identity: Some((1, 2)) };
-        let file = HostFile { path: "/host/Music/a.mp3".into(), size: size as u64, modified_ns: 1_700_000_000_000_000_005, revision: Some(revision) };
+        let file = HostFile { path: "/host/Music/a.mp3".into(), size: size as u64, modified_ns: 1_700_000_000_000_000_005, revision: Some(revision), probe: None };
+        // Never let go, so no other test's end clears what this one registered.
+        std::mem::forget(hold(vec![(local.clone(), tag(&file.revision()))], &AtomicBool::new(false)).unwrap());
         register(&[file.clone()], |_| local.clone()).unwrap();
         (local, file)
     }
@@ -685,6 +781,76 @@ mod tests {
         let (local, _) = song(dir.path(), 10);
         get(&session(&host.base), &local, true).unwrap();
         assert!(!local.exists());
+    }
+
+    #[test]
+    fn a_song_the_host_cannot_read_is_there_and_unreadable_here_too() {
+        for on_get in [true, false] {
+            let host = fake(move |head, socket, _| if on_get || head.starts_with("HEAD") {
+                respond(socket, "500 Internal Server Error", 0, b"");
+            } else {
+                respond(socket, "206 Partial Content", 10, &[1; 10]);
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let (local, _) = song(dir.path(), 10);
+            get(&session(&host.base), &local, true).unwrap();
+            assert_eq!(std::fs::metadata(&local).unwrap().len(), 10, "not missing");
+            assert_eq!(std::fs::File::open(&local).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn a_long_quiet_time_before_a_song_is_not_a_silent_host() {
+        let host = fake(|head, socket, n| {
+            if n == 0 { return; }
+            if head.starts_with("HEAD") { respond(socket, "200 OK", 10, b"") } else { respond(socket, "206 Partial Content", 10, &[1; 10]) }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (local, _) = song(dir.path(), 10);
+        let session = session(&host.base);
+        *session.heard.lock() = Instant::now().checked_sub(PATIENCE * 2).unwrap();
+        get(&session, &local, true).unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), [1; 10]);
+    }
+
+    #[test]
+    fn a_song_fetched_ahead_that_cannot_come_does_not_end_the_sync() {
+        let host = fake(|_, socket, _| respond(socket, "412 Precondition Failed", 0, b""));
+        let dir = tempfile::tempdir().unwrap();
+        let (local, _) = song(dir.path(), 10);
+        let session = session(&host.base);
+        assert!(get(&session, &local, false).is_err() && session.stopped().is_none());
+        assert!(get(&session, &local, true).is_err() && session.stopped().is_some());
+        assert!(!session.cancel.load(Ordering::Relaxed), "Cancel is the user's alone");
+    }
+
+    #[test]
+    fn two_sticks_share_a_song_only_at_one_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let go = AtomicBool::new(false);
+        let first = hold(vec![(a.clone(), "1".into())], &go).unwrap().unwrap();
+        let second = hold(vec![(a.clone(), "1".into()), (b, "1".into())], &go).unwrap().unwrap();
+        assert!(matches!(hold(vec![(a.clone(), "2".into())], &AtomicBool::new(true)), Err(Stop::Cancelled)));
+        let waiting = std::thread::spawn({ let a = a.clone(); move || hold(vec![(a, "2".into())], &AtomicBool::new(false)).unwrap().is_none() });
+        drop(first);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "the other stick still reads it");
+        drop(second);
+        assert!(waiting.join().unwrap(), "and then the selection is asked for again");
+        assert!(hold(vec![(a, "2".into())], &go).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_placeholder_that_is_right_is_left_alone() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (local, file) = song(dir.path(), 10);
+        let node = std::fs::metadata(&local).unwrap().ino();
+        register(&[file.clone()], |_| local.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&local).unwrap().ino(), node);
+        register(&[HostFile { size: 11, revision: None, ..file }], |_| local.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
     }
 
     #[test]

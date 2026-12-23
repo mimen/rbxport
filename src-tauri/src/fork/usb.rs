@@ -209,6 +209,9 @@ struct SelectionRequest {
     op: Op,
     delete_unlisted_music: bool,
     stick: Vec<StickFile>,
+    /// Look into every song, for a client that may have to convert some.
+    #[serde(default)]
+    probe: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -230,7 +233,7 @@ fn input_paths(track: &rbl_export::SourceTrack) -> Vec<PathBuf> {
     paths
 }
 
-fn modified_ns(meta: &std::fs::Metadata) -> i64 {
+pub(super) fn modified_ns(meta: &std::fs::Metadata) -> i64 {
     let time = filetime::FileTime::from_last_modification_time(meta);
     time.unix_seconds().saturating_mul(1_000_000_000).saturating_add(i64::from(time.nanoseconds()))
 }
@@ -242,7 +245,11 @@ pub(crate) fn serve(path: PathBuf) {
     SERVED.lock().insert(path);
 }
 
-fn host_files(tracks: &[rbl_export::SourceTrack]) -> Vec<HostFile> {
+/// `probe` looks into every song. An M4A is always looked into: only that
+/// tells AAC from ALAC, which the exporter asks of each one.
+fn host_files(tracks: &[rbl_export::SourceTrack], probe: bool) -> Vec<HostFile> {
+    let songs: HashSet<&Path> = tracks.iter().map(|track| track.source_path.as_path())
+        .filter(|path| probe || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))).collect();
     let mut seen = HashSet::new();
     let files: Vec<HostFile> = tracks
         .iter()
@@ -250,7 +257,9 @@ fn host_files(tracks: &[rbl_export::SourceTrack]) -> Vec<HostFile> {
         .filter(|path| seen.insert(path.clone()))
         .filter_map(|path| {
             let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
-            Some(HostFile { size: meta.len(), modified_ns: modified_ns(&meta), revision: rbl_export::incremental::revision_fresh(&path).ok().flatten(), path })
+            let revision = rbl_export::incremental::revision_fresh(&path).ok().flatten();
+            let probe = songs.contains(path.as_path()).then(|| crate::commands::EXPORT_CACHE.properties(&path).ok()).flatten();
+            Some(HostFile { size: meta.len(), modified_ns: modified_ns(&meta), revision, probe, path })
         })
         .collect();
     for file in &files {
@@ -274,7 +283,7 @@ fn build(state: &AppState, request: &SelectionRequest) -> AppResult<Answer> {
         Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, &volume, playlist, delete, true)?,
         Op::Tracks { tracks } => crate::commands::track_export_selection(state, &library, &share, stick, &volume, tracks)?,
     };
-    let files = host_files(&selection.tracks);
+    let files = host_files(&selection.tracks, request.probe);
     Ok(Answer { selection: selection.into(), files })
 }
 
@@ -376,10 +385,14 @@ fn localize(track: &mut rbl_export::SourceTrack, cache: &Path) {
 /// the exporter asks for what it finds it needs.
 fn ahead(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<PathBuf, FileRevision>) -> Vec<PathBuf> {
     let record = rbl_export::Manifest::load(stick);
+    if record.is_none() && rbl_export::export_root(stick).join("rekordbox/export.pdb").exists() {
+        // rekordbox filled it. Which of its songs can stay, the exporter finds out.
+        return Vec::new();
+    }
     let held: HashMap<u64, &rbl_export::ManifestTrack> = record.iter().flat_map(|m| &m.tracks).filter(|t| t.library_id != 0).map(|t| (t.library_id, t)).collect();
     let inputs = record.as_ref().and_then(|m| m.generation.as_ref()).map(|g| &g.inputs);
     let holds = |track: &rbl_export::SourceTrack| {
-        let Some(old) = held.get(&track.id).filter(|old| old.conversion.is_empty()) else { return false };
+        let Some(old) = held.get(&track.id) else { return false };
         let source = track.source_path.to_string_lossy();
         inputs.and_then(|inputs| inputs.get(&*source)).is_some_and(|then| then.as_ref() == revisions.get(&track.source_path))
             && old.copy_stamp.is_some_and(|(size, _)| std::fs::metadata(stick.join(old.audio.trim_start_matches('/'))).is_ok_and(|meta| meta.len() == size))
@@ -401,19 +414,24 @@ fn write_from_host<R: Runtime>(
     op: &Op,
     delete_unlisted_music: bool,
     reservation: &ExportReservation<R>,
+    converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
     let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&host.name);
     let mut tries = 0;
     let result = loop {
-        tries += 1;
         reservation.check(stick)?;
         rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
-        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick) };
+        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts };
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
-        fetch::register(&answer.files, |path| cache_path(&cache, path))?;
         let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (cache_path(&cache, &f.path), f.revision())).collect();
         let mut selection = answer.selection;
+        let named: HashSet<PathBuf> = selection.tracks.iter().flat_map(input_paths).map(|name| cache_path(&cache, &name)).filter(|path| !path.as_os_str().is_empty()).collect();
+        let wanted = named.into_iter().map(|path| { let tag = revisions.get(&path).map_or_else(String::new, fetch::tag); (path, tag) }).collect();
+        // Kept until the stick is written.
+        let Some(held) = fetch::hold(wanted, &reservation.cancel).map_err(fetch::Stop::into_error)? else { continue };
+        tries += 1;
+        fetch::register(&answer.files, |path| cache_path(&cache, path))?;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
             for name in input_paths(track) {
@@ -452,15 +470,15 @@ fn write_from_host<R: Runtime>(
             }),
         );
         let written = fetch::exporting(&session, ahead, || write(&selection));
+        drop(held);
         match session.stopped() {
-            None => break written,
-            Some(stop) => {
-                // The session's own stop looked like Cancel to the exporter.
-                reservation.cancel.store(false, Ordering::Relaxed);
+            // A stick that was written is written, and Cancel is the user's word.
+            Some(stop) if written.is_err() && !reservation.cancel.load(Ordering::Relaxed) => {
                 if !matches!(stop, fetch::Stop::Changed(_)) || tries == TRIES {
                     break Err(stop.into_error());
                 }
             }
+            _ => break written,
         }
     };
     fetch::prune(&cache);
@@ -540,7 +558,7 @@ fn sync_one<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs, destin
     let stick = Path::new(&destination);
     let eject = args.eject_after_sync.unwrap_or(false);
     let op = Op::Sync { playlists: args.playlists.clone(), automatic: args.automatic.unwrap_or(false) };
-    let written = write_from_host(app, host, stick, &op, args.delete_unlisted_music.unwrap_or(false), reservation, |selection| {
+    let written = write_from_host(app, host, stick, &op, args.delete_unlisted_music.unwrap_or(false), reservation, args.compatibility_format.is_some(), |selection| {
         write_export_registered(app, stick, selection, args.defaults.as_ref(), args.compatibility_format, reservation)
     });
     match written {
@@ -633,7 +651,7 @@ fn export_to<R: Runtime>(app: &AppHandle<R>, host: &Host, destination: &str, op:
     let stick = Path::new(destination);
     let mut reservation = reserve_export(app, stick, None)?;
     reservation.xdj_r1_support = xdj_r1;
-    write_from_host(app, host, stick, &op, delete, &reservation, |selection| {
+    write_from_host(app, host, stick, &op, delete, &reservation, format.is_some(), |selection| {
         write_export_registered(app, stick, selection, defaults, format, &reservation)
     })
 }
@@ -673,7 +691,8 @@ async fn run<R: Runtime>(app: &AppHandle<R>, command: &str, body: &[u8]) -> AppR
             let mut state = to_value(crate::commands::device_sync_state(app.state::<Arc<AppState>>(), args.path.clone()).await?)?;
             let stick = PathBuf::from(&args.path);
             let theirs: Value = crate::commands::blocking("remote usb sync state", move || {
-                host.post("/usb/sync-state", &serde_json::json!({ "stick": snapshot(&stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)
+                // The screen waits for this one, so a host that is away is said at once.
+                host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(&stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)
             })
             .await?;
             for key in ["selected", "automatic"] {

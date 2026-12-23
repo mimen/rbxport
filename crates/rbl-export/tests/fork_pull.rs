@@ -1,119 +1,174 @@
-//! Research probe (2026-12-23), never landed: a clone of the image's backing
-//! file taken during a sync is a stick pulled at that moment.
+//! A stick pulled at any moment of a sync still plays, with no repair, and
+//! the next look by rbxport makes it whole.
+//!
+//! The stick is a disk image. A clone of its backing file taken during the
+//! sync is the stick pulled at that moment. `PULLS` sets how many moments of
+//! the switch-over are read per format (24).
 #![cfg(target_os = "macos")]
-#![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
+
 use rbl_export::{export_with_options, ExportOptions, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Duration;
 
-fn hdiutil(args: &[&str]) -> bool { Command::new("hdiutil").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success() }
+fn hdiutil(args: &[&str]) -> bool {
+    Command::new("hdiutil").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success()
+}
 
-/// What a player that knows nothing of rbxport's journal finds.
-fn as_a_player_sees_it(mount: &Path, sizes: &BTreeMap<String, u64>) -> String {
-    let root = ["PIONEER", ".PIONEER"].iter().map(|r| mount.join(r)).find(|r| r.join("rekordbox/export.pdb").exists());
-    let Some(root) = root else { return "NO LIBRARY".into() };
-    let Ok(bytes) = std::fs::read(root.join("rekordbox/export.pdb")) else { return "PDB UNREADABLE".into() };
-    let Ok(pdb) = rbl_pdb::Pdb::parse(&bytes) else { return "PDB BROKEN".into() };
-    let rows = pdb.table(rbl_pdb::PageType::Tracks).map(|t| pdb.track_rows(t)).unwrap_or_default();
-    let legacy: BTreeSet<String> = rows.iter().map(|t| t.title.clone()).collect();
-    let missing = rows.iter().filter(|t| {
-        let want = sizes.get(&t.title).copied().unwrap_or(0);
-        std::fs::metadata(mount.join(t.file_path.trim_start_matches('/'))).map(|m| m.len()).unwrap_or(0) != want
-    }).count();
-    let one = match rbl_onelibrary::ExportLibrary::open_read_only(&root.join("rekordbox/exportLibrary.db")) {
-        Err(_) => return format!("ONELIBRARY BROKEN (legacy {} tracks, {missing} without audio)", legacy.len()),
-        Ok(db) => {
-            let mut q = db.connection().prepare("select title from content").unwrap();
-            let names: BTreeSet<String> = q.query_map([], |r| r.get::<_, String>(0)).unwrap().flatten().collect();
-            names
+struct Mounted(PathBuf);
+impl Mounted {
+    fn new(image: &Path, at: PathBuf) -> Option<Self> {
+        std::fs::create_dir_all(&at).unwrap();
+        hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]).then_some(Self(at))
+    }
+}
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        hdiutil(&["detach", "-quiet", "-force", self.0.to_str().unwrap()]);
+    }
+}
+
+/// Title, path, size and analysis of every song a library lists.
+type Songs = Vec<(String, String, u64, String)>;
+
+fn legacy(root: &Path) -> Result<Songs, String> {
+    let bytes = std::fs::read(root.join("rekordbox/export.pdb")).map_err(|e| format!("export.pdb: {e}"))?;
+    let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(|e| format!("export.pdb: {e}"))?;
+    let rows = pdb.table(rbl_pdb::PageType::Tracks).map(|table| pdb.track_rows(table)).unwrap_or_default();
+    Ok(rows.into_iter().map(|t| (t.title, t.file_path, u64::from(t.file_size), t.analyze_path)).collect())
+}
+
+fn one_library(root: &Path) -> Result<Songs, String> {
+    let read = || -> Result<Songs, Box<dyn std::error::Error>> {
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&root.join("rekordbox/exportLibrary.db"))?;
+        let mut rows = db.connection().prepare("select title, path, fileSize, analysisDataFilePath from content")?;
+        let songs = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0), r.get(3)?)))?.collect::<Result<_, _>>()?;
+        Ok(songs)
+    };
+    read().map_err(|e| format!("exportLibrary.db: {e}"))
+}
+
+/// What a player finds that knows nothing of rbxport: for each library which
+/// generation it is, or what is wrong. A song is right when its file has the
+/// size the library gives, which differs for every recording here, and its
+/// analysis was made for that very path.
+fn as_a_player(stick: &Path, generations: &[BTreeSet<String>; 2]) -> Result<[&'static str; 2], String> {
+    let root = stick.join("PIONEER");
+    let judge = |songs: Songs| {
+        for (title, path, size, analysis) in &songs {
+            let found = std::fs::metadata(stick.join(path.trim_start_matches('/'))).map(|meta| meta.len()).map_err(|_| format!("{title} has no file"))?;
+            if found != *size {
+                return Err(format!("{title} is another recording"));
+            }
+            let analysis = std::fs::read(stick.join(analysis.trim_start_matches('/'))).map_err(|_| format!("{title} has no analysis"))?;
+            let made_for: Vec<u8> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            if !analysis.windows(made_for.len()).any(|at| at == made_for) {
+                return Err(format!("{title} has another song's analysis"));
+            }
+        }
+        let titles: BTreeSet<String> = songs.into_iter().map(|song| song.0).collect();
+        match generations.iter().position(|generation| *generation == titles) {
+            Some(0) => Ok("old"),
+            Some(_) => Ok("new"),
+            None => Err(format!("a library lists {} songs of neither sync", titles.len())),
         }
     };
-    if missing > 0 { return format!("TRACKS WITHOUT AUDIO: {missing} of {}", legacy.len()); }
-    if one != legacy { return "THE TWO LIBRARIES DISAGREE".into(); }
-    if legacy.contains("T 00") { "complete old".into() } else { "complete new".into() }
+    Ok([judge(legacy(&root)?)?, judge(one_library(&root)?)?])
+}
+
+fn song(folder: &Path, i: usize, length: usize) -> SourceTrack {
+    let source_path = folder.join(format!("t{i:02}.mp3"));
+    std::fs::write(&source_path, vec![u8::try_from(length % 251).unwrap(); length]).unwrap();
+    let analysis = |ext: &str| (ext.to_owned(), rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish());
+    SourceTrack { id: i as u64 + 1, source_path, title: format!("T {i:02}"), artist: "A".into(), album: "B".into(), analysis: vec![analysis("DAT"), analysis("EXT")], ..Default::default() }
+}
+
+fn sync(stick: &Path, tracks: &[SourceTrack], stage: &mut dyn FnMut(&'static str)) {
+    let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
+    let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+    let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
+    export_with_options(stick, tracks, &[list], &[], &options, &mut |p| stage(p.stage)).unwrap();
+}
+
+/// `count` of `all`, evenly spread.
+fn spread<T: Clone>(all: &[T], count: usize) -> Vec<T> {
+    let count = count.min(all.len());
+    (0..count).map(|k| all[k * all.len() / count].clone()).collect()
 }
 
 #[test]
-fn every_moment_of_a_pull() {
-    for format in ["MS-DOS FAT32", "ExFAT"].into_iter().filter(|f| std::env::var("PROBE_FORMAT").map_or(true, |o| o == *f)) {
+fn a_stick_pulled_at_any_moment_still_plays() {
+    let pulls = std::env::var("PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(24);
+    for format in ["MS-DOS FAT32", "ExFAT"] {
         let dir = tempfile::tempdir().unwrap();
-        let (image, mount) = (dir.path().join("stick.dmg"), dir.path().join("mnt"));
-        std::fs::create_dir_all(&mount).unwrap();
+        let image = dir.path().join("stick.dmg");
         assert!(hdiutil(&["create", "-quiet", "-size", "200m", "-fs", format, "-volname", "PULL", "-o", image.to_str().unwrap()]));
-        assert!(hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap(), image.to_str().unwrap()]));
-        let source = dir.path().join("src"); std::fs::create_dir_all(&source).unwrap();
-        let mut sizes = BTreeMap::new();
-        let tracks: Vec<SourceTrack> = (0..36_usize).map(|i| {
-            let path = source.join(format!("t{i:02}.mp3"));
-            let length = 1_500_000 + i * 1000;
-            std::fs::write(&path, vec![i as u8 + 1; length]).unwrap();
-            sizes.insert(format!("T {i:02}"), length as u64);
-            SourceTrack { id: i as u64 + 1, source_path: path, title: format!("T {i:02}"), artist: "A".into(), album: "B".into(),
-                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish()), ("EXT".into(), rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish())], ..Default::default() }
-        }).collect();
-        let run = |range: std::ops::Range<usize>, stage: &mut dyn FnMut(&'static str)| {
-            let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..range.len()).collect(), ..Default::default() };
-            let sync = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
-            let options = ExportOptions { sync: Some(&sync), root: Some(ExportRoot::Standard), ..Default::default() };
-            export_with_options(&mount, &tracks[range], &[list], &[], &options, &mut |p| stage(p.stage)).unwrap()
-        };
-        let mut marks: Vec<(&'static str, Instant)> = Vec::new();
-        let clock = Instant::now();
-        let mut first: Vec<(&'static str, Instant)> = Vec::new();
-        run(0..24, &mut |s| if first.last().is_none_or(|m| m.0 != s) { first.push((s, Instant::now())) });
-        let done = Instant::now();
-        let mut spent: BTreeMap<&str, f64> = BTreeMap::new();
-        for (i, m) in first.iter().enumerate() { *spent.entry(m.0).or_default() += first.get(i + 1).map_or(done, |n| n.1).duration_since(m.1).as_secs_f64(); }
-        eprintln!("TIME {format}: first sync of 24 tracks {:.2}s | {spent:.2?}", clock.elapsed().as_secs_f64());
-        if std::env::var("PROBE_TIME").is_ok_and(|v| v == "first") { let _ = hdiutil(&["detach", "-quiet", "-force", mount.to_str().unwrap()]); continue; }
-        let clock = Instant::now();
-        run(0..24, &mut |_| {});
-        eprintln!("TIME {format}: nothing changed {:.2}s", clock.elapsed().as_secs_f64());
-        {
-            let mut one: Vec<SourceTrack> = tracks[0..24].to_vec();
-            one[5].cues = Some(vec![rbl_anlz::cues::ExportCue { kind: 1, time_ms: 4321, color_code: 46, comment: "Drop".into(), ..Default::default() }]);
-            let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..24).collect(), ..Default::default() };
-            let sync = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
-            let options = ExportOptions { sync: Some(&sync), root: Some(ExportRoot::Standard), ..Default::default() };
-            let clock = Instant::now();
-            let report = export_with_options(&mount, &one, &[list], &[], &options, &mut |p| if marks.last().is_none_or(|m| m.0 != p.stage) { marks.push((p.stage, Instant::now())) }).unwrap();
-            let end = Instant::now();
-            let stages: Vec<String> = marks.iter().enumerate().map(|(i, m)| format!("{} {:.2}", m.0, marks.get(i + 1).map_or(end, |n| n.1).duration_since(m.1).as_secs_f64())).collect();
-            eprintln!("TIME {format}: one cue changed {:.2}s, {} audio bytes | {}", clock.elapsed().as_secs_f64(), report.bytes_copied, stages.join(", "));
-        }
-        if std::env::var_os("PROBE_TIME").is_some() { let _ = hdiutil(&["detach", "-quiet", "-force", mount.to_str().unwrap()]); continue; }
-        let (stop, now) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new("start")));
-        let taker = { let (stop, now, image, dir) = (Arc::clone(&stop), Arc::clone(&now), image.clone(), dir.path().to_path_buf());
-            std::thread::spawn(move || { let mut out: Vec<(PathBuf, &'static str)> = Vec::new();
-                while !stop.load(Ordering::Relaxed) { let to = dir.join(format!("snap{:04}.dmg", out.len())); let stage = *now.lock().unwrap(); std::fs::copy(&image, &to).unwrap(); out.push((to, stage)); std::thread::sleep(Duration::from_millis(3)); }
-                out }) };
-        let clock = Instant::now();
-        let report = run(12..36, &mut |s| *now.lock().unwrap() = s);
-        std::thread::sleep(Duration::from_millis(300));
-        stop.store(true, Ordering::Relaxed);
-        let snaps = taker.join().unwrap();
-        eprintln!("PULL {format}: sync took {:.2}s ({:?} removed), {} pull moments captured", clock.elapsed().as_secs_f64(), report.removed, snaps.len());
-        // All of the publishing window, an even sample of the rest.
-        let late: Vec<_> = snaps.iter().filter(|(_, s)| !matches!(*s, "start" | "copying" | "preparing" | "planning" | "checking")).cloned().collect();
-        let early: Vec<_> = snaps.iter().filter(|(_, s)| matches!(*s, "start" | "copying" | "preparing" | "planning" | "checking")).cloned().collect();
-        let pick = |v: &[(PathBuf, &'static str)], n: usize| -> Vec<(PathBuf, &'static str)> { if v.is_empty() { return vec![] } (0..n.min(v.len())).map(|k| v[k * v.len() / n.min(v.len())].clone()).collect() };
-        let chosen: Vec<_> = pick(&early, 6).into_iter().chain(pick(&late, std::env::var("PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(24))).collect();
-        let work = Arc::new(Mutex::new(chosen.into_iter().enumerate().collect::<Vec<_>>()));
-        let tally: Arc<Mutex<BTreeMap<(String, String), usize>>> = Arc::default();
-        std::thread::scope(|scope| for _ in 0..6 { let (work, tally, sizes, dir) = (Arc::clone(&work), Arc::clone(&tally), &sizes, dir.path()); scope.spawn(move || loop {
-            let Some((k, (snap, _stage))) = work.lock().unwrap().pop() else { return };
-            let at = dir.join(format!("m{k}")); std::fs::create_dir_all(&at).unwrap();
-            if !hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap(), snap.to_str().unwrap()]) { *tally.lock().unwrap().entry(("WOULD NOT MOUNT".into(), "-".into())).or_default() += 1; continue; }
-            let raw = as_a_player_sees_it(&at, sizes);
-            let healed = match rbl_export::verify(&at) { Ok(r) if r.is_ok() => as_a_player_sees_it(&at, sizes), Ok(r) => format!("VERIFY FAILED {:?}", r.errors.first()), Err(e) => format!("RECOVERY ERROR {e}") };
-            let _ = hdiutil(&["detach", "-quiet", "-force", at.to_str().unwrap()]);
-            *tally.lock().unwrap().entry((raw, healed)).or_default() += 1;
-        }); });
-        for ((raw, healed), n) in tally.lock().unwrap().iter() { eprintln!("PULL {format}: {n:3} x straight into a player: {raw:45} after rbxport repairs it: {healed}"); }
-        let _ = hdiutil(&["detach", "-quiet", "-force", mount.to_str().unwrap()]);
+        let stick = Mounted::new(&image, dir.path().join("mnt")).unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut tracks: Vec<SourceTrack> = (0..36).map(|i| song(&source, i, 1_500_000 + i * 1000)).collect();
+        let titles = |tracks: &[SourceTrack]| tracks.iter().map(|t| t.title.clone()).collect::<BTreeSet<_>>();
+        let generations = [titles(&tracks[..24]), titles(&tracks[12..])];
+        sync(&stick.0, &tracks[..24], &mut |_| {});
+        assert_eq!(as_a_player(&stick.0, &generations), Ok(["old", "old"]), "{format}");
+
+        // Twelve songs leave and twelve arrive. Of those that stay, one
+        // moves to another artist's folder and one is another recording now.
+        tracks[14].artist = "Someone else".into();
+        tracks[16] = song(&source, 16, 1_700_500);
+        let (stop, now) = (AtomicBool::new(false), Mutex::new("start"));
+        let moments: Vec<(PathBuf, &str)> = std::thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let mut taken = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let (to, stage) = (dir.path().join(format!("moment{:05}.dmg", taken.len())), *now.lock().unwrap());
+                    std::fs::copy(&image, &to).unwrap();
+                    taken.push((to, stage));
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                taken
+            });
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&stick.0, &tracks[12..], &mut |stage| *now.lock().unwrap() = stage)));
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+            let taken = taker.join().unwrap();
+            written.unwrap();
+            taken
+        });
+        assert_eq!(as_a_player(&stick.0, &generations), Ok(["new", "new"]), "{format}");
+        let (early, late): (Vec<_>, Vec<_>) = moments.into_iter().partition(|(_, stage)| matches!(*stage, "start" | "preparing" | "planning" | "checking" | "copying"));
+        let work = Mutex::new(spread(&early, 6).into_iter().chain(spread(&late, pulls)).enumerate().collect::<Vec<_>>());
+        let seen = Mutex::new(BTreeMap::<String, usize>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let Some((k, (moment, stage))) = work.lock().unwrap().pop() else { return };
+                    let found = match Mounted::new(&moment, dir.path().join(format!("at{k}"))) {
+                        None => "broken: would not mount".to_owned(),
+                        Some(pulled) => {
+                            let raw = as_a_player(&pulled.0, &generations);
+                            let healed = match rbl_export::verify(&pulled.0) {
+                                Ok(report) if report.is_ok() => as_a_player(&pulled.0, &generations),
+                                Ok(report) => Err(format!("{:?}", report.errors.first())),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            match (raw, healed) {
+                                (Ok(raw), Ok([legacy, one])) if legacy == one => format!("{raw:?}, then {legacy}"),
+                                (raw, healed) => format!("broken at {stage}: {raw:?}, then {healed:?}"),
+                            }
+                        }
+                    };
+                    *seen.lock().unwrap().entry(found).or_default() += 1;
+                });
+            }
+        });
+        let seen = seen.into_inner().unwrap();
+        eprintln!("{format}: {} moments of the switch-over caught, read: {seen:#?}", late.len());
+        assert!(!seen.keys().any(|found| found.starts_with("broken")), "{format}: {seen:#?}");
+        assert!(late.len() >= 8, "{format}: too few moments of the switch-over to say anything");
     }
 }

@@ -384,6 +384,7 @@ impl PreparationCache {
             probe.properties
         } else {
                 incremental::count(false, false, true);
+                if let Some(properties) = crate::fork_sources::probe(source) { return Ok(properties); } // fork: remote-usb
                 crate::fork_sources::ready(source)?; // fork: remote-usb
                 let properties = rbl_audio::compatibility::inspect(source).map_err(crate::audio_probe_error)?;
                 if incremental::revision_fresh(source)?.as_ref() != Some(&revision) { return Err(ExportError::Conflict("Source changed during inspection".into())); }

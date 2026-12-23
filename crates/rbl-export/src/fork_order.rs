@@ -7,7 +7,10 @@
 //! the libraries, and what only the previous libraries named goes last. A
 //! rollback walks the same list backwards.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use crate::{incremental, Manifest, SourceTrack};
 
 /// The player libraries, in the order they switch over. Each one's `-wal` and
 /// `-shm` leave just before it: `SQLite` would replay an old log into a new
@@ -45,7 +48,7 @@ fn step(path: &Path, staged: bool, moved: bool, on_stick: bool) -> Step {
 
 /// Sorts `files` into publication order. `stage` holds the new images, and
 /// `moved` the destinations that take their audio from another name.
-pub(crate) fn sort(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path, moved: &std::collections::BTreeSet<PathBuf>) {
+pub(crate) fn sort(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path, moved: &BTreeSet<PathBuf>) {
     files.sort_by_cached_key(|path| {
         (step(path, stage.join(path).exists(), moved.contains(path), destination.join(path).exists()), path.clone())
     });
@@ -65,6 +68,25 @@ pub(crate) fn old_names(destination: &Path, moves: &[(PathBuf, PathBuf)]) -> Vec
     // One file under two spellings has only one name to keep.
     moves.iter().filter(|(from, to)| crate::path_key(&from.to_string_lossy()) != crate::path_key(&to.to_string_lossy()))
         .map(|(from, _)| from.clone()).collect()
+}
+
+/// Where the stick keeps songs whose source is another recording by now. The
+/// new one gets a name of its own, and with it an analysis folder, so the old
+/// libraries go on naming the old song and its cues until they are replaced.
+pub(crate) fn replaced<'a>(tracks: &[SourceTrack], previous: Option<&'a Manifest>, unchanged: &BTreeSet<String>) -> Vec<&'a str> {
+    let inputs = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.inputs);
+    let recorded: BTreeMap<_, _> = previous.into_iter().flat_map(|manifest| &manifest.tracks).map(|track| (track.key(), track)).collect();
+    tracks.iter().filter(|track| !track.source_unavailable && !track.device.as_ref().is_some_and(|device| device.preserve)).filter_map(|track| {
+        let source = track.source_path.to_string_lossy();
+        let key = crate::track_key(track.id, &source);
+        let old = recorded.get(&key).filter(|old| !old.in_place && old.preserved != Some(true) && !unchanged.contains(&key))?;
+        let now = incremental::revision(&track.source_path).ok().flatten()?;
+        let same = match inputs.and_then(|inputs| inputs.get(&*source)) {
+            Some(then) => then.as_ref() == Some(&now),
+            None => std::fs::metadata(&track.source_path).is_ok_and(|meta| crate::source_stamp(&meta) == (old.size, old.modified)),
+        };
+        (!same).then_some(old.audio.as_str())
+    }).collect()
 }
 
 #[cfg(test)]

@@ -722,6 +722,10 @@ pub(super) fn batch(
     for layout in &layouts {
         *audio_reservations.entry(audio_reservation_key(&layout.audio)).or_insert(0_usize) += 1;
     }
+    for audio in super::fork_order::replaced(tracks, previous, source_contents_unchanged) { // fork: pulled sticks
+        managed_paths.remove(&audio_reservation_key(audio));
+        *audio_reservations.entry(audio_reservation_key(audio)).or_insert(0_usize) += 1;
+    }
     let mut written_analysis_paths: BTreeSet<String> = tracks
         .iter()
         .zip(&layouts)

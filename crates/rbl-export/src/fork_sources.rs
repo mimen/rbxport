@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
 
+use rbl_audio::compatibility::AudioProperties;
+
 use crate::incremental::FileRevision;
 use crate::{Manifest, SourceTrack};
 
@@ -28,6 +30,8 @@ struct Source {
     /// `None` for a file the host does not have. A stick's record lists
     /// those too, so they need the host's name as much as the others.
     held: Option<(FileRevision, Fetch)>,
+    /// What the host's own look at the song found, so telling a codec needs no bytes.
+    probe: Option<AudioProperties>,
 }
 
 #[derive(Default)]
@@ -44,17 +48,27 @@ fn sources() -> RwLockReadGuard<'static, Registry> {
 }
 
 /// Says that `local` stands for the file `name` on the host, at `revision`.
-pub fn register(local: PathBuf, name: PathBuf, revision: FileRevision, fetch: Fetch) {
+pub fn register(local: PathBuf, name: PathBuf, revision: FileRevision, probe: Option<AudioProperties>, fetch: Fetch) {
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
     sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
-    sources.local.insert(local, Source { name, held: Some((revision, fetch)) });
+    sources.local.insert(local, Source { name, held: Some((revision, fetch)), probe });
 }
 
 /// Says that `local` stands for `name`, which the host does not have.
 pub fn missing(local: PathBuf, name: PathBuf) {
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
     sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
-    sources.local.insert(local, Source { name, held: None });
+    sources.local.insert(local, Source { name, held: None, probe: None });
+}
+
+/// Forgets every file. For when no export uses any: a later export of this
+/// Mac's own library must not find the host's names.
+pub fn clear() {
+    *SOURCES.write().unwrap_or_else(PoisonError::into_inner) = Registry::default();
+}
+
+pub(crate) fn probe(local: &Path) -> Option<AudioProperties> {
+    sources().local.get(local)?.probe.clone()
 }
 
 pub(crate) fn revision(local: &Path) -> Option<FileRevision> {
@@ -106,6 +120,14 @@ fn translate(manifest: &mut Manifest, map: impl Fn(&str) -> Option<String>) {
         if let Some(generation) = &mut manifest.generation {
             generation.structure = structure;
         }
+    }
+}
+
+/// The digest the record will vouch for itself with once [`published`] has named the host's files.
+pub(crate) fn structure(manifest: &Manifest) -> Option<String> {
+    match published(manifest) {
+        Cow::Owned(named) => named.generation.map(|generation| generation.structure),
+        Cow::Borrowed(_) => None,
     }
 }
 

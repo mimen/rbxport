@@ -59,6 +59,7 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `crates/rbl-export/src/incremental.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
 | `crates/rbl-export/src/manifest.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
 | `crates/rbl-export/src/cache.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
+| `crates/rbl-export/src/prepared_audio.rs` | Pulled sticks: a song that is another recording now gets a new name, so the old libraries keep the old one until they are replaced |
 | `crates/rbl-export/src/fat_limit.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
 | `src/ipc/invoke.ts` | Server mode: `tauriInvoke` wraps its function in `withRemote` |
 | `src/ipc/client.ts` | Server mode: `subscribe` takes host events, `getBackend` wraps the backend, native drag-out off on a client |
