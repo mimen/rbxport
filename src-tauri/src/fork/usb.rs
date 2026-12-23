@@ -887,6 +887,13 @@ mod tests {
                 std::fs::write(&dat, analysis.finish()).unwrap();
                 std::fs::write(dat.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").finish()).unwrap();
                 fixture::set_analysis_path(&location, i, &rel).unwrap();
+                let cover = format!("/PIONEER/Artwork/{i:03}/0000{i:04}/artwork.jpg");
+                let image = location.share_root.join(cover.trim_start_matches('/'));
+                std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+                for name in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] {
+                    std::fs::write(image.with_file_name(name), format!("cover {i} {name}").repeat(500)).unwrap();
+                }
+                fixture::set_image_path(&location, i, &cover).unwrap();
             }
             let host_app = tauri::test::mock_app();
             let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
@@ -922,7 +929,7 @@ mod tests {
                 let remote = || {
                     let (app, mount) = (client.handle().clone(), stick.mount.clone());
                     let host = Host { base: base.clone(), name: name.clone(), token: "t".into(), version: "v".into() };
-                    tokio::task::spawn_blocking(move || export_to(&app, &host, mount.to_str().unwrap(), Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, false, None, None, false).unwrap())
+                    tokio::task::spawn_blocking(move || export_to(&app, &host, mount.to_str().unwrap(), Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, false, None, None, false))
                 };
                 let local = || {
                     let (app, state, mount) = (host_app.handle().clone(), Arc::clone(&state), twin.mount.clone());
@@ -930,34 +937,35 @@ mod tests {
                         let library = state.library().unwrap();
                         let chosen = ExportSelection::from_playlists(&state, &library, &state.share_root(), &[fixture::playlist_id(0)], false).unwrap();
                         let reservation = reserve_export(&app, &mount, None).unwrap();
-                        write_export_registered(&app, &mount, &chosen, None, None, &reservation).unwrap()
+                        write_export_registered(&app, &mount, &chosen, None, None, &reservation)
                     })
                 };
                 let _ = std::fs::remove_dir_all(&cache);
                 sent.take();
-                let report = remote().await.unwrap();
+                let report = remote().await.unwrap().unwrap();
                 assert!(report.verified && report.skipped.is_empty() && report.failed.is_empty(), "{format}: {report:?}");
                 assert_eq!(sent.take().0, N as u64, "{format}: each song once");
-                local().await.unwrap();
+                local().await.unwrap().unwrap();
                 assert_eq!(stick.contents(), twin.contents(), "{format}: first sync");
+                assert!(stick.contents().keys().filter(|path| path.contains("Artwork")).count() >= N, "{format}: the covers are there");
                 let record = std::fs::read_to_string(rbl_export::Manifest::path(&stick.mount)).unwrap();
                 assert!(!record.contains("fork-remote"), "{format}: the record names the host's files");
 
-                assert!(remote().await.unwrap().up_to_date, "{format}: nothing changed");
+                assert!(remote().await.unwrap().unwrap().up_to_date, "{format}: nothing changed");
                 let _ = std::fs::remove_dir_all(&cache);
                 sent.take();
-                assert!(remote().await.unwrap().up_to_date, "{format}: nothing changed, from a Mac that never saw it");
+                assert!(remote().await.unwrap().unwrap().up_to_date, "{format}: nothing changed, from a Mac that never saw it");
                 assert_eq!(sent.take(), (0, 0, 0), "{format}");
 
                 fixture::add_raw_cue(&location, 2, 777 + format.len() as i64).unwrap();
                 load(&state, &location);
                 let _ = std::fs::remove_dir_all(&cache);
                 sent.take();
-                let report = remote().await.unwrap();
+                let report = remote().await.unwrap().unwrap();
                 let (audio, files, bytes) = sent.take();
                 assert_eq!((audio, report.bytes_copied), (0, 0), "{format}: a cue needs no song");
                 assert!(files <= 6 && bytes < 100_000, "{format}: {files} files, {bytes} bytes");
-                local().await.unwrap();
+                local().await.unwrap().unwrap();
                 assert_eq!(stick.contents(), twin.contents(), "{format}: after a cue");
 
                 // Another recording with the same size and date.
@@ -966,11 +974,26 @@ mod tests {
                 wav(&song, 101 + format.len() as u8);
                 filetime::set_file_mtime(&song, time).unwrap();
                 sent.take();
-                remote().await.unwrap();
+                remote().await.unwrap().unwrap();
                 assert_eq!(sent.take().0, 1, "{format}: the replaced song only");
                 let want = blake3::hash(&std::fs::read(&song).unwrap()).to_string();
                 assert!(stick.contents().values().any(|hash| *hash == want), "{format}: the new recording is on the stick");
                 load(&state, &location);
+                local().await.unwrap().unwrap();
+
+                // A song that is there and that the host cannot read: said, and nothing lost.
+                let (locked, open) = (std::os::unix::fs::PermissionsExt::from_mode(0o000), std::fs::metadata(&song).unwrap().permissions());
+                std::fs::set_permissions(&song, locked).unwrap();
+                let before = stick.contents();
+                let said = |outcome: AppResult<ExportReportDto>| match outcome {
+                    Ok(report) => format!("skipped {:?} failed {:?}", report.skipped, report.failed.len()),
+                    Err(error) => format!("refused {:?}", error.kind),
+                };
+                let (here, there) = (said(remote().await.unwrap()), said(local().await.unwrap()));
+                std::fs::set_permissions(&song, open).unwrap();
+                assert_eq!(here, there, "{format}: a song nobody can read, as the host says it");
+                assert_eq!(stick.contents(), before, "{format}: the stick keeps its copy");
+                remote().await.unwrap().unwrap();
             }
             let _ = std::fs::remove_dir_all(&cache);
         }
