@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -290,6 +291,7 @@ const MARK: &std::ffi::CStr = c"com.mimen.rbxport.revision";
 
 /// The host revision a cached copy was fetched at, kept on the file itself so
 /// the two can never come apart.
+#[allow(unsafe_code)]
 fn mark(path: &Path, tag: &str) -> std::io::Result<()> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
     // SAFETY: both strings are NUL-terminated and the value is a live slice of the length given.
@@ -297,6 +299,7 @@ fn mark(path: &Path, tag: &str) -> std::io::Result<()> {
     if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+#[allow(unsafe_code)]
 fn marked(path: &Path) -> Option<String> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
     let mut value = [0_u8; 160];
