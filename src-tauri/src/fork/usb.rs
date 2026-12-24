@@ -1003,10 +1003,12 @@ mod tests {
                 wav(&song, 101 + format.len() as u8);
                 filetime::set_file_mtime(&song, time).unwrap();
                 sent.take();
-                remote().await.unwrap().unwrap();
+                let report = remote().await.unwrap().unwrap();
                 assert_eq!(sent.take().0, 1, "{format}: the replaced song only");
                 let want = blake3::hash(&std::fs::read(&song).unwrap()).to_string();
-                assert!(stick.contents().values().any(|hash| *hash == want), "{format}: the new recording is on the stick");
+                let there = stick.contents();
+                let songs: Vec<_> = there.iter().filter(|(path, _)| path.ends_with(".wav")).collect();
+                assert!(there.values().any(|hash| *hash == want), "{format}: the new recording ({want}) is on the stick, which has {songs:#?}, {report:?}");
                 load(&state, &location);
                 local().await.unwrap().unwrap();
 
