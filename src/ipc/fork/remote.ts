@@ -391,8 +391,19 @@ async function callHost<T>(host: RemoteHost, command: string, args?: InvokeArgs)
   return (await response.arrayBuffer()) as T;
 }
 
+/** This window's stick commands that have not answered yet. A window that starts over would lose their reports. */
+const filling = new Set<Promise<unknown>>();
+
 /** One of `usb.rs`'s commands: this machine's stick, the host's library. */
-async function callUsb<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
+function callUsb<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
+  const answer = askUsb<T>(host, command, args);
+  filling.add(answer);
+  const done = () => filling.delete(answer);
+  answer.then(done, done);
+  return answer;
+}
+
+async function askUsb<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
   const response = await fetch(`${convertFileSrc("", "rbxfork")}usb/${command}`, {
     method: "POST",
     headers: { "content-type": "text/plain" },
@@ -618,12 +629,16 @@ export async function checkHost(host: RemoteHost): Promise<Outcome> {
 /**
  * Starts checking the host, for the main window's notice too, and returns what
  * the notice follows. `recovered` runs when the host answers again after
- * it could not be reached.
+ * it could not be reached, once no stick is being filled from this window.
  */
 export function watchHost(recovered: () => void): Link | null {
   const host = remoteHost();
   if (host === null) return null;
-  link ??= createLink({ check: () => checkHost(host), recovered, wait: (reason) => worthChecking(host, reason) });
+  const whenFilled = async () => {
+    while (filling.size > 0) await Promise.allSettled(filling);
+    recovered();
+  };
+  link ??= createLink({ check: () => checkHost(host), recovered: () => void whenFilled(), wait: (reason) => worthChecking(host, reason) });
   link.check();
   return link;
 }

@@ -167,6 +167,31 @@ describe("a cover", () => {
   });
 });
 
+describe("a stick being filled", () => {
+  it("keeps its window until its report is in, though the host went and came back", async () => {
+    const { watchHost, call } = await page();
+    let recovered = 0;
+    const link = watchHost(() => { recovered += 1; });
+    await vi.advanceTimersByTimeAsync(0);
+    let written = (_: Response): void => {};
+    host = (url) => url.includes("usb/") ? new Promise((resolve) => { written = resolve; }) : Promise.reject(new TypeError("gone"));
+    const report = call("export_playlist", { playlist: "1", destination: "/Volumes/A" });
+    reached = { reason: "timedOut", message: "No answer in 3 seconds." };
+    await call("playlist_tree").catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link?.state().status).toBe("unreachable");
+    reached = null;
+    link?.check();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link?.state().status).toBe("connected");
+    expect(recovered, "a window that starts over forgets what it asked for").toBe(0);
+    written(Response.json({ skipped: ["A song"] }));
+    await expect(report).resolves.toEqual({ skipped: ["A song"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recovered).toBe(1);
+  });
+});
+
 describe("a watched value", () => {
   it("is never replaced by an older answer that comes late", async () => {
     const { remoteSubscribe, call } = await page();
