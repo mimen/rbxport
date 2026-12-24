@@ -51,6 +51,13 @@ describe("server mode contract", () => {
     expect([...client].filter((name) => !server.has(name))).toEqual([]);
   });
 
+  // Upstream adds commands, and an unlisted one runs on the library's Mac. That is wrong for a stick, a
+  // window, a menu or a deck, which are here.
+  it("says where each command about a stick, window, menu, deck or update runs", () => {
+    const here = /device|window|menu|keyboard|update|^deck_|missing_files/;
+    expect([...client].filter((name) => here.test(name) && !(name in ROUTES))).toEqual([]);
+  });
+
   it("routes only commands that exist", () => {
     expect(Object.keys(ROUTES).filter((name) => !server.has(name))).toEqual([]);
   });
