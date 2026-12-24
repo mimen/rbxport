@@ -171,6 +171,28 @@ describe("a cover", () => {
   });
 });
 
+describe("a host that restarted unseen", () => {
+  it("starts the window over, for its views and counts begin again", async () => {
+    const { watchHost, remoteSubscribe } = await page();
+    let recovered = 0;
+    const link = watchHost(() => { recovered += 1; });
+    remoteSubscribe("library:changed", () => {});
+    await vi.advanceTimersByTimeAsync(0);
+    Socket.last.onopen();
+    // A short drop, and the same app there.
+    Socket.last.onclose();
+    await vi.advanceTimersByTimeAsync(1000);
+    Socket.last.onopen();
+    expect(recovered).toBe(0);
+    // This Mac slept while the other one restarted into an update.
+    run = "second";
+    Socket.last.onclose();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(link?.state().status).toBe("connected");
+    expect(recovered).toBe(1);
+  });
+});
+
 describe("an edit", () => {
   it("carries a name of its own, so its answer can be asked for again", async () => {
     const { watchHost, call } = await page();

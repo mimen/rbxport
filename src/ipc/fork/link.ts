@@ -14,7 +14,8 @@
  */
 export type Reason = "refused" | "timedOut" | "tokenRefused" | "versionMismatch" | "other";
 
-export type Outcome = { ok: true } | { ok: false; reason: Reason; message: string };
+/** `run` names the host's app as it runs now, so one that restarted between two checks shows. */
+export type Outcome = { ok: true; run?: string } | { ok: false; reason: Reason; message: string };
 
 export type LinkState =
   | { status: "connecting" }
@@ -39,6 +40,7 @@ export function createLink(deps: { check: () => Promise<Outcome>; recovered: () 
   let state: LinkState = { status: "connecting" };
   let failures = 0;
   let checking = false;
+  let run: string | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** Counts outcomes, so a wait from an earlier one starts nothing. */
   let outcomes = 0;
@@ -54,10 +56,12 @@ export function createLink(deps: { check: () => Promise<Outcome>; recovered: () 
     const mine = ++outcomes;
     if (outcome.ok) {
       failures = 0;
-      if (state.status === "connected") return;
+      // The views this window holds, and the counts it compares, ended with the app that gave them.
+      const restarted = run !== undefined && outcome.run !== undefined && outcome.run !== run;
+      run = outcome.run ?? run;
       const was = state.status;
-      set({ status: "connected" });
-      if (was === "unreachable") deps.recovered();
+      if (was !== "connected") set({ status: "connected" });
+      if (was === "unreachable" || restarted) deps.recovered();
       return;
     }
     failures += 1;

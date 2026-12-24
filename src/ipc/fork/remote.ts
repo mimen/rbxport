@@ -632,8 +632,9 @@ export async function checkHost(host: RemoteHost): Promise<Outcome> {
   if (unreachable) return { ok: false, ...unreachable };
   try {
     const { run } = await probeHost(host);
-    hostRun = run ?? "";
-    return { ok: true };
+    if (run === undefined) return { ok: true };
+    hostRun = run;
+    return { ok: true, run };
   } catch (error) {
     const kind = error instanceof IpcError ? error.kind as string | undefined : undefined;
     const reason = kind === "unauthorized" ? "tokenRefused" : kind === "versionMismatch" ? "versionMismatch" : "other";
