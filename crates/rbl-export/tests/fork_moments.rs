@@ -26,6 +26,16 @@ impl Desk {
         self.dir.path().join("stick")
     }
 
+    /// A picture of the library's, in its three sizes.
+    fn cover(&self, name: &str) -> PathBuf {
+        let folder = self.dir.path().join(format!("covers/{name}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        for size in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] {
+            std::fs::write(folder.join(size), format!("{name} {size}")).unwrap();
+        }
+        folder.join("artwork.jpg")
+    }
+
     /// Song `id`, playing recording `id`, whose file is called `file`.
     fn song(&self, id: u32, artist: &str, file: &str) -> SourceTrack {
         let folder = self.dir.path().join(format!("library/{id}"));
@@ -90,6 +100,61 @@ fn an_old_library_never_plays_the_song_that_took_a_name() {
         }
         let again = desk.watched(&now).unwrap();
         assert!(again.up_to_date);
+    }
+}
+
+/// The number a cover leaves goes to another cover in the same sync.
+#[test]
+fn an_old_library_never_shows_the_cover_that_took_a_number() {
+    for (what, shared) in [("the song with the cover is deleted", false), ("one of two songs with the cover gets another", true)] {
+        let desk = Desk::new();
+        let (mut first, mut second) = (desk.song(1, "Ann", "a.wav"), desk.song(2, "Ann", "b.wav"));
+        first.artwork = Some(desk.cover("sunrise"));
+        second.artwork = Some(desk.cover(if shared { "sunrise" } else { "sunset" }));
+        if shared {
+            desk.watched(&[first.clone(), second.clone()]).unwrap();
+            first.artwork = Some(desk.cover("sunset"));
+            desk.watched(&[first, second]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        } else {
+            desk.watched(&[first]).unwrap();
+            desk.watched(&[second]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    }
+}
+
+/// Upstream's #626, for a cover two songs share: it is not written again.
+#[test]
+fn a_cover_keeps_its_number_when_one_of_its_songs_goes() {
+    let desk = Desk::new();
+    let (mut first, mut second) = (desk.song(1, "Ann", "a.wav"), desk.song(2, "Ann", "b.wav"));
+    (first.artwork, second.artwork) = (Some(desk.cover("sunrise")), Some(desk.cover("sunrise")));
+    desk.watched(&[first, second.clone()]).unwrap();
+    let number = || Manifest::load(&desk.stick()).unwrap().tracks[0].artwork.clone();
+    let was = number();
+    let report = desk.watched(&[second]).unwrap();
+    assert_eq!((number(), report.artwork_files), (was, 0));
+}
+
+/// The pull came after the libraries, so the new set stays, without its
+/// receipts. The next sync gives a song another name.
+#[test]
+fn a_set_finished_after_a_pull_leaves_no_analysis_behind() {
+    let desk = Desk::new();
+    let stick = desk.stick();
+    let mut song = desk.song(1, "Ann", "a.wav");
+    desk.watched(&[song.clone()]).unwrap();
+    song.artist = "Zoe".into();
+    let done = desk.dir.path().join("done");
+    desk.sync_to(&stick, &[song.clone()], &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }, &|| false).unwrap();
+    song.artist = "Bea".into();
+    for at in 0..=changes(&done).len() {
+        let pulled = desk.dir.path().join(format!("pulled{at}"));
+        copy_tree(&done, &pulled);
+        pull_back(&pulled, at, false);
+        desk.sync_to(&pulled, &[song.clone()], &mut |_| {}, &|| false).unwrap();
+        let mine = Manifest::load(&pulled).unwrap().tracks[0].anlz_dir.clone();
+        let left: Vec<_> = tree(&pulled).into_keys().filter(|path| path.contains("/USBANLZ/") && !path.starts_with(mine.trim_start_matches('/'))).collect();
+        assert!(left.is_empty(), "pulled after change {at}: {left:?} is left over");
     }
 }
 

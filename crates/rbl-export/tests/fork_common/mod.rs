@@ -256,6 +256,14 @@ pub fn every_moment(before: &Tree, stick: &Path) -> Result<(), String> {
                     (Some(here), Some(there)) if here != there => return say("another recording"),
                     _ => {}
                 }
+                // The same song's newer cover is welcome, another song's is not.
+                if let Some(cover) = home.get(&relative(&song.cover)) {
+                    let Some(found) = now.get(&relative(&song.cover)) else { return say("no cover") };
+                    let same = new_rows[which].iter().any(|row| row.id == song.id && row.title == song.title && row.cover == song.cover);
+                    if found != cover && !same {
+                        return say("another song's cover");
+                    }
+                }
                 if song.analysis.is_empty() || !home.contains_key(&relative(&song.analysis)) {
                     continue;
                 }
@@ -351,6 +359,18 @@ pub struct Song {
     pub cover: Option<u32>,
     pub selected: bool,
     pub away: bool,
+    pub rating: u8,
+    pub words: String,
+}
+
+/// A playlist, or a folder of them.
+#[derive(Clone, Debug)]
+pub struct List {
+    pub id: u64,
+    pub name: String,
+    pub folder: bool,
+    pub parent: u64,
+    pub songs: Vec<u64>,
 }
 
 impl Song {
@@ -370,12 +390,15 @@ pub struct Held {
     pub cue: u32,
     pub stale: bool,
     pub cover: Option<u32>,
+    /// Artist, album, genre, comment and rating.
+    pub facts: (String, String, String, String, u8),
 }
 
 pub struct World {
     pub rng: Rng,
     pub dir: PathBuf,
     pub songs: Vec<Song>,
+    pub lists: Vec<List>,
     pub next: u32,
     pub held: BTreeMap<u64, Held>,
     pub compatibility: Option<rbl_export::CompatibilityFormat>,
@@ -389,9 +412,12 @@ const ALBUMS: [&str; 2] = ["Early", "Late"];
 
 impl World {
     pub fn new(seed: u64, dir: &Path) -> Self {
-        let mut world = Self { rng: Rng(seed), dir: dir.to_owned(), songs: Vec::new(), next: 1, held: BTreeMap::new(), compatibility: None, own: Tree::new(), log: Vec::new() };
+        let mut world = Self { rng: Rng(seed), dir: dir.to_owned(), songs: Vec::new(), lists: Vec::new(), next: 1, held: BTreeMap::new(), compatibility: None, own: Tree::new(), log: Vec::new() };
         for _ in 0..3 + world.rng.below(4) {
             world.add();
+        }
+        for _ in 0..world.rng.below(4) {
+            world.edit_lists();
         }
         world
     }
@@ -435,7 +461,7 @@ impl World {
         let aiff = self.rng.one_in(3);
         let cover = self.rng.one_in(2).then(|| self.rng.below(4) as u32);
         let file = format!("{}.{}", self.rng.pick(&FILES), if aiff { "aiff" } else { "wav" });
-        let song = Song { id, folder, file, artist: self.rng.pick(&ARTISTS).into(), album: self.rng.pick(&ALBUMS).into(), aiff, recording, beat, cue, stale: false, cover, selected: true, away: false };
+        let song = Song { id, folder, file, artist: self.rng.pick(&ARTISTS).into(), album: self.rng.pick(&ALBUMS).into(), aiff, recording, beat, cue, stale: false, cover, selected: true, away: false, rating: 0, words: String::new() };
         self.log.push(format!("add {id} as {}/{}/{}", song.artist, song.album, song.file));
         self.songs.push(song);
         let at = self.songs.len() - 1;
@@ -451,7 +477,7 @@ impl World {
         }
         let (at, other) = (self.rng.below(self.songs.len()), self.rng.below(self.songs.len()));
         let id = self.songs[at].id;
-        match self.rng.below(16) {
+        match self.rng.below(22) {
             0 | 1 => self.add(),
             2 => {
                 self.songs[at].selected ^= true;
@@ -534,11 +560,110 @@ impl World {
                 }
                 self.log.push(format!("{id} is the file {}", self.songs[at].file));
             }
+            16 | 17 | 18 | 19 => self.edit_lists(),
+            20 => {
+                self.songs[at].rating = self.rng.below(6) as u8;
+                self.songs[at].words = self.rng.pick(&["", "peak time", "Früh"]).into();
+                self.log.push(format!("{id} is rated {} and called {:?}", self.songs[at].rating, self.songs[at].words));
+            }
             _ => {
                 self.compatibility = if self.compatibility.is_some() { None } else { Some(rbl_export::CompatibilityFormat::Wav) };
                 self.log.push(format!("compatibility {:?}", self.compatibility));
             }
         }
+    }
+
+    fn edit_lists(&mut self) {
+        let folders: Vec<u64> = std::iter::once(0).chain(self.lists.iter().filter(|list| list.folder).map(|list| list.id)).collect();
+        let of = self.rng.below(self.lists.len() + 1);
+        let some = |rng: &mut Rng, songs: &[Song]| { let mut some = Vec::new(); for song in songs { if rng.one_in(2) { some.insert(rng.below(some.len() + 1), song.id); } } some };
+        if of == self.lists.len() || self.rng.one_in(4) {
+            let id = u64::from(self.number()) + 1000;
+            let folder = self.rng.one_in(4);
+            let songs = if folder { Vec::new() } else { some(&mut self.rng, &self.songs) };
+            let name = if folder { format!("Folder {id}") } else { self.rng.pick(&["Warm", "Peak", "Été"]).into() };
+            let list = List { id, name, folder, parent: self.rng.pick(&folders), songs };
+            self.log.push(format!("new {list:?}"));
+            self.lists.push(list);
+            return;
+        }
+        match self.rng.below(5) {
+            0 => {
+                let gone = self.lists.remove(of).id;
+                // What was in a deleted folder goes with it.
+                let mut gone = vec![gone];
+                while let Some(at) = self.lists.iter().position(|list| gone.contains(&list.parent)) {
+                    gone.push(self.lists.remove(at).id);
+                }
+                self.log.push(format!("delete lists {gone:?}"));
+            }
+            1 => {
+                self.lists[of].name = if self.lists[of].folder { format!("{}+", self.lists[of].name) } else { self.rng.pick(&["Warm", "Peak", "Été", "Late"]).into() };
+                self.log.push(format!("list {} is called {}", self.lists[of].id, self.lists[of].name));
+            }
+            2 if !self.lists[of].folder => {
+                self.lists[of].parent = self.rng.pick(&folders);
+                self.log.push(format!("list {} is in {}", self.lists[of].id, self.lists[of].parent));
+            }
+            3 => {
+                // Folders stay before what is in them.
+                let to = self.rng.below(self.lists.len());
+                if !self.lists[of].folder && !self.lists[to].folder {
+                    self.lists.swap(of, to);
+                    self.log.push(format!("lists {} and {} swap places", self.lists[of].id, self.lists[to].id));
+                }
+            }
+            _ if !self.lists[of].folder => {
+                self.lists[of].songs = some(&mut self.rng, &self.songs);
+                self.log.push(format!("list {} has {:?}", self.lists[of].id, self.lists[of].songs));
+            }
+            _ => {}
+        }
+    }
+
+    /// The playlists as the exporter gets them: the one with every song, then the DJ's.
+    pub fn playlists(&self) -> Vec<SourcePlaylist> {
+        let here: Vec<u64> = self.songs.iter().filter(|song| song.selected).map(|song| song.id).collect();
+        let place = |id: &u64| here.iter().position(|song| song == id);
+        let mut lists = vec![SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..here.len()).collect(), ..Default::default() }];
+        lists.extend(self.lists.iter().map(|list| SourcePlaylist {
+            id: list.id, name: list.name.clone(), parent_id: list.parent, folder: list.folder,
+            track_indices: list.songs.iter().filter_map(place).collect(), ..Default::default()
+        }));
+        lists
+    }
+
+    /// The playlists of both libraries, as a player would walk them.
+    fn check_lists(&self, stick: &Path) -> Result<(), String> {
+        use rbl_export::device_library::{read, Format};
+        let title = |id: &u64| format!("Song {id}");
+        let mut want: Vec<(String, bool, String, Vec<String>)> = Vec::new();
+        let name = |id: u64| self.lists.iter().find(|list| list.id == id).map(|list| list.name.clone()).unwrap_or_default();
+        want.push(("Set".into(), false, String::new(), self.songs.iter().map(|song| song.id).filter(|id| self.held.contains_key(id)).map(|id| title(&id)).collect()));
+        want.extend(self.lists.iter().map(|list| (list.name.clone(), list.folder, name(list.parent), list.songs.iter().filter(|id| self.held.contains_key(id)).map(title).collect())));
+        // In each folder in its own order, and the folders in any.
+        want.sort_by_key(|list| list.2.clone());
+        for format in [Format::DeviceLibrary, Format::OneLibrary] {
+            let library = read(stick, format).map_err(|e| format!("{format:?}: {e}"))?;
+            let mut nodes: Vec<_> = library.nodes.iter().collect();
+            nodes.sort_by_key(|node| node.sequence);
+            let mut has: Vec<_> = nodes.into_iter().map(|node| (
+                node.name.clone(), node.folder, library.node(node.parent).map(|node| node.name.clone()).unwrap_or_default(),
+                node.tracks.iter().map(|id| library.track(*id).map_or(format!("no song {id}"), |song| song.title.clone())).collect::<Vec<_>>(),
+            )).collect();
+            has.sort_by_key(|list| list.2.clone());
+            if has != want {
+                return Err(format!("{format:?} has the playlists {has:?}, not {want:?}"));
+            }
+            for song in &library.tracks {
+                let held = &self.held[&song.title[5..].parse::<u64>().unwrap()];
+                let facts = (song.artist.clone(), song.album.clone(), song.genre.clone(), song.comment.clone(), song.rating);
+                if facts != held.facts {
+                    return Err(format!("{format:?} says {facts:?} of {}, not {:?}", song.title, held.facts));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn tracks(&self) -> Vec<SourceTrack> {
@@ -548,6 +673,9 @@ impl World {
             title: song.title(),
             artist: song.artist.clone(),
             album: song.album.clone(),
+            genre: song.words.clone(),
+            comment: song.words.clone(),
+            rating: song.rating,
             sample_rate: if song.aiff { 96_000 } else { 44_100 },
             duration_sec: 1,
             analysis_source: Some(song.folder.join("ANLZ0000.DAT")),
@@ -562,7 +690,7 @@ impl World {
     pub fn synced(&mut self) {
         let was = std::mem::take(&mut self.held);
         for song in self.songs.iter().filter(|song| song.selected) {
-            let now = Held { recording: song.recording, beat: song.beat, cue: song.cue, stale: song.stale, cover: song.cover };
+            let now = Held { recording: song.recording, beat: song.beat, cue: song.cue, stale: song.stale, cover: song.cover, facts: (song.artist.clone(), song.album.clone(), song.words.clone(), song.words.clone(), song.rating) };
             let held = if song.away { was.get(&song.id).cloned() } else { Some(now) };
             if let Some(held) = held {
                 self.held.insert(song.id, held);
@@ -585,6 +713,7 @@ impl World {
         if titles != want || new.len() != want.len() {
             return Err(format!("the stick lists {titles:?}, not {want:?}"));
         }
+        self.check_lists(stick)?;
         let mut named = BTreeSet::new();
         for row in &new {
             let id: u64 = row.title[5..].parse().unwrap();
@@ -629,18 +758,21 @@ impl World {
             // The writers' lock file stays on every stick.
             let scratch = path.starts_with(".rbxport-") && !path.starts_with(".rbxport-write");
             if ours && !known.contains(path) && !self.own.contains_key(path) || scratch {
-                return Err(format!("{path} is left over"));
+                let of = heard(&files[path]).map(|(song, ..)| format!(", made for {song}")).unwrap_or_default();
+                let listed: Vec<_> = new.iter().map(|row| (&row.title, &row.path, &row.analysis)).collect();
+                return Err(format!("{path} is left over{of}. Listed: {listed:?}"));
             }
         }
         Ok(())
     }
 }
 
-pub fn sync(stick: &Path, tracks: &[SourceTrack], compatibility: Option<rbl_export::CompatibilityFormat>, cache: &rbl_export::cache::PreparationCache, progress: &mut dyn FnMut(&str)) -> rbl_export::Result<ExportReport> {
-    let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
-    let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+/// A sync of these tracks into these playlists.
+pub fn sync(stick: &Path, tracks: &[SourceTrack], lists: &[SourcePlaylist], compatibility: Option<rbl_export::CompatibilityFormat>, cache: &rbl_export::cache::PreparationCache, progress: &mut dyn FnMut(&str)) -> rbl_export::Result<ExportReport> {
+    let tree = lists.iter().map(|list| SyncNode { id: list.id, parent: list.parent_id, attribute: u8::from(list.folder) }).collect();
+    let source = SyncSource { db_id: 123, tree, automatic: false, cloud_db_id: 0 };
     let options = ExportOptions { sync: Some(&source), compatibility, cache: Some(cache), ..Default::default() };
-    rbl_export::export_with_options(stick, tracks, &[list], &[], &options, &mut |p| progress(p.stage))
+    rbl_export::export_with_options(stick, tracks, lists, &[], &options, &mut |p| progress(p.stage))
 }
 
 /// Another Mac that syncs from this library, as `src-tauri/src/fork/fetch.rs`

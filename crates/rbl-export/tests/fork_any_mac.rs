@@ -35,7 +35,7 @@ fn one_life(seed: u64) -> Result<(), String> {
     let by = |mac: usize, world: &World| {
         let tracks = world.tracks();
         let tracks = if mac == 0 { tracks } else { clients[mac - 1].tracks(&tracks) };
-        let report = fork_common::sync(&stick, &tracks, world.compatibility, &caches[mac], &mut |_| {});
+        let report = fork_common::sync(&stick, &tracks, &world.playlists(), world.compatibility, &caches[mac], &mut |_| {});
         rbl_export::fork_sources::clear();
         report.map_err(|e| e.to_string())
     };
@@ -49,7 +49,7 @@ fn one_life(seed: u64) -> Result<(), String> {
         world.log.push(format!("-- sync {round} from {}", ["the library's Mac", "client A", "client B"][mac]));
         let told = |world: &World, what: String| format!("seed {seed}, sync {round}: {what}\n{}", world.log.join("\n"));
         let report = by(mac, &world).map_err(|e| told(&world, e))?;
-        let own = fork_common::sync(&twin, &world.tracks(), world.compatibility, &caches[3], &mut |_| {}).map_err(|e| told(&world, format!("on the twin: {e}")))?;
+        let own = fork_common::sync(&twin, &world.tracks(), &world.playlists(), world.compatibility, &caches[3], &mut |_| {}).map_err(|e| told(&world, format!("on the twin: {e}")))?;
         world.synced();
         world.check(&twin).map_err(|e| told(&world, format!("on the twin: {e}")))?;
         world.check(&stick).map_err(|e| told(&world, format!("{e}, warnings {:?}", report.warnings)))?;
@@ -111,7 +111,7 @@ fn a_replaced_song_is_fetched_and_not_taken_for_unreadable() {
         client.probes = probes;
         let cache = rbl_export::cache::PreparationCache::new(home.join(format!("cache-{probes}")));
         let sync = || {
-            let report = fork_common::sync(&stick, &client.tracks(std::slice::from_ref(&song)), None, &cache, &mut |_| {}).unwrap();
+            let report = fork_common::sync(&stick, &client.tracks(std::slice::from_ref(&song)), &[rbl_export::SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() }], None, &cache, &mut |_| {}).unwrap();
             rbl_export::fork_sources::clear();
             report
         };

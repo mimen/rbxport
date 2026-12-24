@@ -2,7 +2,7 @@
 //! both libraries on the stick are read back, every song is played, and every
 //! step of the switch-over is looked at as a player pulled right then would.
 //!
-//! `SEED` runs one library, `RUNS` sets how many (12).
+//! `SEED` runs one library, `RUNS` sets how many (12), `RUST_TEST_THREADS` how many at a time.
 #![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
 mod fork_common;
@@ -15,6 +15,22 @@ fn seeds() -> Vec<u64> {
         let first = u64::from(std::process::id()) << 20;
         (first..first + of("RUNS").unwrap_or(12)).collect()
     }, |seed| vec![seed])
+}
+
+/// Every seed's story that went wrong.
+fn failures(life: fn(u64) -> Result<(), String>) -> Vec<String> {
+    let seeds = std::sync::Mutex::new(seeds().into_iter());
+    let failed = std::sync::Mutex::new(Vec::new());
+    let next = || seeds.lock().unwrap().next();
+    // Two tests share the threads.
+    let threads = std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse::<usize>().ok()).map_or(1, |n| n.div_ceil(2));
+    std::thread::scope(|scope| for _ in 0..threads {
+        scope.spawn(|| while let Some(seed) = next() {
+            let told = std::panic::catch_unwind(|| life(seed)).unwrap_or_else(|_| Err(format!("seed {seed} panicked")));
+            if let Err(story) = told { failed.lock().unwrap().push(story); }
+        });
+    });
+    failed.into_inner().unwrap()
 }
 
 fn one_life(seed: u64) -> Result<(), String> {
@@ -33,7 +49,7 @@ fn one_life(seed: u64) -> Result<(), String> {
         let mut moments = Ok(());
         let tracks = world.tracks();
         let told = |world: &World, what: String| format!("seed {seed}, sync {round}: {what}\n{}", world.log.join("\n"));
-        let report = fork_common::sync(&stick, &tracks, world.compatibility, &cache, &mut |stage| {
+        let report = fork_common::sync(&stick, &tracks, &world.playlists(), world.compatibility, &cache, &mut |stage| {
             if stage == "finalizing" && moments.is_ok() && stick.join(fork_common::JOURNAL).exists() {
                 moments = every_moment(&before, &stick);
             }
@@ -45,7 +61,7 @@ fn one_life(seed: u64) -> Result<(), String> {
             return Err(told(&world, format!("left out: {:?}", report.failed)));
         }
         let was = times(&stick);
-        let again = fork_common::sync(&stick, &tracks, world.compatibility, &cache, &mut |_| {}).map_err(|e| told(&world, e.to_string()))?;
+        let again = fork_common::sync(&stick, &tracks, &world.playlists(), world.compatibility, &cache, &mut |_| {}).map_err(|e| told(&world, e.to_string()))?;
         if !again.up_to_date || times(&stick) != was {
             return Err(told(&world, "a second sync with nothing changed did something".into()));
         }
@@ -56,8 +72,8 @@ fn one_life(seed: u64) -> Result<(), String> {
 
 #[test]
 fn whatever_was_edited_the_stick_plays_the_library() {
-    let failed: Vec<String> = seeds().into_iter().filter_map(|seed| one_life(seed).err()).collect();
-    assert!(failed.is_empty(), "{} failed. {}", failed.len(), failed.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
+    let failed: Vec<String> = failures(one_life);
+    assert!(failed.is_empty(), "{} failed. {}", failed.len(), failed.iter().take(6).cloned().collect::<Vec<_>>().join("\n\n"));
 }
 
 /// Pulled after some of the changes, then synced again: the stick must take
@@ -68,7 +84,7 @@ fn one_pull(seed: u64) -> Result<(), String> {
     std::fs::create_dir_all(&stick).unwrap();
     let cache = rbl_export::cache::PreparationCache::new(dir.path().join("cache"));
     let mut world = World::new(seed, dir.path());
-    let sync = |stick: &std::path::Path, world: &World, look: &mut dyn FnMut(&str)| fork_common::sync(stick, &world.tracks(), world.compatibility, &cache, look).map_err(|e| format!("{e}"));
+    let sync = |stick: &std::path::Path, world: &World, look: &mut dyn FnMut(&str)| fork_common::sync(stick, &world.tracks(), &world.playlists(), world.compatibility, &cache, look).map_err(|e| format!("{e}"));
     sync(&stick, &world, &mut |_| {})?;
     world.synced();
     for _ in 0..3 + world.rng.below(5) {
@@ -86,7 +102,7 @@ fn one_pull(seed: u64) -> Result<(), String> {
         let pulled = dir.path().join("pulled");
         copy_tree(&done, &pulled);
         pull_back(&pulled, at, half);
-        let when = format!("pulled after change {at} of {}, half of the next: {half}", steps.len());
+        let when = format!("pulled after change {at} of {} ({:?}), half of the next: {half} ({:?})", steps.len(), at.checked_sub(1).map(|at| &steps[at]), steps.get(at));
         sync(&pulled, &world, &mut |_| {}).map_err(|e| told(&world, format!("{when}: {e}")))?;
         world.check(&pulled).map_err(|e| told(&world, format!("{when}: {e}")))?;
         std::fs::remove_dir_all(&pulled).unwrap();
@@ -96,6 +112,6 @@ fn one_pull(seed: u64) -> Result<(), String> {
 
 #[test]
 fn a_pulled_stick_takes_the_next_sync_whole() {
-    let failed: Vec<String> = seeds().into_iter().filter_map(|seed| one_pull(seed).err()).collect();
-    assert!(failed.is_empty(), "{} failed. {}", failed.len(), failed.iter().take(3).cloned().collect::<Vec<_>>().join("\n\n"));
+    let failed: Vec<String> = failures(one_pull);
+    assert!(failed.is_empty(), "{} failed. {}", failed.len(), failed.iter().take(6).cloned().collect::<Vec<_>>().join("\n\n"));
 }
