@@ -49,6 +49,19 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// A name in `root` nothing has yet. The finished journal is renamed to it,
+/// not moved into a folder made for it: see [`new_folder`].
+pub(crate) fn free_name(root: &Path, prefix: &str) -> PathBuf {
+    let mut number = u64::from(std::process::id());
+    loop {
+        let name = root.join(format!("{prefix}{number}"));
+        if name.symlink_metadata().is_err() {
+            return name;
+        }
+        number += 1;
+    }
+}
+
 /// The highest folder above `path` that the stick does not have yet, when all
 /// that is staged in it is new. It can then move into place whole. A folder
 /// made on the stick is written in two parts, its name first, and one pulled
@@ -301,6 +314,24 @@ mod tests {
         let root = pulled(6, |_, journal| std::fs::remove_file(journal.join(".previous").join(GONE)).unwrap());
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    #[test]
+    fn a_first_sync_makes_no_folder_on_the_stick() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("PIONEER")).unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        let paths = [CUES, LIBRARY, RECORD];
+        for path in paths { put(publication.stage(), path, path.as_bytes()); }
+        use std::os::unix::fs::MetadataExt as _;
+        let node = |root: &Path, path: &str| std::fs::metadata(root.join(path).parent().unwrap()).unwrap().ino();
+        let staged = paths.map(|path| node(publication.stage(), path));
+        publication.commit_retained(&paths.map(PathBuf::from)).unwrap();
+        assert_eq!(paths.map(|path| node(root.path(), path)), staged);
+        publication.finalize().unwrap();
+        drop(publication);
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().flatten().map(|entry| entry.file_name()).filter(|name| name.to_string_lossy().contains("rbxport-")).collect();
+        assert!(left.iter().all(|name| name == ".rbxport-write.lock"), "{left:?}");
     }
 
     #[test]

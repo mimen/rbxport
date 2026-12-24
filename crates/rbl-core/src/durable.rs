@@ -1395,11 +1395,11 @@ impl Publication {
                 }
             }
             // As `finish` retires a journal: out of the way first, then deleted.
-            let discarded = tempfile::Builder::new().prefix(RETIRED_PREFIX).tempdir_in(root)?;
-            std::fs::rename(&journal, discarded.path().join("set-aside"))
+            let discarded = fork_keep::free_name(root, RETIRED_PREFIX); // fork: pulled sticks
+            std::fs::rename(&journal, &discarded)
                 .map_err(at("set aside the interrupted publication on", root))?;
             sync_dir(root)?;
-            let _ = remove_tree(discarded.path());
+            let _ = remove_tree(&discarded);
         }
         sync_dir(keep)?;
         Ok(Some(kept_paths))
@@ -1551,6 +1551,12 @@ impl Publication {
                         rename(&image, &target).map_err(at("publish", &target))?;
                         batch.moved(image.parent().unwrap_or(journal), target.parent().unwrap_or(root))?;
                     } else {
+                        if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &std::iter::once(entry.path.as_path()).collect())? {
+                            // fork: pulled sticks. The record's folder, on a stick's first sync.
+                            rename(&journal.join(&folder), &root.join(&folder)).map_err(at("publish", &target))?;
+                            fork_fast::left(journal.join(&folder).parent())?;
+                            return sync_dir(root.join(&folder).parent().unwrap_or(root));
+                        }
                         if let Some(parent) = target.parent() {
                             create_dir_all(parent).map_err(at("create the folder", parent))?;
                         }
@@ -1626,18 +1632,14 @@ impl Publication {
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
         // Remove the commit intent atomically BEFORE deleting its images.
         // A crash during cleanup must never replay a missing image as deletion.
-        let discarded = tempfile::Builder::new().prefix(RETIRED_PREFIX).tempdir_in(root)?;
-        std::fs::rename(journal, discarded.path().join("completed"))
+        let discarded = fork_keep::free_name(root, RETIRED_PREFIX); // fork: pulled sticks
+        std::fs::rename(journal, &discarded)
             .map_err(at("finish publishing to", root))?;
-        if let Err(error) = sync_dir(root) {
-            // Until retirement is durable, a crash may resurrect the journal.
-            // Keep its images instead of deleting them during TempDir::drop.
-            let _retained = discarded.keep();
-            return Err(error);
-        }
-        // `TempDir`'s own cleanup cannot delete names exFAT lists in another
-        // form; whatever this leaves, the next publication clears.
-        let _ = remove_tree(discarded.path());
+        // Until retirement is durable, a crash may resurrect the journal, so
+        // its images stay when this fails.
+        sync_dir(root)?;
+        // Whatever this leaves, the next publication clears.
+        let _ = remove_tree(&discarded);
         Ok(())
     }
 }
