@@ -53,11 +53,23 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
 /// second copy elsewhere in the journal until it has arrived.
 pub(crate) const OUTGOING: &str = ".outgoing";
 
+/// Where a file on its way to `path` waits. A pull can leave a scrap there,
+/// which nothing can be written over, and then it is the next folder.
+fn outgoing(journal: &Path, path: &Path) -> PathBuf {
+    let mut out = journal.join(OUTGOING).join(path);
+    let mut number = 2;
+    while refused(&out) {
+        out = journal.join(format!("{OUTGOING}-{number}")).join(path);
+        number += 1;
+    }
+    out
+}
+
 /// Puts what `fill` writes at `path`, by way of the journal. A stick pulled
 /// here can keep the file under both names or neither, which [`settle_outgoing`]
 /// undoes, and no unfinished file is ever left beside the library.
 fn put_with(root: &Path, journal: &Path, path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    let (out, target) = (journal.join(OUTGOING).join(path), root.join(path));
+    let (out, target) = (outgoing(journal, path), root.join(path));
     let (from, to) = (out.parent().unwrap_or(journal), target.parent().unwrap_or(root));
     std::fs::create_dir_all(from)?;
     let mut file = std::fs::File::create(&out)?;
@@ -103,7 +115,7 @@ fn no_room(error: &std::io::Error) -> bool {
 pub(crate) fn settle_outgoing<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
     if !journal.join(OUTGOING).try_exists()? { return Ok(()); }
     for path in paths {
-        let (out, target) = (journal.join(OUTGOING).join(path), root.join(path));
+        let (out, target) = (outgoing(journal, path), root.join(path));
         if doubled(&out, &target)? {
             std::fs::remove_file(&target)?;
             std::fs::remove_file(&out)?;
@@ -191,7 +203,7 @@ pub(crate) fn touch(path: &Path) -> std::io::Result<()> {
 /// Without room for a copy both names go, and the song counts as lost.
 pub(crate) fn settle_moves(root: &Path, journal: &Path, moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     for (to, from) in moves {
-        let (old, new, out) = (root.join(from), root.join(to), journal.join(OUTGOING).join(from));
+        let (old, new, out) = (root.join(from), root.join(to), outgoing(journal, from));
         let (old_there, new_there) = (old.try_exists()?, new.try_exists()?);
         if old_there && doubled(&out, &old)? {
             // Stopped below, at the last step. The copy is not whole on its own any more either way.
@@ -266,7 +278,8 @@ pub(crate) fn discard(root: &Path, folder: &Path) {
     }
 }
 
-fn refused(path: &Path) -> bool {
+/// Whether `path` is a scrap: the name is there, and macOS answers EINVAL to all about it.
+pub(crate) fn refused(path: &Path) -> bool {
     path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::InvalidInput)
 }
 

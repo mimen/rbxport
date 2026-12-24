@@ -1388,6 +1388,7 @@ impl Publication {
             // it against: its earlier versions are kept with the rest and the
             // journal retired, or the device could never be written again.
             if journal.try_exists()? {
+                write(&record, b"[]")?; // fork: pulled sticks. All is in place, so a pull from here on finds nothing left to do.
                 move_into(&journal.join(".previous"), &keep.join("previous"))?;
                 check_rollback_journal_guards(root, &rollback_journals)?;
                 Self::retire(root, &journal)?;
@@ -1659,6 +1660,7 @@ impl Publication {
 /// Moves every file under `from` to the same place under `to`, merging into
 /// folders that already exist there. Both are on one file system.
 fn move_into(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fork_keep::refused(from) { return Ok(()); } // fork: pulled sticks. A scrap stays in the journal.
     if !from.try_exists()? {
         return Ok(());
     }
