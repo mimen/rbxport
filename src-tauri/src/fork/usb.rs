@@ -476,9 +476,8 @@ fn ahead(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<P
 }
 
 /// The songs the stick holds as they were before they changed on the host.
-/// The exporter opens the file of each to see whether it is there, before it
-/// asks for any, and keeps the stick's old one when it cannot (`identify_tracks`
-/// in rbl-export's reconcile.rs). So these come first.
+/// The exporter asks for these before any other (`fetch_changed` in
+/// rbl-export's fork_sources.rs), so they come first.
 fn replaced(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<PathBuf, FileRevision>) -> Vec<PathBuf> {
     let record = rbl_export::Manifest::load(stick);
     let Some(then) = record.as_ref().and_then(|m| m.generation.as_ref()).map(|g| &g.inputs) else { return Vec::new() };
@@ -581,12 +580,7 @@ fn write_from_host<R: Runtime>(
                 });
             }),
         );
-        let written = fetch::exporting(&session, ahead, || {
-            for song in &replaced {
-                fetch::get(&session, song, true).map_err(fetch::Stop::into_error)?;
-            }
-            write(&selection)
-        });
+        let written = fetch::exporting(&session, ahead, || write(&selection));
         drop(held);
         match session.stopped() {
             // A stick that was written is written, and Cancel is the user's word.
