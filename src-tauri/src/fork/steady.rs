@@ -8,8 +8,8 @@ use tauri_plugin_updater::UpdaterExt as _;
 
 use crate::error::{AppError, AppResult, ErrorKind};
 
-/// Its exporter is upstream's own, as in every fork release before it, and it
-/// works with newer builds on other Macs.
+/// Its exporter is upstream's own. It works only with a Mac on this very
+/// version, since builds before `compat.rs` refuse any other; the page says so.
 pub const VERSION: &str = "1.14.1-fork.20261223.1107";
 
 fn failed(message: &str, error: impl std::fmt::Display) -> AppError {

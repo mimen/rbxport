@@ -91,7 +91,20 @@ fn sync(stick: &Path, tracks: &[SourceTrack], stage: &mut dyn FnMut(&'static str
     let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
     let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
     let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
-    export_with_options(stick, tracks, &[list], &[], &options, &mut |p| stage(p.stage)).unwrap();
+    // Songs a second sync leaves alone until it switches over. macOS 15 was seen giving them a new time.
+    let look = || ["t00", "t20"].map(|song| std::fs::metadata(stick.join(format!("Contents/A/B/{song}.mp3"))).and_then(|meta| meta.modified()).ok());
+    let (clock, mut last, mut moved) = (std::time::Instant::now(), look(), Vec::new());
+    let result = export_with_options(stick, tracks, &[list], &[], &options, &mut |p| {
+        stage(p.stage);
+        let now = look();
+        if now != last {
+            moved.push(format!("{:.2}s {} {}/{} {}: {last:?} to {now:?}", clock.elapsed().as_secs_f64(), p.stage, p.done, p.total, p.title));
+            last = now;
+        }
+    });
+    if let Err(error) = result {
+        panic!("{error}. Songs whose time changed, and when: {moved:#?}, at the end {:?}", look());
+    }
 }
 
 /// `count` of `all`, evenly spread.

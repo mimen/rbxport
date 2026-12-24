@@ -845,7 +845,7 @@ impl Publication {
         &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
-        // fork: fast-write. Covered by publication.json's full flush; use parallel flush_staged for FAT & exFAT.
+        // fork: fast-write. Covered by publication.json's full flush; flush_staged covers FAT and exFAT.
         fork_fast::write_plain(&self.stage.path().join(".verification-required"), b"1")?;
         self.commit_with_staged_check(paths, expected_absent, |owner, images, dirs| {
             fork_fast::flush_staged(owner.stage.path(), images, dirs)?;

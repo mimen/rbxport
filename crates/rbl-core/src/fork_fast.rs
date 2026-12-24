@@ -1,8 +1,7 @@
 //! Fast, pull-safe directory and staging barrier batching for USB exports.
 //!
 //! 1. `flush_staged`: flushes every staged file and directory with `fsync`
-//!    (in parallel when there are many entries) and issues a single
-//!    drive-cache barrier at the end instead of calling `F_FULLFSYNC` on
+//!    one after another, and issues a single drive-cache barrier at the end instead of calling `F_FULLFSYNC` on
 //!    every file.
 //! 2. `DirBatch`: during `Publication::finish`, batches directory creation
 //!    and `sync_dirs` across contiguous `New` entries (invisible until the
@@ -159,8 +158,8 @@ impl DirBatch {
         self.dirs.insert(dir.to_path_buf());
     }
 
-    /// Flushes every directory recorded in the batch (`plain_sync` in parallel
-    /// + one `sync_dir` drive-cache barrier).
+    /// Flushes every directory recorded in the batch (`plain_sync` each,
+    /// then one `sync_dir` drive-cache barrier).
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         if self.dirs.is_empty() {
             return Ok(());
@@ -204,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_staged_syncs_files_and_dirs_in_parallel_and_reports_missing_file() {
+    fn flush_staged_syncs_files_and_dirs_and_reports_a_missing_file() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("a/b")).unwrap();
         let mut files = Vec::new();

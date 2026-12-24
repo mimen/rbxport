@@ -2384,6 +2384,10 @@ fn export_cancellable_inner(
             })
         }));
         if content_changed && analysis_not_updated { analysis_reused = None; }
+        // fork: remote-usb. The song as the stick already holds it, so its seek table needs nothing from the host.
+        let stick_audio = moved.map(|old| under(destination, &old.audio))
+            .or_else(|| (unchanged || retained_audio || in_place || adopted).then(|| audio_dest.clone()))
+            .filter(|_| conversion.is_none());
         hydrated.analysis = if content_changed && analysis_not_updated {
             report.warnings.push(ExportWarning { track_id: track.id, title: track.title.clone(), reason: "analysis-stale".into(), detail: None });
             hydrated.cues = Some(Vec::new());
@@ -2447,12 +2451,7 @@ fn export_cancellable_inner(
                 // may stand in only when all readable, newly rendered source
                 // files match. Never mix incompatible revisions or use edits
                 // that cannot be tied to our published bytes.
-        let stick_audio = if conversion.is_none() {
-            if let Some(old) = moved { Some(under(destination, &old.audio)) }
-            else if unchanged || retained_audio || in_place || adopted { Some(audio_dest.clone()) }
-            else { None }
-        } else { None };
-        let (files, reason) = match loaded {
+                let (files, reason) = match loaded {
                     Ok(analysis) if partial && !missing => {
                         let matches = analysis.fallback_has_all_extensions(&kept)
                             && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
@@ -2494,11 +2493,6 @@ fn export_cancellable_inner(
                 }
             }
         }
-        let stick_audio = if conversion.is_none() {
-            if let Some(old) = moved { Some(under(destination, &old.audio)) }
-            else if unchanged || retained_audio || in_place || adopted { Some(audio_dest.clone()) }
-            else { None }
-        } else { None };
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
             Some(track.analysis.iter().map(|(extension, bytes)| {
                 render_export_analysis(track, &place.audio, conversion.is_some(), extension, bytes, stick_audio.as_deref())
@@ -2986,11 +2980,11 @@ fn export_cancellable_inner(
         .unwrap_or_default();
     let structure = incremental::manifest_structure(&manifest)?;
     if let Some(g) = &mut manifest.generation { g.structure = structure; }
-    // fork: fast-write. Stage compact manifest directly; Publication::commit flushes the stage.
+    // fork: fast-write. Staged directly; Publication::commit flushes the stage.
     (|| -> std::io::Result<()> {
         let path = publication.stage().join(root_name).join("rbxport/manifest.json");
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-        std::fs::write(&path, serde_json::to_vec(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?)
+        std::fs::write(&path, serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?)
     })()
     .map_err(context("Could not write the rbxport manifest".to_owned()))?;
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
@@ -3174,7 +3168,7 @@ fn export_cancellable_inner(
                 g.outputs.retain(|path, _| !unseen.analysis.contains(path));
                 if unseen.catalogs { g.databases.clear(); }
             }
-            let bytes = serde_json::to_vec(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?; // fork: remote-usb, fast-write
+            let bytes = serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?; // fork: remote-usb
             publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;
             Ok(())
         })
@@ -3756,8 +3750,8 @@ fn write_one_library(
     }
     let created = rbl_core::time::local_date();
     builder.finish(&settings.device_name, &created, master_db_id).map_err(ExportError::from)?;
-    let _ = std::fs::remove_file(&path);
-    std::fs::copy(&staged, &path).map_err(context("could not write exportLibrary.db: could not stage it".into()))?;
+    // Its bytes alone: `fs::copy` would bring a Mac file's attributes, which FAT keeps in a `._` file.
+    std::fs::read(&staged).and_then(|bytes| std::fs::write(&path, bytes)).map_err(context("could not write exportLibrary.db: could not stage it".into()))?;
     Ok(())
 }
 
