@@ -195,35 +195,34 @@ fn replaced(tracks: &[SourceTrack], previous: Option<&Manifest>, unchanged: &BTr
 /// with the new one of the only songs that had it, and to no other cover in
 /// the same sync.
 pub(crate) struct Covers<'a> {
-    /// The songs that show each number.
-    songs: BTreeMap<u32, Vec<String>>,
-    now: BTreeMap<String, &'a Path>,
+    /// Each number, with the one picture all its songs have now, if they do.
+    numbers: BTreeMap<u32, Option<&'a Path>>,
     recipes: Option<&'a BTreeMap<String, String>>,
     root_name: &'a str,
 }
 
 impl<'a> Covers<'a> {
     pub(crate) fn new(tracks: &'a [SourceTrack], previous: Option<&'a Manifest>, root_name: &'a str) -> Self {
-        let mut songs = BTreeMap::<u32, Vec<String>>::new();
+        let now: BTreeMap<_, _> = tracks.iter().filter_map(|track| Some((crate::track_key(track.id, &track.source_path.to_string_lossy()), track.artwork.as_deref()?))).collect();
+        let mut numbers = BTreeMap::new();
         for old in previous.into_iter().flat_map(|manifest| &manifest.tracks) {
-            songs.entry(crate::artwork_id_from_path(&old.artwork)).or_default().push(old.key());
+            let image = now.get(&old.key()).copied();
+            numbers.entry(crate::artwork_id_from_path(&old.artwork)).and_modify(|one| if *one != image { *one = None; }).or_insert(image);
         }
-        songs.remove(&0);
-        let now = tracks.iter().filter_map(|track| Some((crate::track_key(track.id, &track.source_path.to_string_lossy()), track.artwork.as_deref()?))).collect();
+        numbers.remove(&0);
         let recipes = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.artwork_recipes);
-        Self { songs, now, recipes, root_name }
+        Self { numbers, recipes, root_name }
     }
 
     /// Whether `image` may go under `number`, which one of its songs had.
     pub(crate) fn may_keep(&self, image: &Path, number: u32) -> bool {
-        let alone = self.songs.get(&number).is_none_or(|songs| songs.iter().all(|song| self.now.get(song) == Some(&image)));
-        alone || self.recipes.and_then(|recipes| recipes.get(&format!("{}/Artwork/{number}", self.root_name)))
+        self.numbers.get(&number).is_none_or(|one| *one == Some(image)) || self.recipes.and_then(|recipes| recipes.get(&format!("{}/Artwork/{number}", self.root_name)))
             .is_some_and(|then| recipe(image, number).is_ok_and(|now| now == *then))
     }
 
     /// Keeps every number still free from the covers new to the stick.
     pub(crate) fn hold(&self, numbers: &mut crate::Intern) {
-        for number in self.songs.keys() {
+        for number in self.numbers.keys() {
             numbers.names.entry(*number).or_default();
         }
     }
