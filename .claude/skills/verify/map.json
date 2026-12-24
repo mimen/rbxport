@@ -1,0 +1,28 @@
+{
+  "repo": "rbxport",
+  "apps": {
+    "mock": {
+      "roots": ["src/", "index.html"],
+      "pages": { "dir": "src", "style": "single" },
+      "build": {
+        "cwd": ".",
+        "cmd": ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", "dist-mock", "--emptyOutDir"],
+        "env": { "RBL_MOCK": "1" }
+      },
+      "start": {
+        "cwd": ".",
+        "cmd": ["bun", "{proof}/static.ts", "dist-mock", "{port}"],
+        "ready": "/"
+      },
+      "main": ["/"]
+    }
+  },
+  "jobs": {
+    "fork": {
+      "what": "The fork's CSP overlay, IPC wire shapes, identity, gig hold, and idle-restart rules all hold",
+      "cmd": ["node .claude/skills/verify/jobs/fork.mjs > \"$WORK/said\""],
+      "list": "cat \"$WORK/said\" 2>/dev/null || true",
+      "expect": ["+4"]
+    }
+  }
+}
