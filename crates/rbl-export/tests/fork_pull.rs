@@ -1,5 +1,5 @@
 //! A stick pulled at any moment of a sync still plays, with no repair, and
-//! the next look by rbxport makes it whole.
+//! the next sync finishes the job.
 //!
 //! The stick is a disk image. A clone of its backing file taken during the
 //! sync is the stick pulled at that moment. `PULLS` sets how many moments of
@@ -196,7 +196,12 @@ fn a_stick_pulled_at_any_moment_still_plays() {
                                 Err(e) => Err(e.to_string()),
                             };
                             match (raw, healed) {
-                                (Ok(raw), Ok([legacy, one])) if legacy == one => format!("{raw:?}, then {legacy}"),
+                                (Ok(raw), Ok([legacy, one])) if legacy == one => {
+                                    settle(&pulled.0);
+                                    let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&pulled.0, &tracks[12..], &mut |_| {})));
+                                    let after = next.map_err(|why| why.downcast_ref::<String>().cloned().unwrap_or_default()).and_then(|()| as_a_player(&pulled.0, &generations));
+                                    if after == Ok(["new", "new"]) { format!("{raw:?}, then {legacy}") } else { format!("broken for the next sync, at {stage}: {after:?}") }
+                                }
                                 (raw, healed) => format!("broken at {stage}: {raw:?}, then {healed:?}"),
                             }
                         }

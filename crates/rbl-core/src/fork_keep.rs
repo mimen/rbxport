@@ -5,10 +5,11 @@
 //! library at all, when it was `export.pdb`. The previous file is copied
 //! aside instead, and the new image then replaces it in one rename.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::durable::{plain_sync, same_file_contents, unsupported};
+use crate::durable::{nfc_path, plain_sync, same_file_contents, unsupported};
 use crate::fork_fast::{is_catalog_or_record, is_manifest};
 
 /// Copies `from` to `to` whole, with its time, under a temporary name first,
@@ -46,6 +47,34 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
         Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// The highest folder above `path` that the stick does not have yet, when all
+/// that is staged in it is new. It can then move into place whole. A folder
+/// made on the stick is written in two parts, its name first, and one pulled
+/// in between could not be read, nor could anything be put in it later.
+pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &BTreeSet<&Path>) -> std::io::Result<Option<PathBuf>> {
+    let mut highest = None;
+    for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
+        if root.join(folder).try_exists()? {
+            break;
+        }
+        highest = Some(folder);
+    }
+    let Some(folder) = highest else { return Ok(None) };
+    let mut inside = vec![folder.to_path_buf()];
+    while let Some(dir) = inside.pop() {
+        for entry in std::fs::read_dir(journal.join(&dir))? {
+            let entry = entry?;
+            let path = nfc_path(&dir.join(entry.file_name()));
+            if entry.file_type()?.is_dir() {
+                inside.push(path);
+            } else if !arrivals.contains(path.as_path()) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(folder.to_path_buf()))
 }
 
 /// One file of a publication, in its order.
@@ -114,7 +143,7 @@ pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use crate::durable::Publication;
@@ -200,5 +229,20 @@ mod tests {
         let root = pulled(6, |_, journal| std::fs::remove_file(journal.join(".previous").join(GONE)).unwrap());
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    #[test]
+    fn a_new_folder_arrives_whole_and_an_old_one_is_filled() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "Contents/Old/one.mp3", b"1");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        let paths = ["Contents/Né/Album/a.mp3", "Contents/Né/Album/b.mp3", "Contents/Né/c.mp3", "Contents/Old/two.mp3"];
+        for path in paths { put(publication.stage(), path, path.as_bytes()); }
+        let folder = std::fs::metadata(publication.stage().join("Contents/Né/Album")).unwrap();
+        publication.commit(&paths.map(PathBuf::from)).unwrap();
+        for path in paths { assert_eq!(read(root.path(), path).as_deref(), Some(path.as_bytes()), "{path}"); }
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(std::fs::metadata(root.path().join("Contents/Né/Album")).unwrap().ino(), folder.ino(), "the staged folder itself");
+        assert_eq!(read(root.path(), "Contents/Old/one.mp3").as_deref(), Some(&b"1"[..]));
     }
 }

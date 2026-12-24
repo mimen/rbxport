@@ -1147,6 +1147,12 @@ impl Publication {
                 parent = dir.parent();
             }
         }
+        // fork: pulled sticks. What the previous files are kept in is made, and flushed below, before anything changes.
+        for entry in entries.iter().filter(|entry| entry.had_target == Some(true) && !moves.contains_key(&entry.path)) {
+            let kept = Path::new(".previous").join(entry.path.parent().unwrap_or(Path::new("")));
+            std::fs::create_dir_all(self.stage.path().join(&kept)).map_err(at("create the folder", &kept))?;
+            directories.extend(kept.ancestors().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf));
+        }
         // Children before parents; the stage itself (the empty path) last.
         let directories: Vec<PathBuf> = directories.into_iter().rev().collect();
         // The images recorded in intent are exactly those synchronized.
@@ -1434,6 +1440,9 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
+        let arrivals: std::collections::BTreeSet<&Path> = entries.iter()
+            .filter(|entry| entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path) && !fork_fast::is_catalog_or_record(&entry.path))
+            .map(|entry| entry.path.as_path()).collect();
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
@@ -1520,6 +1529,12 @@ impl Publication {
                         }
                     }
                     if batchable {
+                        if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &arrivals)? {
+                            // fork: pulled sticks. With all that is staged in it, so no half-made folder is ever on the stick.
+                            rename(&journal.join(&folder), &root.join(&folder)).map_err(at("publish", &target))?;
+                            batch.mark(root.join(&folder).parent().unwrap_or(root));
+                            return Ok(());
+                        }
                         if let Some(parent) = target.parent() {
                             batch.create_dir_all(parent).map_err(at("create the folder", parent))?;
                         }
