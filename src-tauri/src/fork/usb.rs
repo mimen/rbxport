@@ -393,7 +393,7 @@ fn host_at(address: &HostAddress, version: String) -> AppResult<Host> {
         return Err(AppError::new(ErrorKind::Malformed, format!("{} is not a Tailscale address.", address.url)));
     }
     let base = format!("http://{name}:{}", url.port().unwrap_or(80));
-    Ok(Host { base, name, token: address.token.clone(), version })
+    Ok(Host { base, name, token: address.token.clone(), version, waits: fetch::Waits::default() })
 }
 
 /// Where a host file is kept on this machine: its host path under `cache`,
@@ -1085,7 +1085,7 @@ mod tests {
                 let (stick, twin) = (Stick::new(format), Stick::new(format));
                 let remote = || {
                     let (app, mount) = (client.handle().clone(), stick.mount.clone());
-                    let host = Host { base: base.clone(), name: name.clone(), token: "t".into(), version: "v".into() };
+                    let host = Host { base: base.clone(), name: name.clone(), token: "t".into(), version: "v".into(), waits: fetch::Waits::default() };
                     tokio::task::spawn_blocking(move || export_to(&app, &host, mount.to_str().unwrap(), Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, false, None, None, false))
                 };
                 let local = || {

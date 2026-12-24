@@ -86,7 +86,7 @@ impl World {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
-        let host = Host { base, name: format!("faults-{}.ts.net", uuid::Uuid::new_v4()), token: "t".into(), version: "v".into() };
+        let host = Host { base, name: format!("faults-{}.ts.net", uuid::Uuid::new_v4()), token: "t".into(), version: "v".into(), waits: fetch::Waits::default() };
         Self { dir, stick: tempfile::tempdir().unwrap(), location, state, app, client: tauri::test::mock_app(), host }
     }
 
@@ -398,4 +398,94 @@ async fn songs_replaced_since_the_last_sync_arrive_over_a_slow_line() {
     let second = world.sync().await;
     assert!(lacking.is_empty(), "new recordings missing: {lacking:?}, though it said {}. After another sync, over a fast line: {:?}, {}", said(&first), missing(), said(&second));
     assert!(!said(&first).contains("source-unavailable"), "{}", said(&first));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_falls_asleep_is_said_and_the_next_sync_goes_through() {
+    let (at, seen) = (Arc::new(AtomicUsize::new(usize::MAX)), Arc::new(AtomicUsize::new(0)));
+    let (from, count) = (Arc::clone(&at), Arc::clone(&seen));
+    let mut world = World::new(move |_, _| (count.fetch_add(1, Ordering::SeqCst) >= from.load(Ordering::SeqCst)).then(|| ASLEEP.into_response())).await;
+    world.host.waits = fetch::Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1), ..Default::default() };
+    let mut cut = 0;
+    for step in [0, 1, 2, 4, 7, 9, 14, 25] {
+        let before = contents(world.stick.path());
+        let _ = std::fs::remove_dir_all(world.cache());
+        for i in 0..N { wav(&world.dir.path().join(format!("music/Träck {i}.wav")), 101 + 2 * (step + i) as u8) }
+        load(&world.state, &world.location);
+        (seen.store(0, Ordering::SeqCst), at.store(step, Ordering::SeqCst));
+        let outcome = world.sync().await;
+        at.store(usize::MAX, Ordering::SeqCst);
+        // One that was over before it came to that request.
+        if seen.load(Ordering::SeqCst) <= step { outcome.unwrap(); continue }
+        if outcome.is_ok() {
+            // It had all it needed by then.
+            let there: HashSet<String> = contents(world.stick.path()).into_values().collect();
+            for i in 0..N { assert!(there.contains(&blake3::hash(&std::fs::read(world.dir.path().join(format!("music/Träck {i}.wav"))).unwrap()).to_string()), "asleep from request {step}: song {i}") }
+            assert!(!said(&outcome).contains("unavailable"), "{}", said(&outcome));
+            continue;
+        }
+        cut += 1;
+        assert!(outcome.as_ref().is_err_and(|e| e.message.contains("stopped answering")), "asleep from request {step}: {outcome:?}");
+        assert_eq!(contents(world.stick.path()), before, "asleep from request {step}");
+        world.sync().await.unwrap();
+    }
+    assert!(cut >= 5, "{cut}");
+    world.stick = tempfile::tempdir().unwrap();
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "awake again").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_without_room_says_so_and_takes_the_sync_once_it_has() {
+    let world = World::new(|_, _| None).await;
+    let disk = Small::at(world.stick.path());
+    disk.fill("Films", 500_000, 500_000);
+    let outcome = world.sync().await;
+    let said = outcome.as_ref().unwrap_err().full_message();
+    assert!(said.to_lowercase().contains("space"), "{said}");
+    assert!(!disk.mount.join("PIONEER/rekordbox/export.pdb").exists());
+    std::fs::remove_dir_all(disk.mount.join("Films")).unwrap();
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "with room").await;
+}
+
+/// A small disk, as this Mac's own or as a stick, mounted at `mount`. One at a time.
+struct Small { _dir: tempfile::TempDir, mount: PathBuf, _only: parking_lot::MutexGuard<'static, ()> }
+static ONLY: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+impl Small {
+    fn at(mount: &Path) -> Self {
+        let only = ONLY.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("small.dmg");
+        std::fs::create_dir_all(mount).unwrap();
+        let hdiutil = |args: &[&std::ffi::OsStr]| assert!(std::process::Command::new("hdiutil").args(args).status().unwrap().success());
+        hdiutil(&["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "24m".as_ref(), "-fs".as_ref(), "APFS".as_ref(), "-volname".as_ref(), "FORKSMALL".as_ref(), "-o".as_ref(), image.as_ref()]);
+        hdiutil(&["attach".as_ref(), "-quiet".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), mount.as_ref(), image.as_ref()]);
+        Self { _dir: dir, mount: mount.to_path_buf(), _only: only }
+    }
+
+    /// Files of `piece` bytes each in `folder` until the disk takes no more, and then room for `left` bytes again.
+    fn fill(&self, folder: &str, piece: usize, left: usize) {
+        let folder = self.mount.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |n: usize| folder.join(format!("{n}.mp3"));
+        let mut n = 0;
+        while std::fs::write(file(n), vec![n as u8; piece]).is_ok() { n += 1 }
+        std::fs::remove_file(file(n)).unwrap();
+        let room = self.mount.join("room");
+        while std::fs::write(&room, vec![0; left]).is_err() {
+            let _ = std::fs::remove_file(&room);
+            n -= 1;
+            std::fs::remove_file(file(n)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::remove_file(room).unwrap();
+    }
+}
+
+impl Drop for Small {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+    }
 }

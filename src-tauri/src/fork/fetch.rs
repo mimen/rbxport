@@ -40,7 +40,10 @@ const SILENT: Duration = Duration::from_secs(8);
 const PATIENCE: Duration = Duration::from_secs(75);
 /// `SILENT` and `PATIENCE`, which tests shorten.
 #[derive(Clone, Copy)]
-pub struct Waits { silent: Duration, patience: Duration }
+pub struct Waits { pub silent: Duration, pub patience: Duration }
+impl Default for Waits {
+    fn default() -> Self { Self { silent: SILENT, patience: PATIENCE } }
+}
 
 /// Downloads at once for one stick, the exporter's own included.
 const AHEAD: usize = 4;
@@ -106,6 +109,7 @@ pub struct Host {
     pub name: String,
     pub token: String,
     pub version: String,
+    pub waits: Waits,
 }
 
 static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
@@ -160,7 +164,7 @@ impl Host {
 
     /// Asks again through a dropped connection or a sleeping host until `PATIENCE` runs out.
     pub fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize, cancel: &AtomicBool) -> Result<T, Stop> {
-        self.post_within(PATIENCE, path, body, cancel)
+        self.post_within(self.waits.patience, path, body, cancel)
     }
 
     /// `post`, giving up on a host that went away after `patience`.
@@ -186,7 +190,7 @@ impl Host {
                         done = &mut whole => break Some(done),
                         () = tokio::time::sleep(Duration::from_millis(100)) => if cancelled() { return Err(Stop::Cancelled) },
                     }
-                    if answered.elapsed() > SILENT {
+                    if answered.elapsed() > self.waits.silent {
                         // A big library may take this long to choose from. A sleeping Mac does not say so.
                         if unless_cancelled(&cancelled, self.alive()).await? { answered = Instant::now() } else { break None }
                     }
@@ -245,7 +249,6 @@ pub struct Session {
     /// Whether the stick is still the one this began with.
     pub stick: Box<dyn Fn() -> bool + Send + Sync>,
     pub tell: Box<dyn Fn(&Waiting<'_>) + Send + Sync>,
-    waits: Waits,
     stop: Mutex<Option<Stop>>,
     /// When a file's bytes last came. That the host answers is not enough: its disk may not.
     heard: Mutex<Instant>,
@@ -260,7 +263,6 @@ impl Session {
     pub fn new(host: Host, cancel: Arc<AtomicBool>, stick: Box<dyn Fn() -> bool + Send + Sync>, tell: Box<dyn Fn(&Waiting<'_>) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             host, cancel, stick, tell,
-            waits: Waits { silent: SILENT, patience: PATIENCE },
             stop: Mutex::new(None), heard: Mutex::new(Instant::now()), started: Instant::now(),
             bytes: AtomicU64::new(0), expected: AtomicU64::new(0), over: AtomicBool::new(false),
         })
@@ -526,7 +528,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
             Try::Silent => (silent, unread) = (true, 0),
         }
         // From when this file was first wanted: the exporter may have asked for nothing for minutes.
-        if (*session.heard.lock()).max(since).elapsed() > session.waits.patience {
+        if (*session.heard.lock()).max(since).elapsed() > session.host.waits.patience {
             return Err(Stop::Failed(if silent { session.host.withholds(&title) } else { session.host.gone() }));
         }
         say(&format!("Waiting for {} to answer", session.host.short()), true);
@@ -557,7 +559,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     if have < file.size || file.size == 0 {
         let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={have}-"));
         let asked = if file.size == 0 { ask(reqwest::Method::GET)? } else { asked };
-        let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, asked.send())).await? else { return Ok(Try::Dropped) };
+        let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, asked.send())).await? else { return Ok(Try::Dropped) };
         match response.status() {
             StatusCode::OK => {
                 have = 0;
@@ -577,7 +579,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         let mut out = std::io::BufWriter::with_capacity(256 * 1024, file_out);
         let mut checked = Instant::now();
         loop {
-            let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, response.chunk())).await? {
+            let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, response.chunk())).await? {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(_)) | Err(_) if arriving => return Ok(Try::Dropped),
@@ -608,7 +610,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         }
     }
     // An edit in place while the bytes were on their way.
-    let Ok(Ok(still)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, ask(reqwest::Method::HEAD)?.send())).await? else { return Ok(Try::Dropped) };
+    let Ok(Ok(still)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, ask(reqwest::Method::HEAD)?.send())).await? else { return Ok(Try::Dropped) };
     if still.status().is_success() {
         return Ok(Try::Done);
     }
@@ -725,7 +727,7 @@ mod tests {
     }
 
     fn session(base: &str) -> Arc<Session> {
-        let host = Host { base: base.into(), name: "m5.example.ts.net".into(), token: "t".into(), version: "v".into() };
+        let host = Host { base: base.into(), name: "m5.example.ts.net".into(), token: "t".into(), version: "v".into(), waits: Waits::default() };
         Session::new(host, Arc::default(), Box::new(|| true), Box::new(|_| {}))
     }
 
@@ -917,7 +919,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (local, _) = song(dir.path(), 1000);
         let mut session = session(&host.base);
-        Arc::get_mut(&mut session).unwrap().waits = Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1) };
+        Arc::get_mut(&mut session).unwrap().host.waits = Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1) };
         let stop = ends(Duration::from_secs(10), move || get(&session, &local, true)).expect("it hangs").unwrap_err();
         let said = stop.into_error().message;
         assert!(said.contains("a.mp3") && said.contains("m5"), "{said}");
@@ -952,7 +954,7 @@ mod tests {
         let host = fake(|_, _, _| {});
         let dir = tempfile::tempdir().unwrap();
         let (local, _) = song(dir.path(), 10);
-        let host = Host { base: host.base, name: "m5.example.ts.net".into(), token: "t".into(), version: "v".into() };
+        let host = Host { base: host.base, name: "m5.example.ts.net".into(), token: "t".into(), version: "v".into(), waits: Waits::default() };
         let session = Session::new(host, Arc::default(), Box::new(|| false), Box::new(|_| {}));
         let stop = get(&session, &local, true).unwrap_err();
         assert!(stop.into_error().message.contains("disconnected"));
