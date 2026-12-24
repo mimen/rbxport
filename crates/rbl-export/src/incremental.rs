@@ -35,13 +35,19 @@ thread_local! {
 pub(crate) struct Inspection(Option<std::collections::HashMap<PathBuf, Option<FileRevision>>>);
 impl Inspection {
     pub fn new() -> Self {
+        crate::fork_inside::remember(true); // fork: fast-write
         Self(REVISIONS.with(|r| r.replace(Some(std::collections::HashMap::new()))))
     }
 }
 impl Drop for Inspection {
-    fn drop(&mut self) { REVISIONS.with(|r| { r.replace(self.0.take()); }); }
+    fn drop(&mut self) {
+        REVISIONS.with(|r| {
+            crate::fork_inside::remember(self.0.is_some()); // fork: fast-write
+            r.replace(self.0.take());
+        });
+    }
 }
-pub(crate) fn recheck() { REVISIONS.with(|r| { if let Some(map) = &mut *r.borrow_mut() { map.clear(); } }); }
+pub(crate) fn recheck() { crate::fork_inside::recheck(); /* fork: fast-write */ REVISIONS.with(|r| { if let Some(map) = &mut *r.borrow_mut() { map.clear(); } }); }
 
 pub fn reset_metrics() { METRICS.with(|m| *m.borrow_mut() = Metrics::default()); }
 pub fn metrics() -> Metrics { METRICS.with(|m| m.borrow().clone()) }

@@ -18,6 +18,7 @@ pub mod device_library;
 pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
+mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 pub mod fork_sources; // fork: remote-usb
 pub mod manifest;
@@ -649,6 +650,7 @@ pub(crate) fn checked_under(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(ExportError::Conflict("Invalid device-relative path".into()));
     }
     let path = root.join(relative);
+    if fork_inside::known(root, &path) { return Ok(path); } // fork: fast-write
     if path.exists() && !path.canonicalize()?.starts_with(root.canonicalize()?) {
         return Err(ExportError::Conflict("A device file points outside the USB".into()));
     }
