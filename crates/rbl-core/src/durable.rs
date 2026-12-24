@@ -372,7 +372,7 @@ pub fn write_with(path: &Path, produce: impl FnOnce(&mut std::fs::File) -> std::
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = fork_fast::part(parent)?; // fork: pulled sticks
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     produce(temp.as_file_mut())?;
     flush(temp.as_file())?;
     temp.persist(path).map_err(|e| e.error)?;
@@ -398,7 +398,7 @@ pub fn copy(source: &Path, target: &Path) -> std::io::Result<u64> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temp = fork_fast::part(parent)?; // fork: pulled sticks
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = std::io::copy(&mut std::fs::File::open(source)?, &mut temp)?;
     flush(temp.as_file())?;
     temp.persist(target).map_err(|e| e.error)?;

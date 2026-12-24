@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::durable::{nfc_path, plain_sync, same_file_contents, unsupported};
-use crate::fork_fast::{is_catalog_or_record, is_manifest, part};
+use crate::fork_fast::{is_catalog_or_record, is_manifest};
 
 /// Copies `from` to `to` whole, with its time, under a temporary name first,
 /// so a `to` that exists is complete. `false` when the stick has no room, and
@@ -20,7 +20,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     std::fs::create_dir_all(parent)?;
     let kept = (|| {
         let mut source = std::fs::File::open(from)?;
-        let mut temp = part(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut buf = vec![0_u8; 256 * 1024];
         loop {
             let n = source.read(&mut buf)?;
