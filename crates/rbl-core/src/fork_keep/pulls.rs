@@ -11,6 +11,10 @@
 //!
 //! `SECONDS` ends a run early, and `SAVE` names a file to go on from next time.
 //!
+//! macOS repairs a stick that was pulled when it is plugged in again, so each
+//! state is also tried as it is after that ([`mounted`]). macOS 15 was seen
+//! leaving one as it was, and a player never repairs.
+//!
 //! What no writer on FAT can avoid is in [`known`], with the reason. It is
 //! counted in the report, and allowed at no other moment than its own.
 
@@ -18,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::stick::{on, set_time, State, Stick, Thing, LATE, OLD, STAGED};
+use super::stick::{on, set_time, State, Stick, Thing, FREED, LATE, OLD, STAGED};
 use crate::durable::{is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
@@ -370,6 +374,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
             if let (false, Thing::File { time, .. }) = (ours(path), thing) { if *time == STAGED { *time = LATE; } }
         }
         if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved") }); }
+        pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}") }));
         pulls.push(Pull { state, trail: at });
     }
     pulls
@@ -406,7 +411,8 @@ impl Tally {
             }
         }
         let mut tally = Self { states: all.len(), seen: all.iter().map(|pull| mark(&pull.state)).collect(), ..Self::default() };
-        for pull in &all {
+        // A player meets the stick as it was pulled.
+        for pull in all.iter().filter(|pull| !pull.trail.contains("repaired")) {
             let Err(why) = plays(plan, |path| bytes_at(&pull.state, path)) else { continue };
             match known(plan, &why, &pull.trail) {
                 Some(reason) => *tally.limits.entry(format!("{why}, for {reason}")).or_default() += 1,
@@ -444,6 +450,66 @@ fn mark(state: &State) -> u64 {
     hasher.finish()
 }
 
+/// The other ways a pulled stick can look once it is plugged into a Mac.
+///
+/// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder,
+/// and so is one whose place is free (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried
+/// on images with macOS 26. Which name is second depends on the order of the folders, so both ways are tried. Without a
+/// repair, FAT32 answers EINVAL for a name whose place is free.
+fn mounted(state: &State) -> Vec<(State, &'static str)> {
+    let freed = |thing: &Thing| matches!(thing, Thing::File { bytes, .. } if bytes[..] == *FREED);
+    let odd = |thing: &Thing| freed(thing) || matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_));
+    if !state.values().any(odd) { return Vec::new(); }
+    let mut ways = vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")];
+    if state.values().any(freed) {
+        let gone: Vec<_> = state.iter().filter(|(_, thing)| freed(thing)).map(|(path, _)| path.clone()).collect();
+        let bare = state.iter().map(|(path, thing)| (path.clone(), if freed(thing) || matches!(thing, Thing::SameFile(real) if gone.contains(real)) { Thing::Scrap(false) } else { thing.clone() })).collect();
+        ways.push((bare, ", not repaired"));
+    }
+    ways
+}
+
+fn repaired(state: &State, first: bool) -> State {
+    // The other way round, a doubled folder keeps its second name, with all that is in it.
+    let mut kept = state.clone();
+    for (path, thing) in state {
+        let Thing::SameFolder(real) = thing else { continue };
+        kept.remove(path);
+        if first { continue; }
+        let to = |at: &Path| at.strip_prefix(real).map_or_else(|_| at.to_owned(), |rest| if rest.as_os_str().is_empty() { path.clone() } else { path.join(rest) });
+        kept = kept.into_iter().map(|(at, thing)| (to(&at), if let Thing::SameFile(real) = &thing { Thing::SameFile(to(real)) } else { thing })).collect();
+    }
+    let mut done = State::new();
+    for (path, thing) in &kept {
+        let empty = |time| Thing::File { bytes: Arc::default(), time };
+        // Every name of this file, in the order of the state, and the bytes under the one that has them there.
+        let names: Vec<&PathBuf> = { let real = if let Thing::SameFile(real) = thing { real } else { path }; kept.iter().filter(|(at, thing)| *at == real || **thing == Thing::SameFile(real.clone())).map(|(at, _)| at).collect() };
+        let bytes = names.iter().find_map(|at| if let Some(Thing::File { bytes, time }) = kept.get(*at) { Some((bytes.clone(), *time)) } else { None });
+        done.insert(path.clone(), match (thing, bytes) {
+            (Thing::Scrap(true), _) => continue,
+            (Thing::File { .. } | Thing::SameFile(_), Some((bytes, time))) => {
+                let winner = if first { names[0] } else { names[names.len() - 1] };
+                if bytes[..] == *FREED || path != winner { empty(time) } else { Thing::File { bytes, time } }
+            }
+            (Thing::Folder, _) => Thing::Folder,
+            _ => empty(LATE),
+        });
+    }
+    // What was in a folder that went is gone too.
+    let whole = |path: &Path| path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()).all(|folder| done.contains_key(folder));
+    done.iter().filter(|(path, _)| whole(path)).map(|(path, thing)| (path.clone(), thing.clone())).collect()
+}
+
+#[test]
+fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
+    let file = |text: &str| Thing::File { bytes: Arc::new(text.as_bytes().to_vec()), time: OLD };
+    let state: State = [("a", Thing::Folder), ("a/x", file("song")), ("b", Thing::Folder), ("b/x", Thing::SameFile("a/x".into())), ("c", Thing::SameFolder("a".into())), ("d", Thing::Scrap(true)), ("e", Thing::Scrap(false))]
+        .into_iter().map(|(path, thing)| (PathBuf::from(path), thing)).collect();
+    let list = |state: &State| state.iter().filter(|(_, thing)| **thing != Thing::Folder).map(|(path, thing)| format!("{} {}", path.display(), if let Thing::File { bytes, .. } = thing { bytes.len() } else { 99 })).collect::<Vec<_>>();
+    assert_eq!(list(&repaired(&state, true)), ["a/x 4", "b/x 0", "e 0"]);
+    assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0"]);
+}
+
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();
@@ -474,7 +540,9 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
                         *work.0.tries.entry(found.tries).or_default() += 1;
                         for (mut state, at) in found.next {
                             forget_scraps(&mut state);
-                            if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull { state, trail: format!("{trail} > {at}") }); }
+                            for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                                if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull { state, trail: format!("{trail} > {at}{how}") }); }
+                            }
                         }
                     }
                     work.1 -= 1;

@@ -693,7 +693,7 @@ unsafe extern "C" fn fsync(file: c_int) -> c_int {
 #[no_mangle]
 unsafe extern "C" fn write(file: c_int, bytes: *const c_void, count: usize) -> isize {
     // The record is small, and the exporter keeps room for it.
-    let kept = |path: &Path| path.iter().any(|part| part == ".previous" || part == ".rejected" || [".outgoing-", ".spare-"].iter().any(|start| part.to_string_lossy().starts_with(start))) && path.extension().is_none_or(|kind| kind != "json");
+    let kept = |path: &Path| path.iter().any(|part| part == ".previous" || part == ".rejected" || part == ".outgoing" || [".outgoing-", ".spare-"].iter().any(|start| part.to_string_lossy().starts_with(start))) && path.extension().is_none_or(|kind| kind != "json");
     let fits = ask(|stick| {
         let Some(room) = stick.room else { return true };
         let needs = weight(unsafe { std::slice::from_raw_parts(bytes.cast(), count) });

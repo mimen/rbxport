@@ -927,7 +927,10 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
         let moves = Self::moves(journal)?;
-        if retire { fork_keep::settle(root, journal, &steps(&entries, &moves), &moves, true)?; }
+        if retire {
+            fork_keep::begin(root, journal, files(&entries), &moves)?;
+            fork_keep::settle(root, journal, &steps(&entries, &moves), &moves, true)?;
+        }
         let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<bool> {
             check(from, RecoveryPoint::Before)?;
             check(to, RecoveryPoint::Before)?;
@@ -1123,6 +1126,7 @@ impl Publication {
         let mut images = Vec::new();
         let mut directories = std::collections::BTreeSet::new();
         let mut inspected = std::collections::BTreeSet::new();
+        let mut empty = std::collections::BTreeSet::new(); // fork: pulled sticks
         for path in paths {
             // macOS creates AppleDouble companions on removable filesystems.
             // They are metadata, not part of the exported library, and can
@@ -1131,7 +1135,7 @@ impl Publication {
                 continue;
             }
             let image = self.stage.path().join(path);
-            let image_present = image.try_exists()?;
+            let image_present = fork_keep::look(&image, path, &mut empty)?.is_some(); // fork: pulled sticks
             let present = image_present || moves.contains_key(path);
             if image_present {
                 images.push(path.clone());
@@ -1141,7 +1145,7 @@ impl Publication {
                 self.check_absent(path)?;
                 false
             } else {
-                target.try_exists()? && std::fs::metadata(&target)?.is_file()
+                fork_keep::look(&target, path, &mut empty)? == Some(true) // fork: pulled sticks
             };
             entries.push(PublicationEntry {
                 path: path.clone(),
@@ -1189,7 +1193,7 @@ impl Publication {
         }
         write(
             &self.stage.path().join("publication.json"),
-            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?)?, // fork: pulled sticks
+            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
         )?;
         let checked = std::time::Instant::now();
         check()?;
@@ -1317,11 +1321,13 @@ impl Publication {
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
-        fork_keep::settle_record(root, &journal, entries.iter().map(|entry| entry.path.as_path()))?;
+        let moves = Self::moves(&journal)?; // fork: pulled sticks
+        fork_keep::begin(root, &journal, files(&entries), &moves)?;
+        fork_keep::settle_record(root, &journal, files(&entries))?;
         create_dir_all(keep).map_err(at("create the folder", keep))?;
         write(&keep.join("publication.json"), &bytes)?;
         let since = published_at(&journal)?;
-        let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
+        let digests = fork_keep::Digests::of(&journal)?; // fork: pulled sticks
         let changed: Vec<bool> = entries
             .iter()
             .map(|entry| Ok(written_since(&root.join(&entry.path), since)? && !digests.ours(root, &journal, &entry.path, entry.present)?))
@@ -1425,7 +1431,9 @@ impl Publication {
             )));
         }
         if mode == FinishMode::Replay {
-            fork_keep::settle_record(root, journal, entries.iter().map(|entry| entry.path.as_path()))?;
+            // fork: pulled sticks
+            fork_keep::begin(root, journal, files(&entries), &moves)?;
+            fork_keep::settle_record(root, journal, files(&entries))?;
             check_external_changes(root, journal, &entries)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             if Self::half_done(root, journal, &entries, &moves)? {
@@ -1648,6 +1656,11 @@ impl Publication {
         fork_keep::discard(root, &discarded);
         Ok(())
     }
+}
+
+/// fork: pulled sticks. The files of a publication, without macOS's own.
+fn files(entries: &[PublicationEntry]) -> impl Iterator<Item = &Path> {
+    entries.iter().map(|entry| entry.path.as_path()).filter(|path| !is_appledouble(path))
 }
 
 /// fork: pulled sticks. What settling a journal needs to know of its entries.
