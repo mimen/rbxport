@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::durable::{nfc_path, plain_sync, same_file_contents, unsupported};
-use crate::fork_fast::{is_catalog_or_record, is_manifest};
+use crate::durable::{at, flush, nfc_path, plain_sync, rename, same_file_contents, sync_dir, unsupported};
+use crate::fork_fast::{is_catalog_or_record, is_manifest, left};
 
 /// Copies `from` to `to` whole, with its time, under a temporary name first,
 /// so a `to` that exists is complete. `false` when the stick has no room, and
@@ -44,9 +44,197 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     })();
     match kept {
         Ok(()) => Ok(true),
-        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge) => Ok(false),
+        Err(e) if no_room(&e) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Files on their way out of the journal, by the path they go to. Each has a
+/// second copy elsewhere in the journal until it has arrived.
+pub(crate) const OUTGOING: &str = ".outgoing";
+
+/// Puts what `fill` writes at `path`, by way of the journal. A stick pulled
+/// here can keep the file under both names or neither, which [`settle_outgoing`]
+/// undoes, and no unfinished file is ever left beside the library.
+fn put_with(root: &Path, journal: &Path, path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let (out, target) = (journal.join(OUTGOING).join(path), root.join(path));
+    let (from, to) = (out.parent().unwrap_or(journal), target.parent().unwrap_or(root));
+    std::fs::create_dir_all(from)?;
+    let mut file = std::fs::File::create(&out)?;
+    if let Err(error) = fill(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(&out);
+        return Err(error);
+    }
+    flush(&file)?;
+    drop(file);
+    if let Some(folder) = path.parent() { make_folders(root, journal, folder)?; }
+    rename(&out, &target)?;
+    left(Some(from))?;
+    sync_dir(to)
+}
+
+/// Puts the finished record in place. Its sealed copy stays in the journal.
+pub(crate) fn put(root: &Path, journal: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    put_with(root, journal, path, |file| file.write_all(bytes))
+}
+
+/// Puts a copy of `from`, which is in the journal and stays there, at `path`.
+/// `false` when the stick has no room for one.
+pub(crate) fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::Result<bool> {
+    let done = put_with(root, journal, path, |file| {
+        let mut source = std::fs::File::open(from)?;
+        std::io::copy(&mut source, file)?;
+        file.set_modified(source.metadata()?.modified()?)
+    });
+    match done {
+        Ok(()) => Ok(true),
+        Err(e) if no_room(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn no_room(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge)
+}
+
+/// Removes both names of each file a pull left on its way out of the journal.
+/// Neither can be kept: they share one place, and the journal has another copy.
+pub(crate) fn settle_outgoing<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
+    if !journal.join(OUTGOING).try_exists()? { return Ok(()); }
+    for path in paths {
+        let (out, target) = (journal.join(OUTGOING).join(path), root.join(path));
+        if doubled(&out, &target)? {
+            std::fs::remove_file(&target)?;
+            std::fs::remove_file(&out)?;
+            left(target.parent())?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts a sealed record back that a pull took off the stick. It is written
+/// after every other step, so [`lost`] would not look at it.
+pub(crate) fn settle_record<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path> + Clone) -> std::io::Result<()> {
+    settle_outgoing(root, journal, paths.clone())?;
+    for path in paths.filter(|path| is_manifest(path)) {
+        let sealed = journal.join(".sealed").join(path);
+        if readable(&sealed)? && !root.join(path).try_exists()? {
+            put(root, journal, path, &std::fs::read(&sealed)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn digest(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3));
+    Ok(format!("{}:{hash:016x}", bytes.len()))
+}
+
+/// Adds to the publication record what each staged library reads as.
+pub(crate) fn with_digests(stage: &Path, record: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut entries: Vec<serde_json::Value> = serde_json::from_slice(record)?;
+    for entry in &mut entries {
+        let Some(path) = entry["path"].as_str().map(PathBuf::from) else { continue };
+        if is_catalog_or_record(&path) && stage.join(&path).is_file() {
+            entry["digest"] = digest(&stage.join(&path))?.into();
+        }
+    }
+    Ok(serde_json::to_vec(&entries)?)
+}
+
+/// What the libraries of a publication read as, by path.
+///
+/// macOS 15 can give the files of a sync a later time some seconds after it.
+/// By time alone they then look like another program's.
+pub(crate) struct Digests(std::collections::BTreeMap<PathBuf, String>);
+
+impl Digests {
+    pub(crate) fn of(journal: &Path) -> std::io::Result<Self> {
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
+        Ok(Self(entries.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["digest"].as_str()?.to_owned()))).collect()))
+    }
+
+    /// Whether the file at `path`, though its time is late, is this
+    /// publication's own, or one that finishing it leaves as it is.
+    pub(crate) fn ours(&self, root: &Path, journal: &Path, path: &Path, present: bool) -> std::io::Result<bool> {
+        if !present || journal.join(path).try_exists()? { return Ok(false); }
+        if !is_catalog_or_record(path) { return Ok(true); }
+        Ok(self.0.get(path).is_some_and(|known| digest(&root.join(path)).is_ok_and(|now| now == *known)))
+    }
+}
+
+/// Whether `path` is there to be read. A scrap is not.
+pub(crate) fn readable(path: &Path) -> std::io::Result<bool> {
+    match path.try_exists() {
+        Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(false),
+        other => other,
+    }
+}
+
+/// The file whose lock guards the stick, or a second one when a pull left the first as a scrap.
+pub(crate) fn lock_file(root: &Path) -> PathBuf {
+    let file = root.join(".rbxport-write.lock");
+    if refused(&file) { root.join(".rbxport-write-2.lock") } else { file }
+}
+
+/// Gives a file the time it is now, on the stick for certain.
+pub(crate) fn touch(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::options().write(true).open(path)?;
+    file.set_modified(std::time::SystemTime::now())?;
+    flush(&file)
+}
+
+/// A song under its old and its new name at once gets its old name back, as
+/// a new copy: removing either name would free the place both point at.
+/// Without room for a copy both names go, and the song counts as lost.
+pub(crate) fn settle_moves(root: &Path, journal: &Path, moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
+    for (to, from) in moves {
+        let (old, new, out) = (root.join(from), root.join(to), journal.join(OUTGOING).join(from));
+        let (old_there, new_there) = (old.try_exists()?, new.try_exists()?);
+        if old_there && doubled(&out, &old)? {
+            // Stopped below, at the last step. The copy is not whole on its own any more either way.
+            let spare = out.with_extension("spare");
+            if copy(&old, &spare)? { swap(&[&old, &out], &spare, &old)?; }
+        } else if !old_there && !new_there && readable(&out)? {
+            swap(&[], &out, &old)?;
+        } else if old_there && new_there && doubled(&old, &new)? {
+            let copied = copy(&old, &out)?;
+            if copied { swap(&[&old, &new], &out, &old)?; } else { undouble(root, &old, &new)?; }
+        }
+    }
+    Ok(())
+}
+
+/// Removes `names`, then gives the file at `from` the name `to`.
+fn swap(names: &[&Path], from: &Path, to: &Path) -> std::io::Result<()> {
+    for name in names {
+        std::fs::remove_file(name)?;
+        left(name.parent())?;
+    }
+    rename(from, to)?;
+    left(from.parent())?;
+    sync_dir(to.parent().unwrap_or(Path::new(".")))
+}
+
+/// Before the new image takes a name over, the previous file must not share
+/// its place with the one there: the image would free it. A copy looks the
+/// same as a second name, so both are taken for one. The image is in the
+/// journal, so a stick pulled in here goes forward.
+pub(crate) fn part_previous(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<()> {
+    for step in steps.iter().filter(|step| step.present && step.from.is_none() && step.had_target == Some(true)) {
+        let (target, previous) = (root.join(step.path), journal.join(".previous").join(step.path));
+        if journal.join(step.path).try_exists()? && doubled(&target, &previous)? {
+            let (bytes, time) = (std::fs::read(&target)?, target.metadata()?.modified()?);
+            std::fs::remove_file(&target).map_err(at("replace", step.path))?;
+            std::fs::remove_file(&previous)?;
+            left(target.parent())?;
+            crate::fork_fast::write_plain(&previous, &bytes)?;
+            std::fs::File::options().write(true).open(&previous)?.set_modified(time)?;
+        }
+    }
+    Ok(())
 }
 
 /// A name in `root` nothing has yet. The finished journal is renamed to it,
@@ -55,7 +243,7 @@ pub(crate) fn free_name(root: &Path, prefix: &str) -> PathBuf {
     let mut number = u64::from(std::process::id());
     loop {
         let name = root.join(format!("{prefix}{number}"));
-        if name.symlink_metadata().is_err() {
+        if name.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
             return name;
         }
         number += 1;
@@ -102,16 +290,99 @@ fn clear(folder: &Path, is_scrap: &dyn Fn(&Path) -> bool) -> bool {
 /// The highest folder above `path` that the stick does not have yet, when all
 /// that is staged in it is new. It can then move into place whole. A folder
 /// made on the stick is written in two parts, its name first, and one pulled
-/// in between could not be read, nor could anything be put in it later.
-pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &BTreeSet<&Path>) -> std::io::Result<Option<PathBuf>> {
-    let mut highest = None;
+/// in between could not be read, nor could anything be put in it later. On a
+/// blank stick that is `PIONEER` with the libraries in it, once the songs are there.
+pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &Arrivals<'_>) -> std::io::Result<Option<PathBuf>> {
+    let mut missing = Vec::new();
     for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
         if root.join(folder).try_exists()? {
             break;
         }
-        highest = Some(folder);
+        missing.push(folder);
     }
-    let Some(folder) = highest else { return Ok(None) };
+    for folder in missing.into_iter().rev() {
+        if all_new(journal, folder, &arrivals.new)? && (!arrivals.has_library(folder) || arrivals.only_left(journal, folder)?) {
+            return Ok(Some(folder.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+/// What a publication brings, and which of it the stick did not have.
+pub(crate) struct Arrivals<'a> {
+    all: Vec<&'a Path>,
+    new: BTreeSet<&'a Path>,
+}
+
+impl<'a> Arrivals<'a> {
+    pub(crate) fn new(entries: impl Iterator<Item = (&'a Path, bool)>) -> Self {
+        let (mut all, mut new) = (Vec::new(), BTreeSet::new());
+        for (path, is_new) in entries {
+            all.push(path);
+            if is_new { new.insert(path); }
+        }
+        Self { all, new }
+    }
+
+    pub(crate) fn has_library(&self, folder: &Path) -> bool {
+        self.all.iter().any(|path| path.starts_with(folder) && is_catalog_or_record(path))
+    }
+
+    /// Whether nothing outside `folder` is still to come: a library may only follow what it lists.
+    fn only_left(&self, journal: &Path, folder: &Path) -> std::io::Result<bool> {
+        for path in &self.all {
+            if !path.starts_with(folder) && !is_manifest(path) && (!self.new.contains(path) || journal.join(path).try_exists()?) { return Ok(false); }
+        }
+        Ok(true)
+    }
+}
+
+/// Makes the folder `path` in `root` with those above it. Each is made in the
+/// journal and moved into place, so a half-made one is never on the stick.
+pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
+    let mut missing: Vec<&Path> = path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).collect();
+    while let Some(dir) = missing.pop() {
+        let made = free_name(journal, ".folder-");
+        std::fs::create_dir(&made)?;
+        left(Some(&made))?;
+        left(Some(journal))?;
+        let to = root.join(dir);
+        rename(&made, &to)?;
+        left(Some(journal))?;
+        left(to.parent())?;
+    }
+    Ok(())
+}
+
+fn lost_note(journal: &Path, path: &Path) -> PathBuf {
+    let hash = path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    journal.join(format!(".lost-{hash:016x}"))
+}
+
+/// Notes that a pull lost the previous file of `path`, before the new one takes its name.
+pub(crate) fn note_lost(journal: &Path, path: &Path) -> std::io::Result<()> {
+    crate::fork_fast::write_plain(&lost_note(journal, path), path.to_string_lossy().as_bytes())
+}
+
+pub(crate) fn was_lost(journal: &Path, path: &Path) -> std::io::Result<bool> {
+    readable(&lost_note(journal, path))
+}
+
+/// For a stick with no room for a copy: a file under its name and in the
+/// journal at once is read, both names go, and it is written again.
+/// `false` when the two are not one file.
+pub(crate) fn part_and_put(root: &Path, journal: &Path, old: &Path, path: &Path) -> std::io::Result<bool> {
+    let target = root.join(path);
+    if !doubled(&target, old)? { return Ok(false); }
+    let (bytes, time) = (std::fs::read(old)?, old.metadata()?.modified()?);
+    std::fs::remove_file(&target)?;
+    std::fs::remove_file(old)?;
+    left(target.parent())?;
+    put_with(root, journal, path, |file| { file.write_all(&bytes)?; file.set_modified(time) })?;
+    Ok(true)
+}
+
+fn all_new(journal: &Path, folder: &Path, arrivals: &BTreeSet<&Path>) -> std::io::Result<bool> {
     let mut inside = vec![folder.to_path_buf()];
     while let Some(dir) = inside.pop() {
         for entry in std::fs::read_dir(journal.join(&dir))? {
@@ -120,11 +391,11 @@ pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &BT
             if entry.file_type()?.is_dir() {
                 inside.push(path);
             } else if !arrivals.contains(path.as_path()) {
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
-    Ok(Some(folder.to_path_buf()))
+    Ok(true)
 }
 
 /// Whether two names stand for one file: a rename the stick kept only the
@@ -185,7 +456,7 @@ impl Step<'_> {
 
     fn begun(&self, root: &Path, journal: &Path) -> std::io::Result<bool> {
         if let Some(from) = self.from {
-            return Ok(root.join(self.path).try_exists()? && !root.join(from).try_exists()?);
+            return Ok(!root.join(from).try_exists()?);
         }
         if self.present {
             return Ok(!journal.join(self.path).try_exists()?);
@@ -195,13 +466,16 @@ impl Step<'_> {
 
     /// The new image has left the journal, and its name is missing or still has the previous file.
     fn halfway(&self, root: &Path, journal: &Path) -> std::io::Result<bool> {
-        if !self.present || self.from.is_some() || !self.begun(root, journal)? {
+        if let Some(from) = self.from {
+            return Ok(!root.join(self.path).try_exists()? && !root.join(from).try_exists()?);
+        }
+        if !self.present || !self.begun(root, journal)? {
             return Ok(false);
         }
         let (target, previous) = (root.join(self.path), journal.join(".previous").join(self.path));
         if !target.try_exists()? {
-            // The record is the one file set aside by a rename. A lost database stops here, as upstream has it.
-            return Ok(self.had_target == Some(false) || is_manifest(self.path) && previous.try_exists()?);
+            // A journal from before `had_target` stops here, as upstream has it.
+            return Ok(self.had_target == Some(false) || self.had_target == Some(true) && previous.try_exists()?);
         }
         Ok(self.had_target == Some(true) && previous.try_exists()? && same_file_contents(&target, &previous)?)
     }
@@ -241,6 +515,13 @@ pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::
     }
     Ok(false)
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::unwrap_used)]
+mod pulls;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::unwrap_used)]
+mod stick;
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]

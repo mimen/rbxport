@@ -903,9 +903,9 @@ impl Publication {
         self.check_root()?;
         validate_paths(&[path.to_path_buf()])?;
         let receipt = self.journal.join(".sealed").join(path);
-        // fork: fast-write. Receipt uses plain fsync; the following durable::write issues the drive barrier.
+        // fork: fast-write. Receipt uses plain fsync; `put` issues the drive barrier.
         fork_fast::write_plain(&receipt, bytes)?;
-        write(&self.root.join(path), bytes)
+        fork_keep::put(&self.root, &self.journal, path, bytes)
     }
 
     fn rollback_at(root: &Path, journal: &Path) -> std::io::Result<()> {
@@ -926,13 +926,15 @@ impl Publication {
         // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
         let moves = Self::moves(journal)?;
         if retire {
+            fork_keep::settle_outgoing(root, journal, entries.iter().map(|entry| entry.path.as_path()))?;
+            fork_keep::settle_moves(root, journal, &moves)?;
             for entry in entries.iter().filter(|entry| entry.present && !moves.contains_key(&entry.path) && !is_appledouble(&entry.path)) {
                 // Without the previous file nothing was replaced yet, and what is there is the only copy.
                 if entry.had_target != Some(false) && !journal.join(".previous").join(&entry.path).try_exists()? { continue; }
                 fork_keep::undouble(root, &journal.join(&entry.path), &root.join(&entry.path))?;
             }
         }
-        let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<()> {
+        let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<bool> {
             check(from, RecoveryPoint::Before)?;
             check(to, RecoveryPoint::Before)?;
             let source = root.join(from);
@@ -943,13 +945,16 @@ impl Publication {
                 sync_dir(source.parent().unwrap_or(root))?;
                 if !retire { sync_dir(moved.parent().unwrap_or(root))?; }
                 check(from, RecoveryPoint::After)?;
+            } else if retire && !moved.try_exists()? && !source.try_exists()? {
+                return Ok(false); // fork: pulled sticks. The stick kept neither name.
             } else if moved.try_exists()? && source.try_exists()? {
                 return Err(std::io::Error::other("Relocated audio changed during rollback; recovery data retained"));
             }
-            Ok(())
+            Ok(true)
         };
+        let mut gone = Vec::new();
         for (to, from) in moves.iter().filter(|(to, _)| !entries.iter().any(|entry| publish_as(journal, entry) == **to)) {
-            move_back(to, from, check)?;
+            if !move_back(to, from, check)? { gone.push(from.display().to_string()); }
         }
         for entry in entries.iter().rev() {
             if !root_unchanged(root, &root_handle)? {
@@ -957,7 +962,7 @@ impl Publication {
             }
             let path = publish_as(journal, entry);
             if let Some(from) = moves.get(&path) {
-                move_back(&path, from, check)?;
+                if !move_back(&path, from, check)? { gone.push(from.display().to_string()); }
                 continue;
             }
             check(&path, RecoveryPoint::Before)?;
@@ -966,13 +971,15 @@ impl Publication {
             let target = root.join(&path);
             let rejected = journal.join(".rejected").join(&path);
             if old.try_exists()? {
+                // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps them.
+                if retire && (fork_keep::put_copy(root, journal, &old, &path)? || fork_keep::part_and_put(root, journal, &old, &path)?) {
+                    check(&path, RecoveryPoint::After)?;
+                    continue;
+                }
                 if target.try_exists()? && !rejected.try_exists()? {
-                    // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps them.
-                    if !retire || !fork_keep::copy(&target, &rejected)? {
-                        if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
-                        rename(&target, &rejected)?;
-                        sync_dir(target.parent().unwrap_or(root))?;
-                    }
+                    if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
+                    rename(&target, &rejected)?;
+                    sync_dir(target.parent().unwrap_or(root))?;
                     if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
                     check(&path, RecoveryPoint::After)?;
                 }
@@ -988,10 +995,14 @@ impl Publication {
                 if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
                 check(&path, RecoveryPoint::After)?;
             } else if entry.had_target == Some(true) && !target.try_exists()? {
+                // fork: pulled sticks. The stick kept neither name, so there is nothing to wait for. The next sync writes the file again.
+                if retire { gone.push(path.display().to_string()); continue; }
                 return Err(std::io::Error::other(format!("Previous generation is unavailable for {}; recovery data retained", path.display())));
             }
         }
-        if retire { Self::retire(root, journal) } else { Ok(()) }
+        gone.extend(entries.iter().filter(|entry| retire && fork_keep::was_lost(journal, &entry.path).unwrap_or(false)).map(|entry| entry.path.display().to_string()));
+        if retire { Self::retire(root, journal)?; }
+        if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(format!("The previous library is back, without {}. Sync again to write what is missing", gone.join(", ")))) }
     }
     /// An explicit device edit bound to an already selected existing volume.
     /// Unlike export startup, it must not recover or discard prior export state.
@@ -1156,7 +1167,7 @@ impl Publication {
         }
         // fork: pulled sticks. The folders for the previous files and the sealed record are made, and flushed below, before anything changes.
         let kept = entries.iter().filter(|entry| entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| (".previous", &entry.path));
-        let sealed = entries.iter().filter(|entry| fork_fast::is_manifest(&entry.path)).map(|entry| (".sealed", &entry.path));
+        let sealed = entries.iter().filter(|entry| fork_fast::is_manifest(&entry.path)).flat_map(|entry| [(".sealed", &entry.path), (fork_keep::OUTGOING, &entry.path)]);
         for (under, path) in kept.chain(sealed) {
             let kept = Path::new(under).join(path.parent().unwrap_or(Path::new("")));
             std::fs::create_dir_all(self.stage.path().join(&kept)).map_err(at("create the folder", &kept))?;
@@ -1186,9 +1197,12 @@ impl Publication {
         }
         write(
             &self.stage.path().join("publication.json"),
-            &serde_json::to_vec(&entries).map_err(std::io::Error::from)?,
+            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?)?, // fork: pulled sticks
         )?;
+        let checked = std::time::Instant::now();
         check()?;
+        // fork: pulled sticks. The check may fold a database's log in. Recovery must not take that for another writer.
+        if checked.elapsed() > Duration::from_secs(1) { fork_keep::touch(&self.stage.path().join("publication.json"))?; }
         self.check_root()?;
         // The barriers and input check take time. Recheck reserved absences
         // just before the journal becomes visible to recovery.
@@ -1309,12 +1323,14 @@ impl Publication {
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
+        fork_keep::settle_record(root, &journal, entries.iter().map(|entry| entry.path.as_path()))?;
         create_dir_all(keep).map_err(at("create the folder", keep))?;
         write(&keep.join("publication.json"), &bytes)?;
         let since = published_at(&journal)?;
+        let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
         let changed: Vec<bool> = entries
             .iter()
-            .map(|entry| written_since(&root.join(&entry.path), since))
+            .map(|entry| Ok(written_since(&root.join(&entry.path), since)? && !digests.ours(root, &journal, &entry.path, entry.present)?))
             .collect::<std::io::Result<_>>()?;
         let base_of = |entry: &PublicationEntry| sqlite_companion_of(&entry.path).and_then(|base| entries.iter().position(|e| e.path == base));
         let published = |entry: &PublicationEntry| !journal.join(&entry.path).try_exists().unwrap_or(true);
@@ -1383,6 +1399,16 @@ impl Publication {
                 recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
                 let target = root.join(&entry.path);
                 let previous = journal.join(".previous").join(&entry.path);
+                if let Some(from) = moves.get(&entry.path) {
+                    // fork: pulled sticks. A renamed song goes back in its turn, as in a rollback.
+                    if target.try_exists()? && !root.join(from).try_exists()? {
+                        if let Some(parent) = from.parent() { fork_keep::make_folders(root, &journal, parent)?; }
+                        rename(&target, &root.join(from))?;
+                        fork_fast::left(target.parent())?;
+                        sync_dir(root.join(from).parent().unwrap_or(root))?;
+                    }
+                    continue;
+                }
                 if previous.try_exists()? {
                     if let Some(parent) = target.parent() {
                         create_dir_all(parent)?;
@@ -1433,15 +1459,18 @@ impl Publication {
             )));
         }
         if mode == FinishMode::Replay {
+            fork_keep::settle_record(root, journal, entries.iter().map(|entry| entry.path.as_path()))?;
             check_external_changes(root, journal, &entries)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
                 .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
             fork_keep::finish_removals(root, journal, &steps)?;
+            fork_keep::settle_moves(root, journal, &moves)?;
             if fork_keep::lost(root, journal, &steps)? {
                 write(&journal.join(".rollback"), b"1")?;
                 return Self::rollback_at(root, journal);
             }
+            fork_keep::part_previous(root, journal, &steps)?;
         }
         let root_handle = same_file::Handle::from_path(root)?;
         // The previous generation stays inside the journal until every new
@@ -1450,9 +1479,8 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
-        let arrivals: std::collections::BTreeSet<&Path> = entries.iter()
-            .filter(|entry| entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path) && !fork_fast::is_catalog_or_record(&entry.path))
-            .map(|entry| entry.path.as_path()).collect();
+        let arrivals = fork_keep::Arrivals::new(entries.iter().filter(|entry| !is_appledouble(&entry.path))
+            .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))));
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
@@ -1469,7 +1497,7 @@ impl Publication {
             if let Some(from) = moves.get(&entry.path) {
                 let source = root.join(from);
                 if source.try_exists()? && !target.try_exists()? {
-                    if let Some(parent) = target.parent() { create_dir_all(parent)?; }
+                    if let Some(parent) = entry.path.parent() { fork_keep::make_folders(root, journal, parent)?; } // fork: pulled sticks
                     rename(&source, &target)?;
                     sync_dir(source.parent().unwrap_or(root))?;
                     sync_dir(target.parent().unwrap_or(root))?;
@@ -1494,7 +1522,8 @@ impl Publication {
             }
             if entry.present {
                 if image.try_exists()? {
-                    if entry.had_target == Some(true)
+                    // fork: pulled sticks. When the stick lost the previous file on its way out, the new one is still here.
+                    if mode != FinishMode::Replay && entry.had_target == Some(true)
                         && !target.try_exists()?
                         && !previous.try_exists()?
                     {
@@ -1502,6 +1531,9 @@ impl Publication {
                             "Publication target vanished at {}; recovery data was retained",
                             entry.path.display()
                         )));
+                    }
+                    if entry.had_target == Some(true) && !target.try_exists()? && !previous.try_exists()? {
+                        fork_keep::note_lost(journal, &entry.path)?;
                     }
                     let target_exists = if entry.had_target == Some(false) {
                         path_entry_exists(&target)?
@@ -1535,37 +1567,41 @@ impl Publication {
                                 create_dir_all(parent)?;
                             }
                             rename(&target, &previous).map_err(at("set aside the previous", &target))?;
+                            fork_fast::left(previous.parent())?; // fork: pulled sticks. It arrived before its old name is off for certain.
                             sync_dir(target.parent().unwrap_or(root))?;
                         }
                     }
                     if batchable {
                         if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &arrivals)? {
                             // fork: pulled sticks. With all that is staged in it, so no half-made folder is ever on the stick.
+                            if let Some(above) = folder.parent() { fork_keep::make_folders(root, journal, above)?; }
+                            if arrivals.has_library(&folder) { batch.flush()?; }
                             rename(&journal.join(&folder), &root.join(&folder)).map_err(at("publish", &target))?;
                             batch.moved(journal.join(&folder).parent().unwrap_or(journal), root.join(&folder).parent().unwrap_or(root))?;
                             return Ok(());
                         }
-                        if let Some(parent) = target.parent() {
-                            batch.create_dir_all(parent).map_err(at("create the folder", parent))?;
+                        if let Some(parent) = entry.path.parent() {
+                            fork_keep::make_folders(root, journal, parent).map_err(at("create the folder", parent))?;
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
                         batch.moved(image.parent().unwrap_or(journal), target.parent().unwrap_or(root))?;
                     } else {
-                        if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &std::iter::once(entry.path.as_path()).collect())? {
-                            // fork: pulled sticks. The record's folder, on a stick's first sync.
+                        if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &arrivals)? {
+                            // fork: pulled sticks. The libraries' folder and the record's, on a stick's first sync.
+                            if let Some(above) = folder.parent() { fork_keep::make_folders(root, journal, above)?; }
                             rename(&journal.join(&folder), &root.join(&folder)).map_err(at("publish", &target))?;
                             fork_fast::left(journal.join(&folder).parent())?;
                             return sync_dir(root.join(&folder).parent().unwrap_or(root));
                         }
-                        if let Some(parent) = target.parent() {
-                            create_dir_all(parent).map_err(at("create the folder", parent))?;
+                        if let Some(parent) = entry.path.parent() {
+                            fork_keep::make_folders(root, journal, parent).map_err(at("create the folder", parent))?;
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
                         fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
                 } else if !target.try_exists()?
-                    || (entry.had_target == Some(true) && !previous.try_exists()?)
+                    || (entry.had_target == Some(true) && !previous.try_exists()? && !fork_keep::was_lost(journal, &entry.path)?)
                 {
                     // A lost new image must never silently become a deletion.
                     // Mark this journal before restoring the old file, so a
@@ -1607,6 +1643,7 @@ impl Publication {
                         create_dir_all(parent)?;
                     }
                     rename(&target, &previous).map_err(at("remove", &target))?;
+                    fork_fast::left(previous.parent())?; // fork: pulled sticks
                     sync_dir(target.parent().unwrap_or(root))?;
                 }
             }
@@ -1763,18 +1800,19 @@ fn check_external_changes(
     entries: &[PublicationEntry],
 ) -> std::io::Result<()> {
     let since = published_at(journal)?;
+    let digests = fork_keep::Digests::of(journal)?; // fork: pulled sticks
     for entry in entries {
         if is_appledouble(&entry.path) {
             continue;
         }
         let target = root.join(&entry.path);
-        if !written_since(&target, since)? {
+        if !written_since(&target, since)? || digests.ours(root, journal, &entry.path, entry.present)? {
             continue;
         }
         let image = journal.join(&entry.path);
         let sealed = journal.join(".sealed").join(&entry.path);
         let previous = journal.join(".previous").join(&entry.path);
-        let expected = if sealed.try_exists()? {
+        let expected = if fork_keep::readable(&sealed)? {
             Some(sealed.as_path())
         } else if entry.present && image.try_exists()? {
             Some(image.as_path())
@@ -1858,7 +1896,7 @@ pub fn read_lock(root: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join(".rbxport-write.lock"))?;
+        .open(fork_keep::lock_file(root))?;
     fs2::FileExt::lock_shared(&file)?;
     Ok(file)
 }
@@ -1876,7 +1914,7 @@ pub fn read_lock_bound(root: &Path, volume: &VolumeIdentity) -> std::io::Result<
 
 /// Read-only lease against our writer. Discovery never creates a lock file.
 pub fn read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let file = match std::fs::File::open(root.join(".rbxport-write.lock")) {
+    let file = match std::fs::File::open(fork_keep::lock_file(root)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -1889,7 +1927,7 @@ pub fn read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
 /// `ErrorKind::WouldBlock` when a writer holds the device, as an export does
 /// from its start to its end (which can be over an hour with conversion).
 pub fn try_read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let file = match std::fs::File::open(root.join(".rbxport-write.lock")) {
+    let file = match std::fs::File::open(fork_keep::lock_file(root)) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -1919,7 +1957,7 @@ fn lock(root: &Path) -> std::io::Result<std::fs::File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".rbxport-write.lock"))
+        .open(fork_keep::lock_file(root))
         .map_err(at("open the write lock on", root))?;
     fs2::FileExt::lock_exclusive(&file).map_err(at("lock", root))?;
     Ok(file)
