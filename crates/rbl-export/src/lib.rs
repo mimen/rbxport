@@ -1519,7 +1519,9 @@ fn render_export_analysis(
     converted: bool,
     extension: &str,
     bytes: &[u8],
+    stick_audio: Option<&Path>, // fork: remote-usb. Use existing stick audio for seek tables so C16 fetches 0 audio bytes.
 ) -> std::io::Result<Vec<u8>> {
+    let index_audio = stick_audio.filter(|p| p.is_file()).unwrap_or(&track.source_path);
     let mut parsed = rbl_anlz::parse(bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     let path_bytes = rbl_anlz::AnlzBuilder::new().path(audio_path).finish();
     let path = rbl_anlz::parse(&path_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1549,8 +1551,8 @@ fn render_export_analysis(
     // source.
     if extension.eq_ignore_ascii_case("DAT") && !converted {
         if let Some(at) = parsed.sections.iter().position(rbl_anlz::pvbr::is_empty_table) {
-            if track.source_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3")) { fork_sources::ready(&track.source_path)?; } // fork: remote-usb
-            if let Some(table) = rbl_anlz::pvbr::from_path(&track.source_path) {
+            if index_audio.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3")) { fork_sources::ready(index_audio)?; } // fork: remote-usb
+            if let Some(table) = rbl_anlz::pvbr::from_path(index_audio) {
                 parsed.sections[at] = table;
             }
         }
@@ -1583,8 +1585,8 @@ fn render_export_analysis(
         if !flac {
             parsed.sections.retain(|s| s.tag != pvb2);
         } else if parsed.section(b"PVB2").is_none() {
-            fork_sources::ready(&track.source_path)?; // fork: remote-usb
-            if let Some(seek) = flac_seek::section(&track.source_path).ok().flatten() {
+            fork_sources::ready(index_audio)?; // fork: remote-usb
+            if let Some(seek) = flac_seek::section(index_audio).ok().flatten() {
                 parsed.sections.push(seek);
             }
         }
@@ -2445,12 +2447,17 @@ fn export_cancellable_inner(
                 // may stand in only when all readable, newly rendered source
                 // files match. Never mix incompatible revisions or use edits
                 // that cannot be tied to our published bytes.
-                let (files, reason) = match loaded {
+        let stick_audio = if conversion.is_none() {
+            if let Some(old) = moved { Some(under(destination, &old.audio)) }
+            else if unchanged || retained_audio || in_place || adopted { Some(audio_dest.clone()) }
+            else { None }
+        } else { None };
+        let (files, reason) = match loaded {
                     Ok(analysis) if partial && !missing => {
                         let matches = analysis.fallback_has_all_extensions(&kept)
                             && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
                                 if !matches { return Ok::<_, std::io::Error>(false); }
-                                let expected = render_export_analysis(track, &place.audio, conversion.is_some(), ext, bytes)?;
+                                let expected = render_export_analysis(track, &place.audio, conversion.is_some(), ext, bytes, stick_audio.as_deref())?;
                                 Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && old_bytes == &expected))
                             })?;
                         if matches { (kept, "analysis-kept") } else { (analysis.files, "analysis-partial") }
@@ -2487,9 +2494,14 @@ fn export_cancellable_inner(
                 }
             }
         }
+        let stick_audio = if conversion.is_none() {
+            if let Some(old) = moved { Some(under(destination, &old.audio)) }
+            else if unchanged || retained_audio || in_place || adopted { Some(audio_dest.clone()) }
+            else { None }
+        } else { None };
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
             Some(track.analysis.iter().map(|(extension, bytes)| {
-                render_export_analysis(track, &place.audio, conversion.is_some(), extension, bytes)
+                render_export_analysis(track, &place.audio, conversion.is_some(), extension, bytes, stick_audio.as_deref())
                     .map(|rendered| (extension.clone(), rendered))
             }).collect::<std::io::Result<Vec<_>>>()?)
         };
@@ -5119,7 +5131,7 @@ mod tests {
 
         let track = SourceTrack { source_path: audio.clone(), ..Default::default() };
         let table = |converted, dat: &[u8]| {
-            let rendered = render_export_analysis(&track, "/Contents/A/B/vbr.mp3", converted, "DAT", dat).unwrap();
+            let rendered = render_export_analysis(&track, "/Contents/A/B/vbr.mp3", converted, "DAT", dat, None).unwrap();
             rbl_anlz::parse(&rendered).unwrap().section(b"PVBR").cloned().unwrap()
         };
         let stale = rbl_anlz::AnlzBuilder::new().path("?/vbr.mp3").vbr_table_zero().beat_grid(&[]).finish();
@@ -5135,7 +5147,7 @@ mod tests {
         assert_eq!(table(false, &carried), vendor);
         // Audio that cannot be indexed keeps the zero table.
         let wav = SourceTrack { source_path: dir.path().join("track.wav"), ..Default::default() };
-        let rendered = render_export_analysis(&wav, "/Contents/A/B/track.wav", false, "DAT", &stale).unwrap();
+        let rendered = render_export_analysis(&wav, "/Contents/A/B/track.wav", false, "DAT", &stale, None).unwrap();
         assert!(rbl_anlz::pvbr::is_empty_table(rbl_anlz::parse(&rendered).unwrap().section(b"PVBR").unwrap()));
     }
 
