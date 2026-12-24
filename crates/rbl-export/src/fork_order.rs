@@ -70,6 +70,13 @@ pub(crate) fn old_names(destination: &Path, moves: &[(PathBuf, PathBuf)]) -> Vec
         .map(|(from, _)| from.clone()).collect()
 }
 
+/// What publication copied, less the songs that only changed their name: for
+/// the report they moved, as upstream counts them.
+pub(crate) fn still_moved(destination: &Path, kept_names: &[PathBuf], (count, bytes): (usize, u64)) -> (usize, u64) {
+    let kept: u64 = kept_names.iter().filter_map(|from| std::fs::metadata(destination.join(from)).ok()).map(|meta| meta.len()).sum();
+    (count.saturating_sub(kept_names.len()), bytes.saturating_sub(kept))
+}
+
 /// Folds a database's log into it, in one rename, just before the first change.
 /// The log leaves before the database is replaced, and what rekordbox or a
 /// player had only written there would be gone if the stick were pulled in

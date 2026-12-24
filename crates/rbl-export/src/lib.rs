@@ -3007,7 +3007,8 @@ fn export_cancellable_inner(
         obsolete.push((path.clone(), false));
         files.push(path.into());
     }
-    files.extend(fork_order::old_names(destination, &renamed_audio)); // fork: pulled sticks
+    let kept_names = fork_order::old_names(destination, &renamed_audio); // fork: pulled sticks
+    files.extend(kept_names.iter().cloned()); // fork: pulled sticks
     fork_order::sort(&mut files, destination, publication.stage(), &moved_audio.into_iter().collect()); // fork: pulled sticks
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {
@@ -3017,7 +3018,7 @@ fn export_cancellable_inner(
     });
     let (materialized, copied) = match prepared {
         Err(_) if cancelled() => return Err(ExportError::Cancelled),
-        result => result?,
+        result => fork_order::still_moved(destination, &kept_names, result?), // fork: pulled sticks
     };
     report.bytes_copied += copied;
     report.bytes_reused = report.bytes_reused.saturating_sub(copied);
@@ -5167,6 +5168,7 @@ mod tests {
         let recopy = publish();
         assert!(recopy.verified && !recopy.up_to_date);
         assert_eq!(recopy.bytes_copied, replacement.len() as u64);
+        let copied = root.join(Manifest::load(root).unwrap().tracks[0].audio.trim_start_matches('/')); // fork: a replaced song gets a new name
         assert_eq!(std::fs::read(copied).unwrap(), replacement);
         let mut replacement_fields = expected;
         replacement_fields[2] = 4;
