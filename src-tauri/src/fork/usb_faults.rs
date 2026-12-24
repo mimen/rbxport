@@ -318,3 +318,25 @@ async fn a_stick_swapped_since_it_was_ticked_is_not_written() {
     let same = world.press(ticked(rbl_devices::volume_id(world.stick.path()))).await;
     assert!(same.report.is_some(), "{:?}", same.error);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_that_cuts_every_answer_short_for_a_while_loses_no_song() {
+    let (began, cut) = (parking_lot::Mutex::new(None), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&cut);
+    let world = World::new(move |_, request| {
+        let mut began = began.lock();
+        if began.is_none() && wanted(request).is_none() { return None }
+        // From the first file on, four seconds in which only the headers of any answer get through.
+        if began.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(4) { return None }
+        count.fetch_add(1, Ordering::SeqCst);
+        let broken = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err::<Bytes, _>(std::io::Error::from_raw_os_error(libc::ECONNRESET))
+        });
+        Some(([("content-length", "1000")], Body::from_stream(broken)).into_response())
+    }).await;
+    let outcome = world.sync().await;
+    assert!(cut.load(Ordering::SeqCst) > 9, "every file asked for more than three times over");
+    assert!(said(&outcome).starts_with("skipped [], failed 0, warned []"), "{outcome:?}");
+    world.as_the_host_would(&outcome, "the network is back").await;
+}

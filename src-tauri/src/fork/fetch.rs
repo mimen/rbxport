@@ -148,10 +148,14 @@ impl Host {
         AppError::new(ErrorKind::NotFound, format!("The library's Mac ({}) answers, but “{title}” does not arrive. Check the disk it is on there, then sync again.", self.short()))
     }
 
-    /// Whether the host answers at all, for a request it is taking long over.
+    /// Whether a whole answer comes from the host, for a request it is taking
+    /// long over or broke off. Headers alone may come through a bad network.
     async fn alive(&self) -> bool {
         let Ok(request) = self.request(reqwest::Method::GET, "/version") else { return false };
-        request.timeout(CONNECT).send().await.is_ok()
+        match request.timeout(CONNECT).send().await {
+            Ok(response) => response.bytes().await.is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// Asks again through a dropped connection or a sleeping host until `PATIENCE` runs out.
@@ -577,8 +581,9 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(_)) | Err(_) if arriving => return Ok(Try::Dropped),
-                // It broke off where it did the last time: the host opened the file and could not read on.
-                Ok(Err(_)) => return Ok(Try::Unreadable),
+                // It broke off where it did the last time. With the network shown to be fine, that is
+                // the host unable to read on. Otherwise it is the network.
+                Ok(Err(_)) => return Ok(if unless_cancelled(&|| session.quit(), session.host.alive()).await? { Try::Unreadable } else { Try::Dropped }),
                 Err(_) => return Ok(Try::Silent),
             };
             arriving = true;
