@@ -49,6 +49,15 @@ impl Default for Waits {
 const AHEAD: usize = 4;
 /// What the cache may hold. The least recently used songs go first.
 const CACHE_LIMIT: u64 = 20 * 1_000_000_000;
+/// Kept free on this Mac beside it: the exporter builds the stick's libraries here.
+const SPARE: u64 = 1_000_000_000;
+/// A copy smaller than this is not worth fetching again to make room.
+const SMALL: u64 = 256 * 1024;
+
+/// The copies of every host's files.
+pub fn cache() -> PathBuf {
+    rbl_backup::state_dir().join("cache/fork-remote")
+}
 
 /// A host file the selection names, as it is on the host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +287,19 @@ impl Session {
         self.cancel.load(Ordering::Relaxed) || self.over.load(Ordering::Relaxed) || self.stop.lock().is_some()
     }
 
+    /// Waits, and says whether to stop instead of going on.
+    fn rest(&self, long: Duration) -> bool {
+        let since = Instant::now();
+        while since.elapsed() < long && !self.quit() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.quit()
+    }
+
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
     /// Why this session ended the sync, if it did rather than the user.
     pub fn stopped(&self) -> Option<Stop> {
         self.stop.lock().clone()
@@ -344,6 +366,7 @@ impl Drop for Hold {
             }
         }
         if held.is_empty() {
+            *TAKEN.lock() = Taken::default();
             FILES.lock().clear();
             rbl_export::fork_sources::clear();
         }
@@ -353,6 +376,54 @@ impl Drop for Hold {
 
 /// Local path to the host file it stands for.
 static FILES: LazyLock<Mutex<HashMap<PathBuf, HostFile>>> = LazyLock::new(Default::default);
+/// What the exporters running now have taken from here.
+#[derive(Default)]
+struct Taken {
+    /// What each reads at this moment, by its session.
+    now: HashMap<usize, PathBuf>,
+    /// In the order they were taken. One needed again comes again.
+    all: Vec<PathBuf>,
+    /// See `keep`.
+    kept: HashSet<PathBuf>,
+}
+static TAKEN: LazyLock<Mutex<Taken>> = LazyLock::new(Default::default);
+
+/// Takes copies away until `need` bytes and `SPARE` are free on the disk
+/// `local` is on: first those no sync running now asked for, the least
+/// recently used first, then those an exporter is done with. Says whether that
+/// was enough.
+fn make_room(local: &Path, need: u64) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(disk) = local.ancestors().find(|path| path.exists()) else { return true };
+    let wanted = need.saturating_add(SPARE);
+    let missing = || fs2::available_space(disk).map_or(0, |free| wanted.saturating_sub(free));
+    if missing() == 0 {
+        return true;
+    }
+    // All held throughout, so none is asked for or taken up meanwhile.
+    let (held, taken, files) = (HELD.0.lock(), TAKEN.lock(), FILES.lock());
+    let device = std::fs::metadata(disk).map_or(0, |meta| meta.dev());
+    let coming: HashSet<PathBuf> = files.iter().map(|(local, file)| partial(local, file)).collect();
+    let mut unused = copies(&cache());
+    unused.retain(|copy| copy.device == device && copy.size > 0 && !held.contains_key(&fold(&copy.path)) && !coming.contains(&copy.path));
+    for copy in unused {
+        if missing() == 0 {
+            return true;
+        }
+        let _ = std::fs::remove_file(&copy.path);
+    }
+    for path in &taken.all {
+        if missing() == 0 {
+            return true;
+        }
+        let Some(file) = files.get(path).filter(|_| !taken.kept.contains(path) && !taken.now.values().any(|now| now == path)) else { continue };
+        if fresh(path, file) && std::fs::metadata(path).is_ok_and(|meta| meta.dev() == device) {
+            let _ = placeholder(path, file);
+        }
+    }
+    missing() == 0
+}
+
 /// Local paths being downloaded now, so two sticks fetch each file once.
 static BUSY: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
 
@@ -431,6 +502,9 @@ fn placeholder(local: &Path, file: &HostFile) -> std::io::Result<()> {
 
 /// Registers `files` with the exporter, each at `local(path)`.
 pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -> PathBuf) -> Result<(), Stop> {
+    if let Some(file) = files.first() {
+        make_room(&local(&file.path), 0);
+    }
     let fetch: rbl_export::fork_sources::Fetch = Arc::new(|path| {
         SESSION.with_borrow(Clone::clone).map_or(Ok(()), |session| {
             get(&session, path, true).map_err(|stop| std::io::Error::new(std::io::ErrorKind::Interrupted, stop.into_error().message))
@@ -448,11 +522,25 @@ pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -
     Ok(())
 }
 
+/// Keeps these songs here, once they have come, until the sync is over. The exporter asks for
+/// them all, and only then opens each to see whether it is there, without asking again.
+pub fn keep(songs: &[PathBuf]) {
+    TAKEN.lock().kept.extend(songs.iter().cloned());
+}
+
 /// Makes `local` the host's file, downloading what is missing of it.
 /// `needed` is the exporter's own wait: it shows on the screen, and a file
 /// that cannot come ends the sync. One fetched ahead just is not here yet.
 fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
     let Some(file) = FILES.lock().get(local).cloned() else { return Ok(()) };
+    if needed {
+        // Said before looking, so it is not taken away between the look and the read.
+        let mut taken = TAKEN.lock();
+        taken.now.insert(session.id(), local.to_path_buf());
+        if file.size >= SMALL && !taken.all.iter().any(|path| path == local) {
+            taken.all.push(local.to_path_buf());
+        }
+    }
     if fresh(local, &file) {
         return Ok(());
     }
@@ -491,7 +579,9 @@ enum Try {
 const READS: usize = 3;
 
 async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool, since: Instant) -> Result<(), Stop> {
+    let full = AtomicBool::new(false);
     let here = |e: &std::io::Error| Stop::Failed(if e.raw_os_error() == Some(libc::ENOSPC) {
+        full.store(true, Ordering::Relaxed);
         AppError::new(ErrorKind::Internal, format!("This Mac's own disk is too full to hold the songs coming from {}. Free some space and sync again.", session.host.short()))
     } else {
         AppError::internal(format!("Could not keep a file from the library's Mac: {e}"))
@@ -510,13 +600,21 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
             });
         }
     };
-    let mut unread = 0;
+    let (mut unread, mut filled) = (0, 0);
     let mut silent;
+    make_room(local, file.size);
     loop {
         if !(session.stick)() {
             return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
         }
-        match attempt(session, file, &part, &here, &mut || say(&title, false)).await? {
+        let tried = attempt(session, file, &part, &here, &mut || say(&title, false)).await;
+        // Something else took the last of the disk meanwhile.
+        if tried.is_err() && full.swap(false, Ordering::Relaxed) && filled < READS {
+            filled += 1;
+            make_room(local, file.size);
+            continue;
+        }
+        match tried? {
             Try::Done => break,
             Try::Unreadable => {
                 silent = false;
@@ -642,6 +740,11 @@ pub fn exporting<T>(session: &Arc<Session>, ahead: Vec<PathBuf>, export: impl Fn
             scope.spawn(|| loop {
                 let next = queue.lock().next();
                 let Some(path) = next else { return };
+                // On a full disk nothing comes ahead until the exporter is done with something.
+                let size = FILES.lock().get(&path).map_or(0, |file| file.size);
+                while !make_room(&path, size) {
+                    if session.rest(Duration::from_secs(2)) { return }
+                }
                 if session.over.load(Ordering::Relaxed) || get(session, &path, false).is_err() {
                     return;
                 }
@@ -650,22 +753,47 @@ pub fn exporting<T>(session: &Arc<Session>, ahead: Vec<PathBuf>, export: impl Fn
         SESSION.set(Some(Arc::clone(session)));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(export));
         SESSION.set(None);
+        TAKEN.lock().now.remove(&session.id());
         session.over.store(true, Ordering::Relaxed);
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
-/// Takes the least recently used copies out of `cache` until it fits, unless
+/// Takes the least recently used copies out of the cache until it fits, unless
 /// another stick's sync is using it: the last one to end does it.
-pub fn prune(cache: &Path) {
+pub fn prune() {
     // Held throughout, so none begins meanwhile.
     let held = HELD.0.lock();
     if held.is_empty() {
-        prune_to(cache, CACHE_LIMIT);
+        prune_to(&cache(), CACHE_LIMIT);
     }
 }
 
 fn prune_to(cache: &Path, limit: u64) {
+    let copies = copies(cache);
+    let mut total: u64 = copies.iter().map(|copy| copy.size).sum();
+    for copy in copies {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_file(&copy.path).is_ok() {
+            total = total.saturating_sub(copy.size);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Copy {
+    used: i64,
+    /// What it takes up. A placeholder takes nothing.
+    size: u64,
+    path: PathBuf,
+    device: u64,
+}
+
+/// What `cache` holds, the least recently used first.
+fn copies(cache: &Path) -> Vec<Copy> {
+    use std::os::unix::fs::MetadataExt as _;
     let mut held = Vec::new();
     let mut folders = vec![cache.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -674,21 +802,12 @@ fn prune_to(cache: &Path, limit: u64) {
             if meta.is_dir() {
                 folders.push(entry.path());
             } else {
-                use std::os::unix::fs::MetadataExt as _;
-                held.push((meta.atime().max(meta.ctime()), meta.blocks() * 512, entry.path()));
+                held.push(Copy { used: meta.atime().max(meta.ctime()), size: meta.blocks() * 512, path: entry.path(), device: meta.dev() });
             }
         }
     }
-    let mut total: u64 = held.iter().map(|(_, size, _)| size).sum();
     held.sort();
-    for (_, size, path) in held {
-        if total <= limit {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
-        }
-    }
+    held
 }
 
 #[cfg(test)]

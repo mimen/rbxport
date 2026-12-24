@@ -526,3 +526,43 @@ async fn a_mac_without_a_library_of_its_own_shows_what_a_stick_holds() {
     assert_eq!(state["selected"][0]["libraryId"], fixture::playlist_id(0), "{state}");
     assert_eq!(state["onDevice"].as_array().unwrap().len(), 1, "{state}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_songs_make_room_on_a_full_disk_here() {
+    let world = World::new(|_, _| None).await;
+    let disk = Small::at(&world.cache());
+    disk.fill("Users/dj/Music", 500_000, 300_000);
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "a disk full of songs from earlier syncs").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_songs_than_this_mac_has_room_for_still_reach_the_stick() {
+    let world = World::new(|_, _| None).await;
+    let own = tempfile::tempdir().unwrap();
+    let disk = Small::at(&own.path().join("mnt"));
+    std::fs::create_dir_all(world.cache().parent().unwrap()).unwrap();
+    std::fs::create_dir(disk.mount.join("songs")).unwrap();
+    std::os::unix::fs::symlink(disk.mount.join("songs"), world.cache()).unwrap();
+    // Room for two of the five songs. The rest of the disk is not ours.
+    disk.fill("theirs", 100_000, 900_000);
+    let theirs = contents(&disk.mount.join("theirs"));
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "five songs through room for two").await;
+    assert_eq!(contents(&disk.mount.join("theirs")), theirs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_that_changed_stay_on_a_full_disk_until_the_exporter_has_seen_them() {
+    let world = World::new(|_, _| None).await;
+    let disk = Small::at(&world.cache());
+    world.sync().await.unwrap();
+    // Two new recordings, on a disk so small that whatever may go is taken away before each song.
+    for i in [1, 3] { wav(&world.dir.path().join(format!("music/Träck {i}.wav")), 101 + 2 * i as u8) }
+    load(&world.state, &world.location);
+    disk.fill("theirs", 500_000, 1_500_000);
+    let outcome = world.sync().await;
+    assert!(!said(&outcome).contains("unavailable") && outcome.is_ok(), "{outcome:?}");
+    let there: HashSet<String> = contents(world.stick.path()).into_values().collect();
+    for i in 0..N { assert!(there.contains(&blake3::hash(&std::fs::read(world.dir.path().join(format!("music/Träck {i}.wav"))).unwrap()).to_string()), "song {i}") }
+}

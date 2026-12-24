@@ -524,7 +524,7 @@ fn write_from_host<R: Runtime>(
 ) -> AppResult<ExportReportDto> {
     // The exporter's own begins later, and a Mac that sleeps while songs are still coming stops the sync.
     let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is filling {}", stick.display()));
-    let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&host.name);
+    let cache = fetch::cache().join(&host.name);
     let mut changed: HashMap<PathBuf, usize> = HashMap::new();
     let result = loop {
         reservation.check(stick)?;
@@ -581,6 +581,7 @@ fn write_from_host<R: Runtime>(
                 });
             }),
         );
+        fetch::keep(&replaced);
         let written = fetch::exporting(&session, ahead, || write(&selection));
         drop(held);
         match session.stopped() {
@@ -598,7 +599,7 @@ fn write_from_host<R: Runtime>(
             _ => break written,
         }
     };
-    fetch::prune(&cache);
+    fetch::prune();
     result
 }
 
