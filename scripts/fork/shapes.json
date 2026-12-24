@@ -1957,7 +1957,8 @@
      "op": "Op",
      "delete_unlisted_music": "bool",
      "stick": "Vec<StickFile>",
-     "probe": "serde(default) bool"
+     "probe": "serde(default) bool",
+     "library_context": "serde(default, skip_serializing_if = \"Option::is_none\") Option<String>"
     }
    }
   ],

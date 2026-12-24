@@ -2498,7 +2498,7 @@ pub(crate) struct ExportReservation<R: tauri::Runtime> { // fork: remote-usb
     pub(crate) verify_all: bool, // fork: remote-usb
     pub(crate) xdj_r1_support: bool, // fork: remote-usb
     preserve_automatic_sync: bool,
-    catalog_revision: Option<String>,
+    pub(crate) catalog_revision: Option<String>, // fork: remote-usb
 }
 
 impl<R: tauri::Runtime> ExportReservation<R> {
@@ -2514,7 +2514,7 @@ impl<R: tauri::Runtime> ExportReservation<R> {
             .check(destination).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))
     }
 
-    fn check_catalog(&self, destination: &std::path::Path) -> AppResult<()> {
+    pub(crate) fn check_catalog(&self, destination: &std::path::Path) -> AppResult<()> { // fork: remote-usb
         self.check(destination)?;
         rbl_export::check_catalog_revision(destination, self.catalog_revision.as_deref()).map_err(|error| sync_error(&error))
     }
@@ -2594,7 +2594,7 @@ fn direct_export_library(
     bound_export_library(state, binding.map(|binding| binding.library_context.as_str()))
 }
 
-fn bound_export_library(state: &AppState, expected: Option<&str>) -> AppResult<Arc<rbl_index::Library>> {
+pub(crate) fn bound_export_library(state: &AppState, expected: Option<&str>) -> AppResult<Arc<rbl_index::Library>> { // fork: remote-usb
     let Some(expected) = expected else { return state.library(); };
     let (library, context) = state.playlist_tree_snapshot()?;
     if context.as_deref() != Some(expected) {

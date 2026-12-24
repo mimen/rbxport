@@ -81,6 +81,14 @@ impl World {
         panic!("the sync hung");
     }
 
+    /// The Sync Manager's Sync on this stick, with `more` beside what it always sends.
+    async fn press(&self, more: Value) -> SyncDeviceReportDto {
+        let mut args = serde_json::json!({ "playlists": [fixture::playlist_id(0)], "destinations": [self.stick.path()] });
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (app, host, args) = (self.client.handle().clone(), self.host.clone(), serde_json::from_value::<SyncArgs>(args).unwrap());
+        tokio::task::spawn_blocking(move || sync_devices(&app, &host, &args).unwrap().remove(0)).await.unwrap()
+    }
+
     /// Fills another stick at the host, as upstream does.
     async fn twin(&self) -> (AppResult<ExportReportDto>, tempfile::TempDir) {
         let (app, state, twin) = (self.app.handle().clone(), Arc::clone(&self.state), tempfile::tempdir().unwrap());
@@ -293,4 +301,20 @@ async fn a_cover_changed_at_the_host_is_not_kept_for_good() {
     let new = ask(Some(tag)).await.unwrap();
     assert_eq!(new.status(), reqwest::StatusCode::OK);
     assert_ne!(new.bytes().await.unwrap(), bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_swapped_since_it_was_ticked_is_not_written() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let world = World::new(move |_, _| { count.fetch_add(1, Ordering::SeqCst); None }).await;
+    let stick = world.stick.path().to_str().unwrap().to_owned();
+    let ticked = |id: String| serde_json::json!({ "expectedVolumeIds": { stick.clone(): id } });
+    let other = world.press(ticked("dev:0".into())).await;
+    assert!(other.report.is_none() && other.error.as_deref().unwrap_or_default().contains("Select it again"), "{:?}", other.error);
+    let reviewed = world.press(serde_json::json!({ "migration": { "libraryContext": "x", "catalogRevisions": { stick.clone(): "another" } } })).await;
+    assert!(reviewed.report.is_none() && reviewed.error.is_some(), "its playlists changed since they were reviewed");
+    assert_eq!((asked.load(Ordering::SeqCst), contents(world.stick.path()).len()), (0, 0), "nothing asked, nothing written");
+    let same = world.press(ticked(rbl_devices::volume_id(world.stick.path()))).await;
+    assert!(same.report.is_some(), "{:?}", same.error);
 }

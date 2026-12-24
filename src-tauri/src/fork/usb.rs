@@ -212,6 +212,9 @@ struct SelectionRequest {
     /// Look into every song, for a client that may have to convert some.
     #[serde(default)]
     probe: bool,
+    /// The library as it was when the stick's playlists were reviewed, if they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    library_context: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -269,7 +272,7 @@ fn host_files(tracks: &[rbl_export::SourceTrack], probe: bool) -> Vec<HostFile> 
 }
 
 fn build(state: &AppState, request: &SelectionRequest) -> AppResult<Answer> {
-    let library = state.library()?;
+    let library = crate::commands::bound_export_library(state, request.library_context.as_deref())?;
     let share = state.share_root();
     let stick = unpack(&request.stick)?;
     let stick = stick.path();
@@ -472,6 +475,24 @@ fn ahead(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<P
         .filter(|path| revisions.contains_key(path) && seen.insert(path.clone())).collect()
 }
 
+/// What the person looked at before asking for this. Nothing else is written.
+#[derive(Default)]
+struct Reviewed {
+    volume_id: Option<String>,
+    catalog_revision: Option<String>,
+}
+
+/// `reserve_export` for the very stick, and the playlists on it, that were looked at.
+fn reserve_reviewed<R: Runtime>(app: &AppHandle<R>, stick: &Path, reviewed: Reviewed) -> AppResult<ExportReservation<R>> {
+    let mut reservation = reserve_export(app, stick, None)?;
+    if reviewed.volume_id.is_some_and(|id| id != rbl_devices::volume_id(stick)) {
+        return Err(AppError::new(ErrorKind::NotFound, "The selected USB device changed. Select it again."));
+    }
+    reservation.catalog_revision = reviewed.catalog_revision;
+    reservation.check_catalog(stick)?;
+    Ok(reservation)
+}
+
 /// How often a sync starts over because the library changed under it.
 const TRIES: usize = 3;
 
@@ -484,6 +505,7 @@ fn write_from_host<R: Runtime>(
     op: &Op,
     delete_unlisted_music: bool,
     reservation: &ExportReservation<R>,
+    library_context: Option<&str>,
     converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
@@ -491,8 +513,11 @@ fn write_from_host<R: Runtime>(
     let mut tries = 0;
     let result = loop {
         reservation.check(stick)?;
-        rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
-        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts };
+        // Playlists that were reviewed are written over as they are, as upstream does.
+        if reservation.catalog_revision.is_none() {
+            rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
+        }
+        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts, library_context: library_context.map(str::to_owned) };
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
         let places = Places::new(&cache, &answer.files);
         let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (places.of(&f.path), f.revision())).collect();
@@ -568,6 +593,8 @@ struct SyncArgs {
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
     verify_all: Option<bool>,
     xdj_r1_support: Option<bool>,
+    expected_volume_ids: Option<HashMap<String, String>>,
+    migration: Option<crate::commands::SyncMigrationBinding>,
 }
 
 #[derive(Deserialize)]
@@ -629,7 +656,7 @@ fn sync_one<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs, destin
     let stick = Path::new(&destination);
     let eject = args.eject_after_sync.unwrap_or(false);
     let op = Op::Sync { playlists: args.playlists.clone(), automatic: args.automatic.unwrap_or(false) };
-    let written = write_from_host(app, host, stick, &op, args.delete_unlisted_music.unwrap_or(false), reservation, args.compatibility_format.is_some(), |selection| {
+    let written = write_from_host(app, host, stick, &op, args.delete_unlisted_music.unwrap_or(false), reservation, args.migration.as_ref().map(|m| m.library_context.as_str()), args.compatibility_format.is_some(), |selection| {
         write_export_registered(app, stick, selection, args.defaults.as_ref(), args.compatibility_format, reservation)
     });
     match written {
@@ -677,7 +704,12 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
         .destinations
         .iter()
         .map(|path| {
-            reserve_export(app, Path::new(path), None).map(|mut ticket| {
+            let reviewed = Reviewed {
+                // One that is not among those looked at is no better than another.
+                volume_id: args.expected_volume_ids.as_ref().map(|ids| ids.get(path).cloned().unwrap_or_default()),
+                catalog_revision: args.migration.as_ref().and_then(|m| m.catalog_revisions.get(path)).cloned(),
+            };
+            reserve_reviewed(app, Path::new(path), reviewed).map(|mut ticket| {
                 ticket.verify_all = args.verify_all.unwrap_or(false);
                 ticket.xdj_r1_support = args.xdj_r1_support.unwrap_or(false);
                 ticket
@@ -722,7 +754,7 @@ fn export_to<R: Runtime>(app: &AppHandle<R>, host: &Host, destination: &str, op:
     let stick = Path::new(destination);
     let mut reservation = reserve_export(app, stick, None)?;
     reservation.xdj_r1_support = xdj_r1;
-    write_from_host(app, host, stick, &op, delete, &reservation, format.is_some(), |selection| {
+    write_from_host(app, host, stick, &op, delete, &reservation, None, format.is_some(), |selection| {
         write_export_registered(app, stick, selection, defaults, format, &reservation)
     })
 }
