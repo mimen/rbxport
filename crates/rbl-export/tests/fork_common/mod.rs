@@ -244,7 +244,7 @@ pub fn every_moment(before: &Tree, stick: &Path) -> Result<(), String> {
     };
     let (old_rows, new_rows) = (rows(&old)?, rows(&after)?);
     let relative = |path: &str| path.trim_start_matches('/').to_owned();
-    let mut look = |now: &Tree, at: usize, step: &str| -> Result<(), String> {
+    let look = |now: &Tree, at: usize, step: &str| -> Result<(), String> {
         for (which, library) in [&pdb, &one].into_iter().enumerate() {
             let is_new = now.get(library) != old.get(library);
             let (songs, home, kind) = if is_new { (&new_rows[which], &after, "new") } else { (&old_rows[which], &old, "old") };
@@ -626,7 +626,9 @@ impl World {
         let known: BTreeSet<_> = new.iter().flat_map(|row| [row.path.clone(), row.analysis.clone(), row.analysis.replace(".DAT", ".EXT")]).map(|path| path.trim_start_matches('/').to_owned()).collect();
         for path in files.keys() {
             let ours = path.starts_with("Contents/") || path.contains("/USBANLZ/");
-            if ours && !known.contains(path) && !self.own.contains_key(path) || path.starts_with(".rbxport-") {
+            // The writers' lock file stays on every stick.
+            let scratch = path.starts_with(".rbxport-") && !path.starts_with(".rbxport-write");
+            if ours && !known.contains(path) && !self.own.contains_key(path) || scratch {
                 return Err(format!("{path} is left over"));
             }
         }
