@@ -53,11 +53,21 @@ pnpm test
 # observed on macOS 26; this Mac's macOS 15 reports 4 KiB, so its first assertion fails before the space check runs.
 # a_changed_source_is_copied_again and a_rewrite_of_the_same_length_is_still_noticed expect another recording under
 # the old song's name. The fork gives it a new one (FORK.md, A pulled stick still plays); tests/fork_replaced.rs has the rest.
+# The next eight expect the name of a song, or the number of a cover, to go to another one in the same sync. The fork
+# leaves it free until the libraries have switched, or a pulled stick plays the wrong song. tests/fork_left_names.rs has the rest.
 # Skip examples (--lib --bins --tests, plus --doc): cargo test builds ~4.2G of example binaries it never runs.
 RB_LITE_TEST=1 cargo test --workspace --lib --bins --tests --no-fail-fast -- \
   --skip the_space_check_covers_a_large_cluster_stick \
   --skip a_changed_source_is_copied_again \
   --skip a_rewrite_of_the_same_length_is_still_noticed \
+  --skip ordinary_move_before_source_replacement_standard \
+  --skip ordinary_move_before_source_replacement_hidden \
+  --skip ordinary_source_replacement_before_move_standard \
+  --skip ordinary_source_replacement_before_move_hidden \
+  --skip ordinary_overlapping_relocations_are_included_in_temporary_staging_space \
+  --skip converted_relocations_reserve_the_device_image_not_the_source_size \
+  --skip relocating_audio_can_replace_its_old_path_in_either_publication_order \
+  --skip a_new_cover_takes_the_id_a_removed_cover_left \
   --skip the_limiter_off_leaves_the_clamp_to_flat_top_the_sum \
   --skip paused_scrubs_on_either_deck_keep_emitting_audio_peaks_until_released
 RB_LITE_TEST=1 cargo test --workspace --doc
