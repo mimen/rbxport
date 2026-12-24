@@ -1419,6 +1419,13 @@ impl Publication {
         }
         if mode == FinishMode::Replay {
             check_external_changes(root, journal, &entries)?;
+            // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
+            for entry in entries.iter().filter(|entry| entry.present && !moves.contains_key(&entry.path) && !is_appledouble(&entry.path)) {
+                if fork_keep::lost(root, journal, &entry.path, entry.had_target)? {
+                    write(&journal.join(".rollback"), b"1")?;
+                    return Self::rollback_at(root, journal);
+                }
+            }
         }
         let root_handle = same_file::Handle::from_path(root)?;
         // The previous generation stays inside the journal until every new
@@ -1782,7 +1789,7 @@ fn written_since(target: &Path, since: std::time::SystemTime) -> std::io::Result
     Ok(std::fs::metadata(target).and_then(|m| m.modified()).map_err(at("check", target))? > since)
 }
 
-fn same_file_contents(left: &Path, right: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_file_contents(left: &Path, right: &Path) -> std::io::Result<bool> {
     let mut left = std::fs::File::open(left)?;
     let mut right = std::fs::File::open(right)?;
     if left.metadata()?.len() != right.metadata()?.len() {

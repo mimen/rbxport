@@ -339,6 +339,14 @@ pub async fn file(request: Request) -> Response {
             return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
         }
     }
+    // `ServeFile` answers 404 for a file it may not read, and a client takes a 404 for a song that is gone.
+    if let Err(e) = tokio::fs::File::open(&path).await {
+        return if e.kind() == std::io::ErrorKind::NotFound {
+            refuse(StatusCode::NOT_FOUND, "notFound", "The file is no longer on the host.")
+        } else {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string())
+        };
+    }
     // Small files (ANLZ, artwork): read whole and re-verify revision after reading so
     // the client skips a separate HEAD round-trip per file on high-RTT links.
     let full_get = request.method() == axum::http::Method::GET

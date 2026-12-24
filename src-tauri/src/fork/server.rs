@@ -516,6 +516,17 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{}", refused.display());
             assert_eq!(body["kind"], "notFound");
         }
+        // There but unreadable is an error, whatever its size; only a file that is gone is missing.
+        use std::os::unix::fs::PermissionsExt as _;
+        for size in [10, 400_000] {
+            let locked = dir.path().join(format!("locked{size}.mp3"));
+            std::fs::write(&locked, vec![1; size]).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            super::super::usb::serve(locked.clone());
+            assert_eq!(send(&router, get(&locked)).await.0, StatusCode::INTERNAL_SERVER_ERROR, "{size} bytes");
+            std::fs::remove_file(&locked).unwrap();
+            assert_eq!(send(&router, get(&locked)).await.0, StatusCode::NOT_FOUND, "{size} bytes");
+        }
         let mut no_token = get(&listed);
         no_token.headers_mut().remove("authorization");
         assert_eq!(send(&router, no_token).await.0, StatusCode::UNAUTHORIZED);
