@@ -284,20 +284,28 @@ pub fn aborted() -> bool {
     SESSION.with_borrow(|session| session.as_ref().is_some_and(|session| session.stop.lock().is_some()))
 }
 
-/// The files that exports running now were promised, each at one revision,
-/// with how many of them hold it.
-static HELD: LazyLock<(Mutex<HashMap<PathBuf, (String, usize)>>, Condvar)> = LazyLock::new(Default::default);
+/// Two paths with one of these are one file on most Macs' disks.
+pub fn fold(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    path.to_string_lossy().nfc().collect::<String>().to_lowercase()
+}
+
+/// The files that exports running now were promised, by `fold`, each at one
+/// revision, with how many of them hold it.
+static HELD: LazyLock<(Mutex<HashMap<String, (String, usize)>>, Condvar)> = LazyLock::new(Default::default);
 
 /// Keeps every file of one selection as it is for as long as this lives.
 #[derive(Debug)]
-pub struct Hold(Vec<PathBuf>);
+pub struct Hold(Vec<String>);
 
 /// Takes `files`, each with its `tag`. `None` when another stick's sync holds
 /// one of them at another revision: it waited for that to end, and the
 /// caller's selection is old by now.
 pub fn hold(files: Vec<(PathBuf, String)>, cancel: &AtomicBool) -> Result<Option<Hold>, Stop> {
+    // One file under two spellings is held once.
+    let files: HashMap<String, String> = files.into_iter().map(|(path, tag)| (fold(&path), tag)).collect();
     let mut held = HELD.0.lock();
-    let taken = |held: &HashMap<PathBuf, (String, usize)>| files.iter().any(|(path, tag)| held.get(path).is_some_and(|(theirs, _)| theirs != tag));
+    let taken = |held: &HashMap<String, (String, usize)>| files.iter().any(|(path, tag)| held.get(path).is_some_and(|(theirs, _)| theirs != tag));
     if taken(&held) {
         while taken(&held) {
             HELD.1.wait_for(&mut held, Duration::from_millis(100));

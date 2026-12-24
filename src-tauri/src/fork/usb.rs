@@ -406,11 +406,48 @@ fn cache_path(cache: &Path, host_path: &Path) -> PathBuf {
     })
 }
 
+/// Where each file of one selection is kept here. The host's disk may tell
+/// `One.mp3` from `one.mp3`, and this Mac's may not. Two such songs are kept
+/// apart from each other.
+struct Places<'a> {
+    cache: &'a Path,
+    apart: HashSet<PathBuf>,
+}
+
+impl<'a> Places<'a> {
+    fn new(cache: &'a Path, files: &[HostFile]) -> Self {
+        let mut apart = HashSet::new();
+        let mut first: HashMap<String, &HostFile> = HashMap::new();
+        for file in files {
+            let other = *first.entry(fetch::fold(&file.path)).or_insert(file);
+            // One file under two spellings has one revision.
+            if fetch::tag(&other.revision()) != fetch::tag(&file.revision()) {
+                apart.extend([Self::group(&other.path), Self::group(&file.path)]);
+            }
+        }
+        Self { cache, apart }
+    }
+
+    /// What the exporter finds beside a file stays beside it: an analysis file's `.EXT` and `.2EX`, a cover's sizes.
+    fn group(host_path: &Path) -> PathBuf {
+        let cover = host_path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("artwork"));
+        if cover { host_path.with_file_name("") } else { host_path.with_extension("") }
+    }
+
+    fn of(&self, host_path: &Path) -> PathBuf {
+        let group = Self::group(host_path);
+        match host_path.file_name().filter(|_| self.apart.contains(&group)) {
+            Some(name) => self.cache.join(".apart").join(&blake3::hash(group.as_os_str().as_encoded_bytes()).to_hex().as_str()[..16]).join(name),
+            None => cache_path(self.cache, host_path),
+        }
+    }
+}
+
 /// Points a track at this Mac's copies.
-fn localize(track: &mut rbl_export::SourceTrack, cache: &Path) {
-    track.source_path = cache_path(cache, &track.source_path);
-    track.analysis_source = track.analysis_source.as_deref().map(|p| cache_path(cache, p));
-    track.artwork = track.artwork.as_deref().map(|p| cache_path(cache, p));
+fn localize(track: &mut rbl_export::SourceTrack, places: &Places<'_>) {
+    track.source_path = places.of(&track.source_path);
+    track.analysis_source = track.analysis_source.as_deref().map(|p| places.of(p));
+    track.artwork = track.artwork.as_deref().map(|p| places.of(p));
 }
 
 /// The local files worth fetching before the exporter asks, in its order:
@@ -457,24 +494,25 @@ fn write_from_host<R: Runtime>(
         rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
         let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts };
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
-        let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (cache_path(&cache, &f.path), f.revision())).collect();
+        let places = Places::new(&cache, &answer.files);
+        let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (places.of(&f.path), f.revision())).collect();
         let mut selection = answer.selection;
-        let named: HashSet<PathBuf> = selection.tracks.iter().flat_map(input_paths).map(|name| cache_path(&cache, &name)).filter(|path| !path.as_os_str().is_empty()).collect();
+        let named: HashSet<PathBuf> = selection.tracks.iter().flat_map(input_paths).map(|name| places.of(&name)).filter(|path| !path.as_os_str().is_empty()).collect();
         let wanted = named.into_iter().map(|path| { let tag = revisions.get(&path).map_or_else(String::new, fetch::tag); (path, tag) }).collect();
         // Kept until the stick is written.
         let Some(held) = fetch::hold(wanted, &reservation.cancel).map_err(fetch::Stop::into_error)? else { continue };
         tries += 1;
-        fetch::register(&answer.files, &reservation.cancel, |path| cache_path(&cache, path)).map_err(fetch::Stop::into_error)?;
+        fetch::register(&answer.files, &reservation.cancel, |path| places.of(path)).map_err(fetch::Stop::into_error)?;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
             for name in input_paths(track) {
-                let path = cache_path(&cache, &name);
+                let path = places.of(&name);
                 if !path.as_os_str().is_empty() && !revisions.contains_key(&path) {
                     let _ = std::fs::remove_file(&path);
                     rbl_export::fork_sources::missing(path, name);
                 }
             }
-            localize(track, &cache);
+            localize(track, &places);
         }
         let selection: ExportSelection = selection.into();
         let ahead = ahead(stick, &selection.tracks, &revisions);
@@ -807,6 +845,32 @@ mod tests {
             assert!(!cache_path(cache, Path::new(sneaky)).components().any(|c| c == Component::ParentDir), "{sneaky}");
         }
         assert_eq!(cache_path(cache, Path::new("")), PathBuf::new(), "no audio stays no audio");
+    }
+
+    #[test]
+    fn two_songs_whose_names_differ_only_by_capitals_stay_two_songs_here() {
+        // Two files on a host's case-sensitive disk, one on most Macs' own.
+        let cache = tempfile::tempdir().unwrap();
+        let file = |path: &str, inode| HostFile {
+            path: path.into(), size: 3, modified_ns: 5, probe: None,
+            revision: Some(FileRevision { size: 3, modified: 5, changed: None, identity: Some((1, inode)) }),
+        };
+        let files = [file("/Volumes/X/Set/One.mp3", 1), file("/Volumes/X/set/one.mp3", 2), file("/Volumes/X/Set/Two.mp3", 3), file("/Volumes/x/set/two.mp3", 3)];
+        let places = Places::new(cache.path(), &files);
+        for file in &files[..2] {
+            let place = places.of(&file.path);
+            std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+            std::fs::write(&place, file.path.to_str().unwrap()).unwrap();
+            assert!(place.starts_with(cache.path()) && place.extension().is_some_and(|ext| ext == "mp3"));
+        }
+        for file in &files[..2] {
+            assert_eq!(std::fs::read_to_string(places.of(&file.path)).unwrap(), file.path.to_str().unwrap(), "its own bytes");
+        }
+        assert_eq!(places.of(&files[2].path), cache_path(cache.path(), &files[2].path), "one file under two spellings stays where it is");
+        // Another stick's sync names one of them alone.
+        let go = std::sync::atomic::AtomicBool::new(true);
+        let _first = fetch::hold(vec![(cache_path(cache.path(), &files[0].path), "1".into())], &go).unwrap().unwrap();
+        assert!(matches!(fetch::hold(vec![(cache_path(cache.path(), &files[1].path), "2".into())], &go), Err(fetch::Stop::Cancelled)), "they take turns");
     }
 
     #[test]
