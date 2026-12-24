@@ -83,10 +83,15 @@ impl Song {
 
 type Songs = Mutex<(HashMap<String, Arc<Song>>, Vec<String>)>;
 
+/// Plays remembered, the oldest forgotten first. One page plays one song at a time.
+const PLAYS: usize = 64;
+
 /// The road to one host.
 pub struct Near {
     base: String,
     songs: Songs,
+    /// The name the page gave each play (`remoteAudioUrl`), and the revision it began with.
+    plays: Mutex<Vec<(String, String)>>,
     warm: tokio::sync::Semaphore,
     warm_gen: AtomicU64,
 }
@@ -109,6 +114,7 @@ impl Near {
         Arc::new(Self {
             base: format!("http://{target}"),
             songs: Songs::default(),
+            plays: Mutex::default(),
             warm: tokio::sync::Semaphore::new(WARMING),
             warm_gen: AtomicU64::new(0),
         })
@@ -147,6 +153,21 @@ impl Near {
                 total = total.saturating_sub(removed.bytes.load(Ordering::Relaxed));
             }
         }
+    }
+
+    /// Whether this play may have bytes of `song`: a player asks for a song
+    /// in parts, and would join two recordings where the first one ended.
+    fn may_have(&self, play: Option<&str>, song: &Song) -> bool {
+        let Some(play) = play else { return true };
+        let mut plays = self.plays.lock();
+        if let Some((_, revision)) = plays.iter().find(|(name, _)| name == play) {
+            return *revision == song.revision;
+        }
+        if plays.len() == PLAYS {
+            plays.remove(0);
+        }
+        plays.push((play.to_owned(), song.revision.clone()));
+        true
     }
 
     fn forget(&self, key: &str) {
@@ -276,6 +297,7 @@ fn key(track: &str, token: &str) -> String {
 async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request: Request) -> Response {
     let token = token_of(request.uri());
     let key = key(&track, &token);
+    let name = super::server::query_value(request.uri(), "play");
     // Twice, because a song replaced since it was warmed starts over as the new one.
     for _ in 0..2 {
         let song = match near.known(&key) {
@@ -314,6 +336,9 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
                 Err(Lost::Gone) => return unreachable(),
             },
         };
+        if !near.may_have(name.as_deref(), &song) {
+            return StatusCode::GONE.into_response();
+        }
         let (send, receive) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
         tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, send));
         let body = Body::from_stream(futures_util::stream::unfold(receive, |mut receive| async move { receive.recv().await.map(|item| (item, receive)) }));
@@ -600,6 +625,30 @@ mod tests {
         let _ = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).send().await.unwrap().bytes().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(read(&base, None).await.1, vec![2_u8; 100_000]);
+    }
+
+    /// Plays of track 7, each with the name the page gives it.
+    async fn play(base: &str, play: &str, range: &str) -> (StatusCode, Vec<u8>) {
+        let response = reqwest::Client::new().get(format!("{base}/audio/7?token=t&play={play}")).header("range", range).send().await.unwrap();
+        (response.status(), response.bytes().await.unwrap_or_default().to_vec())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_play_never_goes_on_with_another_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, vec![1_u8; 300_000]).unwrap();
+        let revision = Arc::new(Mutex::new("one".to_owned()));
+        let (target, _) = host(song.clone(), Arc::clone(&revision)).await;
+        let base = near(&target).await;
+        assert_eq!(play(&base, "a", "bytes=0-9").await.1, [1; 10]);
+        std::fs::write(&song, vec![2_u8; 300_000]).unwrap();
+        *revision.lock() = "two".into();
+        // The player asks for a song in parts, and takes them for one song.
+        let (status, bytes) = play(&base, "a", "bytes=200000-200009").await;
+        assert!(!status.is_success() && !bytes.contains(&2), "{status} {bytes:?}");
+        assert_eq!(play(&base, "b", "bytes=200000-200009").await.1, [2; 10], "pressed again");
+        assert!(!play(&base, "a", "bytes=0-9").await.0.is_success(), "the first play stays over");
     }
 
     #[tokio::test(flavor = "multi_thread")]

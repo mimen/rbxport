@@ -580,7 +580,11 @@ export const remoteArtworkUrl = (trackId: string) => {
   const url = mediaUrl("artwork", trackId);
   return url && `${url}&again=`;
 };
-export const remoteAudioUrl = (trackId: string) => mediaUrl("audio", trackId);
+/** Each play has a name, so `near.rs` never goes on with another recording in the middle of one. */
+export const remoteAudioUrl = (trackId: string) => {
+  const url = mediaUrl("audio", trackId);
+  return url && `${url}&play=${crypto.randomUUID()}`;
+};
 
 /** Checks a host before it is saved: reachable, the token accepted, a build this one works with. */
 export async function probeHost(host: RemoteHost): Promise<void> {

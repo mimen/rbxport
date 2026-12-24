@@ -167,6 +167,16 @@ describe("a cover", () => {
   });
 });
 
+describe("a preview", () => {
+  it("is told apart from the one before, so two recordings are never joined", async () => {
+    const { reachHost, remoteAudioUrl, remoteHost } = await page();
+    await reachHost(remoteHost() as { url: string; token: string });
+    const [a, b] = [remoteAudioUrl("7"), remoteAudioUrl("7")];
+    expect(a).toMatch(/\/audio\/7\?token=t0k&play=[\w-]+$/);
+    expect(a).not.toBe(b);
+  });
+});
+
 describe("a stick being filled", () => {
   it("keeps its window until its report is in, though the host went and came back", async () => {
     const { watchHost, call } = await page();
