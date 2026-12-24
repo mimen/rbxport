@@ -23,6 +23,16 @@ fn hdiutil(args: &[&str]) -> bool {
         .success()
 }
 
+/// `SPEED_FS=folder` syncs to a plain folder, to count file system calls rather than time them.
+fn folder() -> bool {
+    std::env::var("SPEED_FS").as_deref() == Ok("folder")
+}
+
+/// Where a run's stick goes: `CALLS_ROOT` when a call counter watches that path.
+fn stick_folder(temp: &Path) -> PathBuf {
+    std::env::var_os("CALLS_ROOT").map_or_else(|| temp.join("stick"), PathBuf::from)
+}
+
 struct Mounted(PathBuf);
 impl Mounted {
     fn new(image: &Path, at: PathBuf) -> Self {
@@ -154,6 +164,10 @@ fn run_sync(stick: &Path, tracks: &[SourceTrack]) -> (u128, BTreeMap<&'static st
     let mut last_at = start;
     let report = export_with_options(stick, tracks, &[list], &[], &options, &mut |p| {
         if p.stage != last_stage {
+            if folder() {
+                // The call counter reads the stage from this name.
+                let _ = std::fs::metadata(format!("/.stage/{}", p.stage));
+            }
             let now = Instant::now();
             *stage_ms.entry(last_stage).or_default() += now.duration_since(last_at).as_millis();
             last_stage = p.stage;
@@ -168,10 +182,42 @@ fn run_sync(stick: &Path, tracks: &[SourceTrack]) -> (u128, BTreeMap<&'static st
     (start.elapsed().as_millis(), stage_ms)
 }
 
+fn change_one_cue(tracks: &mut [SourceTrack]) {
+    tracks[0].cues = Some(vec![
+        ExportCue { kind: 1, time_ms: 15_000, ..Default::default() },
+        ExportCue { kind: 2, time_ms: 42_000, comment: "drop".into(), ..Default::default() },
+    ]);
+}
+
+/// The one-cue sync on a copy of the filled folder `SPEED_FIXTURE` keeps, made on the first run.
+fn one_cue_in_a_folder(count: usize) {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = std::env::var_os("SPEED_FIXTURE").map_or_else(|| temp.path().join("fixture"), PathBuf::from);
+    let (filled, stick) = (fixture.join("stick"), stick_folder(temp.path()));
+    std::fs::create_dir_all(&fixture).unwrap();
+    let mut tracks = make_tracks(&fixture.join("src"), count, 32 * 1024, true);
+    arm(false);
+    if !filled.is_dir() {
+        let filling = fixture.join("filling");
+        let _ = std::fs::remove_dir_all(&filling);
+        run_sync(&filling, &tracks);
+        std::fs::rename(&filling, &filled).unwrap();
+    }
+    assert!(Command::new("cp").arg("-Rpc").arg(&filled).arg(&stick).status().unwrap().success());
+    change_one_cue(&mut tracks);
+    arm(true);
+    let (ms, _) = run_sync(&stick, &tracks);
+    arm(false);
+    println!("C17 format=folder tracks={count} total_ms={ms}");
+}
+
 #[test]
 #[ignore = "Rung 8 benchmark; run explicitly with --ignored --nocapture"]
 fn c17_one_cue_500_songs() {
     let count: usize = std::env::var("SPEED_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+    if folder() {
+        return one_cue_in_a_folder(count);
+    }
     let format = fs_format();
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("stick.dmg");
@@ -208,11 +254,7 @@ fn c17_one_cue_500_songs() {
         (tracks, stick)
     };
 
-    // Change one cue on one track.
-    tracks[0].cues = Some(vec![
-        ExportCue { kind: 1, time_ms: 15_000, ..Default::default() },
-        ExportCue { kind: 2, time_ms: 42_000, comment: "drop".into(), ..Default::default() },
-    ]);
+    change_one_cue(&mut tracks);
 
     // `fseventsd` scans a stick for 30 to 45 s after it is attached, and every write waits for it.
     // Unset, this times a stick plugged in a moment ago; with 60, the sync itself.
@@ -233,6 +275,16 @@ fn c18_first_sync() {
     let audio_kb: usize = std::env::var("SPEED_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
     let format = fs_format();
     let dir = tempfile::tempdir().unwrap();
+    if folder() {
+        let stick = stick_folder(dir.path());
+        std::fs::create_dir_all(&stick).unwrap();
+        let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
+        arm(true);
+        let (ms, _) = run_sync(&stick, &tracks);
+        arm(false);
+        println!("C18_SYNC format=folder tracks={count} total_ms={ms}");
+        return;
+    }
     let image = dir.path().join("stick.dmg");
     let size_mb = ((count * audio_kb) / 1024 + 128).max(200);
     assert!(hdiutil(&[
