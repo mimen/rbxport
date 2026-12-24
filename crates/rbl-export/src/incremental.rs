@@ -499,79 +499,13 @@ pub fn output_paths(tracks: &[ManifestTrack]) -> BTreeSet<String> {
     paths
 }
 
-/// fork: fast-write. Pre-warms the thread-local revision cache in parallel so
-/// 500-song sticks do not stall on thousands of serial FSKit/USB stat() calls.
-fn warm_revisions(paths: &[PathBuf]) -> std::io::Result<()> {
-    const MIN_PARALLEL: usize = 16;
-    const WORKERS: usize = 8;
-    let missing: Vec<PathBuf> = REVISIONS.with(|r| {
-        let map = r.borrow();
-        let Some(map) = map.as_ref() else { return Vec::new() };
-        paths.iter().filter(|p| !map.contains_key(*p)).cloned().collect()
-    });
-    if missing.len() < MIN_PARALLEL {
-        return Ok(());
-    }
-    let stat_one = |path: &Path| -> std::io::Result<Option<FileRevision>> {
-        if let Some(rev) = crate::fork_sources::revision(path) {
-            return Ok(Some(rev));
-        }
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => meta,
-            Ok(_) => return Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)
-            .map_err(std::io::Error::other)?.as_nanos();
-        #[cfg(unix)]
-        let (changed, identity) = {
-            use std::os::unix::fs::MetadataExt;
-            (Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())), Some((meta.dev(), meta.ino())))
-        };
-        #[cfg(not(unix))]
-        let (changed, identity) = (None, None);
-        Ok(Some(FileRevision { size: meta.len(), modified, changed, identity }))
-    };
-    let chunk_size = missing.len().div_ceil(WORKERS);
-    let results: Vec<(PathBuf, Option<FileRevision>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = missing.chunks(chunk_size).map(|chunk| {
-            scope.spawn(move || -> std::io::Result<Vec<(PathBuf, Option<FileRevision>)>> {
-                chunk.iter().map(|p| Ok((p.clone(), stat_one(p)?))).collect()
-            })
-        }).collect();
-        let mut out = Vec::with_capacity(missing.len());
-        for handle in handles {
-            let part = handle.join().map_err(|_| std::io::Error::other("revision stat worker panicked"))??;
-            out.extend(part);
-        }
-        Ok::<_, std::io::Error>(out)
-    })?;
-    METRICS.with(|m| m.borrow_mut().metadata_lookups += results.len() as u64);
-    REVISIONS.with(|r| {
-        if let Some(map) = &mut *r.borrow_mut() {
-            for (path, rev) in results {
-                map.insert(path, rev);
-            }
-        }
-    });
-    Ok(())
-}
-
 pub fn output_revisions(root: &Path, tracks: &[ManifestTrack]) -> std::io::Result<BTreeMap<String, Option<FileRevision>>> {
-    let keys = output_paths(tracks);
-    let full: Vec<PathBuf> = keys.iter().map(|p| root.join(p)).collect();
-    warm_revisions(&full)?;
-    keys.into_iter().zip(full).map(|(path, joined)| Ok((path, copy_revision(&joined)?))).collect()
+    output_paths(tracks).into_iter().map(|path| Ok((path.clone(), copy_revision(&root.join(&path))?))).collect()
 }
 
 pub fn receipts_match(root: &Path, generation: &Generation) -> std::io::Result<bool> {
-    let resolved: Vec<(&String, &Option<FileRevision>, PathBuf)> = generation.outputs.iter()
-        .map(|(path, stamp)| Ok((path, stamp, crate::checked_under(root, path).map_err(std::io::Error::other)?)))
-        .collect::<std::io::Result<_>>()?;
-    let full: Vec<PathBuf> = resolved.iter().map(|(_, _, p)| p.clone()).collect();
-    warm_revisions(&full)?;
-    for (_, stamp, path) in resolved {
+    for (path, stamp) in &generation.outputs {
+        let path = crate::checked_under(root, path).map_err(std::io::Error::other)?;
         if copy_revision(&path)? != *stamp { return Ok(false); }
     }
     Ok(true)
@@ -580,14 +514,8 @@ pub fn receipts_match(root: &Path, generation: &Generation) -> std::io::Result<b
 pub fn trusted_paths(root: &Path, previous: Option<&Manifest>) -> std::io::Result<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
     if let Some(g) = previous.and_then(|m| m.generation.as_ref()).filter(|g| g.transform_version == TRANSFORM_VERSION) {
-        let resolved: Vec<(&String, &Option<FileRevision>, PathBuf)> = g.outputs.iter()
-            .filter(|(_, stamp)| stamp.is_some())
-            .map(|(path, stamp)| Ok((path, stamp, crate::checked_under(root, path).map_err(std::io::Error::other)?)))
-            .collect::<std::io::Result<_>>()?;
-        let full: Vec<PathBuf> = resolved.iter().map(|(_, _, p)| p.clone()).collect();
-        warm_revisions(&full)?;
-        for (path, stamp, full_path) in resolved {
-            if copy_revision(&full_path)? == *stamp {
+        for (path, stamp) in &g.outputs {
+            if stamp.is_some() && copy_revision(&crate::checked_under(root, path).map_err(std::io::Error::other)?)? == *stamp {
                 paths.insert(path.clone());
             }
         }

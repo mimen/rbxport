@@ -1433,8 +1433,7 @@ impl Publication {
             }
             let batchable = !moves.contains_key(&entry.path)
                 && !is_appledouble(&entry.path)
-                && !fork_fast::is_catalog_or_record(&entry.path)
-                && ((entry.present && entry.had_target == Some(false)) || !entry.present);
+                && !fork_fast::is_catalog_or_record(&entry.path);
             if !batchable {
                 batch.flush()?;
             }
@@ -1504,7 +1503,8 @@ impl Publication {
                             )));
                         }
                         // fork: pulled sticks. The name is never without a file: the new image replaces it below.
-                        if !previous.try_exists()? && !fork_keep::copy(&target, &previous).map_err(at("keep the previous", &target))? {
+                        // rbxport's own manifest is never read by players, so set it aside with a zero-copy rename.
+                        if !previous.try_exists()? && (fork_fast::is_manifest(&entry.path) || !fork_keep::copy(&target, &previous).map_err(at("keep the previous", &target))?) {
                             if let Some(parent) = previous.parent() {
                                 create_dir_all(parent)?;
                             }

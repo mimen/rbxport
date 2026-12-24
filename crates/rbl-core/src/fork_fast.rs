@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 
 use crate::durable::{at, flush, plain_sync, sync_dir, unsupported};
 
-const PARALLEL_SYNC_MIN: usize = 8;
-const SYNC_WORKERS: usize = 8;
+/// Whether `path` is the rbxport manifest (never read by a CDJ/player).
+pub(crate) fn is_manifest(path: &Path) -> bool {
+    path.ends_with("rbxport/manifest.json")
+}
 
 /// Whether `path` is a player catalog, its SQLite companion, or the rbxport
 /// manifest. Those always flush individually in publication order.
@@ -27,7 +29,7 @@ pub(crate) fn is_catalog_or_record(path: &Path) -> bool {
     path.parent()
         .and_then(Path::file_name)
         .is_some_and(|dir| dir == "rekordbox")
-        || path.ends_with("rbxport/manifest.json")
+        || is_manifest(path)
 }
 
 /// Atomic file write using `plain_sync` (no `F_FULLFSYNC`), for internal
@@ -52,51 +54,15 @@ pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn plain_sync_files(stage: &Path, files: &[PathBuf]) -> io::Result<()> {
-    let sync_one = |path: &PathBuf| -> io::Result<()> {
+    for path in files {
         let image = stage.join(path);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&image)
             .and_then(|file| plain_sync(&file))
-            .map_err(at("flush", &image))
-    };
-    if files.len() < PARALLEL_SYNC_MIN {
-        for path in files {
-            sync_one(path)?;
-        }
-        return Ok(());
+            .map_err(at("flush", &image))?;
     }
-    let chunk_size = files.len().div_ceil(SYNC_WORKERS);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || -> io::Result<()> {
-                    for path in chunk {
-                        sync_one(path)?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        let mut first_err: Option<io::Error> = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(io::Error::other("staged sync worker panicked"));
-                    }
-                }
-            }
-        }
-        first_err.map_or(Ok(()), Err)
-    })
+    Ok(())
 }
 
 fn plain_sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
@@ -107,59 +73,22 @@ fn plain_sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        let sync_one = |dir: &PathBuf| -> io::Result<()> {
+        for dir in dirs {
             if let Err(error) = std::fs::File::open(dir).and_then(|file| plain_sync(&file)) {
                 if !unsupported(&error) {
                     return Err(error);
                 }
             }
-            Ok(())
-        };
-        if dirs.len() < PARALLEL_SYNC_MIN {
-            for dir in dirs {
-                sync_one(dir)?;
-            }
-            return Ok(());
         }
-        let chunk_size = dirs.len().div_ceil(SYNC_WORKERS);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = dirs
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || -> io::Result<()> {
-                        for dir in chunk {
-                            sync_one(dir)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            let mut first_err: Option<io::Error> = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(io::Error::other("directory sync worker panicked"));
-                        }
-                    }
-                }
-            }
-            first_err.map_or(Ok(()), Err)
-        })
+        Ok(())
     }
 }
 
-/// Flushes every staged file and directory with a blocking `fsync` (in
-/// parallel when many entries are staged), then issues a single drive-cache
-/// barrier (`F_FULLFSYNC` via `durable::flush`) on the last staged file
-/// (or the stage directory when no files are staged).
+/// Flushes every staged file and directory with a blocking `fsync`, then
+/// issues a single drive-cache barrier (`F_FULLFSYNC` via `durable::flush`)
+/// on the last staged file (or the stage directory when no files are staged).
 ///
+/// Kept single-threaded to avoid macOS FSKit lock contention on FAT32/exFAT.
 /// Any real I/O error on a file fails immediately, naming that file, as the
 /// serial path does. Directory `ENOTSUP` is skipped, as in `sync_dirs`.
 pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[PathBuf]) -> io::Result<()> {
@@ -178,8 +107,7 @@ pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[Path
         .write(true)
         .open(&last)
         .and_then(|file| flush(&file))
-        .map_err(at("flush", &last))?;
-    sync_dir(stage)
+        .map_err(at("flush", &last))
 }
 
 /// Accumulates parent directories modified by a contiguous batch of `New` or
