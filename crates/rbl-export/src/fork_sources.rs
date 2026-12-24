@@ -81,6 +81,23 @@ pub(crate) fn ready(local: &Path) -> std::io::Result<()> {
     fetch.map_or(Ok(()), |fetch| fetch(local))
 }
 
+/// Fetches the songs that are another file on the host than the one the stick
+/// was filled from. Matching a song with the stick's copy tries whether a
+/// changed one opens. A placeholder does not, so the song was taken for lost
+/// and the stick kept the old recording. The exporter reads each of these
+/// anyway, to see whether its sound changed.
+pub(crate) fn fetch_changed(tracks: &[SourceTrack], previous: Option<&Manifest>) -> std::io::Result<()> {
+    let Some(inputs) = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.inputs) else { return Ok(()) };
+    for track in tracks {
+        let source = track.source_path.as_path();
+        let Some(now) = revision(source) else { continue };
+        if inputs.get(&*source.to_string_lossy()).is_some_and(|then| then.as_ref() != Some(&now)) {
+            ready(source)?;
+        }
+    }
+    Ok(())
+}
+
 /// What the host calls this file, for anything recorded or hashed.
 pub(crate) fn name(local: &Path) -> Cow<'_, Path> {
     sources().local.get(local).map_or(Cow::Borrowed(local), |source| Cow::Owned(source.name.clone()))
