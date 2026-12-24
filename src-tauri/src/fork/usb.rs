@@ -332,11 +332,32 @@ pub async fn file(request: Request) -> Response {
     let Some(path) = path.filter(|path| SERVED.lock().contains(path)) else {
         return refuse(StatusCode::NOT_FOUND, "notFound", "The host does not serve that file.");
     };
-    if let Some(listed) = query_value(request.uri(), "rev") {
+    let listed = query_value(request.uri(), "rev");
+    if let Some(listed) = &listed {
         let now = rbl_export::incremental::revision_fresh(&path).ok().flatten();
-        if now.is_some_and(|now| fetch::tag(&now) != listed) {
+        if now.is_some_and(|now| fetch::tag(&now) != *listed) {
             return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
         }
+    }
+    // Small files (ANLZ, artwork): read whole and re-verify revision after reading so
+    // the client skips a separate HEAD round-trip per file on high-RTT links.
+    let full_get = request.method() == axum::http::Method::GET
+        && request.headers().get(axum::http::header::RANGE).is_none_or(|v| v.as_bytes() == b"bytes=0-");
+    if full_get && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return refuse(StatusCode::NOT_FOUND, "notFound", "The file is no longer on the host.");
+            }
+            Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
+        };
+        if let Some(listed) = &listed {
+            let now = rbl_export::incremental::revision_fresh(&path).ok().flatten();
+            if !now.is_some_and(|now| fetch::tag(&now) == *listed) {
+                return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
+            }
+        }
+        return (StatusCode::OK, [("x-rbxport-rev-verified", "1")], bytes).into_response();
     }
     match ServeFile::new(path).oneshot(request).await {
         Ok(response) => response.map(Body::new),

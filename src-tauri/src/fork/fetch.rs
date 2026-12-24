@@ -528,12 +528,16 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         status if status.is_server_error() => Ok(Some(Try::Unreadable)),
         _ => Ok(None),
     };
+    let mut verified_on_get = false;
     if have < file.size || file.size == 0 {
         let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={have}-"));
         let asked = if file.size == 0 { ask(reqwest::Method::GET)? } else { asked };
         let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, asked.send())).await? else { return Ok(Try::Dropped) };
         match response.status() {
-            StatusCode::OK => have = 0,
+            StatusCode::OK => {
+                have = 0;
+                verified_on_get = response.headers().get("x-rbxport-rev-verified").is_some();
+            }
             StatusCode::PARTIAL_CONTENT => {}
             status => {
                 if let Some(outcome) = other(status)? {
@@ -544,7 +548,8 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
             }
         }
         *session.heard.lock() = Instant::now();
-        let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).append(have > 0).open(part).map_err(|e| here(&e))?;
+        let file_out = std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).append(have > 0).open(part).map_err(|e| here(&e))?;
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, file_out);
         let mut checked = Instant::now();
         loop {
             let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, response.chunk())).await? {
@@ -564,8 +569,12 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
                 }
             }
         }
+        out.flush().map_err(|e| here(&e))?;
         if have != file.size {
             return if have > file.size { Err(changed()) } else { Ok(Try::Dropped) };
+        }
+        if verified_on_get {
+            return Ok(Try::Done);
         }
     }
     // An edit in place while the bytes were on their way.
