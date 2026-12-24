@@ -55,6 +55,90 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); });
 
+/** What `near.rs` answers for a host it could not get an answer from. */
+const noAnswer = () => Promise.resolve(new Response(null, { status: 502 }));
+
+describe("a host that did not answer", () => {
+  it("does not count as one that did", async () => {
+    const { watchHost, call } = await page();
+    let recovered = 0;
+    let refuse: (response: Response) => void = () => {};
+    host = () => new Promise((resolve) => { refuse = resolve; });
+    const early = call("playlist_tree").catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    reached = { reason: "timedOut", message: "No answer in 3 seconds." };
+    const link = watchHost(() => { recovered += 1; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link?.state().status).toBe("unreachable");
+    refuse(new Response(null, { status: 502 }));
+    await early;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recovered, "the window reloads for a host that is still away").toBe(0);
+    expect(link?.state().status).toBe("unreachable");
+  });
+
+  it("is checked, and named to the person", async () => {
+    const { watchHost, call } = await page();
+    const link = watchHost(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link?.state().status).toBe("connected");
+    host = noAnswer;
+    reached = { reason: "refused", message: "Connection refused" };
+    await expect(call("playlist_tree")).rejects.toMatchObject({ kind: "remote", message: expect.stringContaining("host.example.ts.net") });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link?.state()).toMatchObject({ status: "unreachable", reason: "refused" });
+  });
+});
+
+describe("news missed while the events socket was down", () => {
+  it("is made up for once it is back", async () => {
+    const { remoteSubscribe, call } = await page();
+    const heard: unknown[] = [];
+    remoteSubscribe("library:changed", (generation) => heard.push(generation));
+    await vi.advanceTimersByTimeAsync(0);
+    Socket.last.onopen();
+    const rows = (rating: number): Answer => (url) => {
+      if (url.endsWith("open_view")) return Promise.resolve(Response.json({ viewId: 1, len: 200 }));
+      if (url.endsWith("library_summary")) return Promise.resolve(Response.json({ generation: rating }));
+      return Promise.resolve(Response.json(Array.from({ length: 200 }, (_, id) => ({ id, rating }))));
+    };
+    host = rows(1);
+    await call("open_view", {});
+    const first = () => call<{ rating: number }[]>("fetch_rows", { viewId: 1, offset: 0, len: 64 }).then((page) => page[0]?.rating);
+    await first();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first()).toBe(1);
+
+    // The Wi-Fi drops. The library's Mac changes a rating and says so to nobody.
+    Socket.last.onclose();
+    host = rows(5);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(Socket.all).toHaveLength(2);
+    Socket.last.onopen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first(), "the row as the library has it").toBe(5);
+    expect(heard, "the page is told to read the library again").toEqual([5]);
+  });
+});
+
+describe("a watched value", () => {
+  it("is never replaced by an older answer that comes late", async () => {
+    const { remoteSubscribe, call } = await page();
+    remoteSubscribe("library:changed", () => {});
+    await vi.advanceTimersByTimeAsync(0);
+    Socket.last.onopen();
+    Socket.last.says("rbxfork:alive");
+    let answer: (response: Response) => void = () => {};
+    host = () => new Promise((resolve) => { answer = resolve; });
+    const late = call("library_summary");
+    await vi.advanceTimersByTimeAsync(0);
+    Socket.last.says("rbxfork:state", { command: "library_summary", value: { trackCount: 2 } });
+    answer(Response.json({ trackCount: 1 }));
+    await late;
+    await expect(call("library_summary")).resolves.toEqual({ trackCount: 2 });
+  });
+});
+
 describe("where a command runs", () => {
   it("looks at a stick on the Mac it is plugged into", async () => {
     const { call } = await page();

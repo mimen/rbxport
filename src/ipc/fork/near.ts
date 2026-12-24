@@ -90,6 +90,14 @@ export function createRowStore(get: Get) {
     forget() {
       for (const view of [...lists.keys()]) drop(view);
     },
+
+    /** Reads each list again from its next ask on. For when news may have been missed and the lists may still stand. */
+    renew() {
+      for (const [view, list] of lists) {
+        list.gone = true;
+        lists.set(view, { len: list.len, columns: null, spans: new Map(), gone: false });
+      }
+    },
   };
 }
 

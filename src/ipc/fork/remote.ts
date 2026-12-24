@@ -249,6 +249,8 @@ export function reachHost(host: RemoteHost): Promise<string> {
   return base;
 }
 
+const unreached = (host: RemoteHost) => `Could not reach the library host ${hostName(host)}.`;
+
 async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {}): Promise<Response> {
   try {
     return await fetch(`${await reachHost(host)}${path}`, {
@@ -262,13 +264,13 @@ async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {})
     });
   } catch (error) {
     if (error instanceof IpcError) throw error;
-    throw new IpcError({ kind: "remote", message: `Could not reach the library host ${hostName(host)}.` });
+    throw new IpcError({ kind: "remote", message: unreached(host) });
   }
 }
 
-async function refusal(response: Response): Promise<IpcError> {
+async function refusal(response: Response, host?: RemoteHost): Promise<IpcError> {
   const body: unknown = await response.json().catch(() => null);
-  return new IpcError(body ?? { kind: "remote", message: `The library host answered ${response.status}.` });
+  return new IpcError(body ?? { kind: "remote", message: response.status === 502 && host ? unreached(host) : `The library host answered ${response.status}.` });
 }
 
 /** Set by `watchHost` in every window; only the main one shows it. */
@@ -284,6 +286,12 @@ let link: Link | null = null;
 const WATCHED: ReadonlySet<string> = new Set(["backup_progress", "library_summary"]);
 const watched = new Map<string, unknown>();
 let watching = false;
+/** Counts what came in since, so an answer that was overtaken on its way is not kept. */
+let news = 0;
+const forgetWatched = () => {
+  news += 1;
+  watched.clear();
+};
 
 /** The rows of the open lists, and the songs on screen. */
 const held = createRowStore(async (path) => {
@@ -318,12 +326,13 @@ async function askHost<T>(host: RemoteHost, command: string, args?: InvokeArgs):
   const state = link?.state();
   if (state?.status === "unreachable") throw new IpcError({ kind: "remote", message: state.message });
   if (!WATCHED.has(command)) {
-    watched.clear();
-    return nearHost<T>(host, command, args).finally(() => watched.clear());
+    forgetWatched();
+    return nearHost<T>(host, command, args).finally(forgetWatched);
   }
   if (watching && watched.has(command)) return { ...(watched.get(command) as object) } as T;
+  const before = news;
   const answer = await callHost<T>(host, command, args);
-  watched.set(command, { ...answer });
+  if (before === news) watched.set(command, { ...answer });
   return answer;
 }
 
@@ -333,9 +342,10 @@ async function callHost<T>(host: RemoteHost, command: string, args?: InvokeArgs)
       link?.failed();
       throw error;
     });
-  if (response.status === 401 || response.status === 409) link?.failed();
+  // 502 is this Mac's own proxy (`near.rs`): the host did not answer.
+  if (response.status === 401 || response.status === 409 || response.status === 502) link?.failed();
   else link?.answered();
-  if (!response.ok) throw await refusal(response);
+  if (!response.ok) throw await refusal(response, host);
   if (response.headers.get("content-type")?.includes("json")) return (await response.json()) as T;
   return (await response.arrayBuffer()) as T;
 }
@@ -391,6 +401,21 @@ const hostEvents = (() => {
   let socket: WebSocket | null = null;
   let started = false;
   let failures = 0;
+  let opened = false;
+
+  const tell = (event: string, payload: unknown) => {
+    for (const listener of listeners.get(event) ?? []) listener(payload);
+  };
+
+  // The host tells nobody twice, so what it said while the socket was down is
+  // made up for: everything is read again, as after an edit.
+  const catchUp = (host: RemoteHost) => {
+    held.renew();
+    forgetWatched();
+    tell("tag-list:changed", null);
+    tell("played:changed", null);
+    void callHost<{ generation: number }>(host, "library_summary").then(({ generation }) => tell("library:changed", generation)).catch(() => {});
+  };
 
   const send = (message: object) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -411,8 +436,8 @@ const hostEvents = (() => {
       url.searchParams.set("token", host.token);
       url.searchParams.set("v", BUILD_VERSION);
       url.searchParams.set("c", String(COMPAT));
-      const opened = new WebSocket(url);
-      socket = opened;
+      const next = new WebSocket(url);
+      socket = next;
       let open = false;
       let over = false;
       let silence: ReturnType<typeof setTimeout> | undefined;
@@ -421,7 +446,7 @@ const hostEvents = (() => {
         over = true;
         clearTimeout(silence);
         watching = false;
-        watched.clear();
+        forgetWatched();
         // One that never opened is the host still away, and the link is already checking.
         if (open) link?.failed();
         retry(host);
@@ -429,16 +454,18 @@ const hostEvents = (() => {
       const heard = () => {
         clearTimeout(silence);
         // A socket to a sleeping host never closes by itself.
-        silence = setTimeout(() => { ended(); opened.close(); }, SILENCE_MS);
+        silence = setTimeout(() => { ended(); next.close(); }, SILENCE_MS);
       };
-      opened.onopen = () => {
+      next.onopen = () => {
         open = true;
         failures = 0;
         link?.answered();
         for (const event of listeners.keys()) send({ listen: event });
         send({ watch: true });
+        if (opened) catchUp(host);
+        opened = true;
       };
-      opened.onmessage = (message) => {
+      next.onmessage = (message) => {
         const { event, payload } = JSON.parse(String(message.data)) as { event: string; payload: unknown };
         if (watching || event === "rbxfork:alive") heard();
         if (event === "rbxfork:alive") {
@@ -447,15 +474,16 @@ const hostEvents = (() => {
         }
         if (event === "rbxfork:state") {
           const { command, value } = payload as { command: string; value: unknown };
+          news += 1;
           if (WATCHED.has(command)) watched.set(command, value);
           return;
         }
         // Any news but a progress report may show in a row.
         if (!event.endsWith(":progress")) held.forget();
-        if (event === "library:changed") watched.clear();
-        for (const listener of listeners.get(event) ?? []) listener(payload);
+        if (event === "library:changed") forgetWatched();
+        tell(event, payload);
       };
-      opened.onclose = ended;
+      next.onclose = ended;
     }).catch(() => retry(host));
   };
 
