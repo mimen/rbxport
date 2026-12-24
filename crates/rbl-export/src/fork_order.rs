@@ -59,15 +59,24 @@ pub(crate) fn sort(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path, m
 /// publication makes upstream copy each song to its new name instead of
 /// renaming it, so the old libraries can still play it until they are
 /// replaced. None when the stick has no room for both.
-pub(crate) fn old_names(destination: &Path, moves: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+///
+/// `files` is what else is published. A name one of those takes is left out:
+/// upstream copies that song itself, and reports it as copied.
+pub(crate) fn old_names(destination: &Path, stage: &Path, files: &[PathBuf], moves: &[(PathBuf, PathBuf)]) -> std::io::Result<Vec<PathBuf>> {
     const SPARE: u64 = 64 * 1024 * 1024;
     let size: u64 = moves.iter().filter_map(|(from, _)| std::fs::metadata(destination.join(from)).ok()).map(|meta| meta.len()).sum();
     if fs2::available_space(destination).is_ok_and(|free| free < size.saturating_add(SPARE)) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    // One file under two spellings has only one name to keep.
-    moves.iter().filter(|(from, to)| crate::path_key(&from.to_string_lossy()) != crate::path_key(&to.to_string_lossy()))
-        .map(|(from, _)| from.clone()).collect()
+    let published = rbl_core::durable::RelocationPaths::new(files)?;
+    let mut kept = Vec::new();
+    for (from, to) in moves {
+        // One file under two spellings has only one name to keep.
+        if crate::path_key(&from.to_string_lossy()) != crate::path_key(&to.to_string_lossy()) && !published.overlaps(destination, Some(stage), from)? {
+            kept.push(from.clone());
+        }
+    }
+    Ok(kept)
 }
 
 /// What publication copied, less the songs that only changed their name: for
