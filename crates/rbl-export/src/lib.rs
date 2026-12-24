@@ -21,6 +21,7 @@ pub mod flac_seek;
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 pub mod fork_sources; // fork: remote-usb
+mod fork_window; // fork: fast-write
 pub mod manifest;
 pub mod incremental;
 pub mod cache;
@@ -1554,7 +1555,7 @@ fn render_export_analysis(
     if extension.eq_ignore_ascii_case("DAT") && !converted {
         if let Some(at) = parsed.sections.iter().position(rbl_anlz::pvbr::is_empty_table) {
             if index_audio.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3")) { fork_sources::ready(index_audio)?; } // fork: remote-usb
-            if let Some(table) = rbl_anlz::pvbr::from_path(index_audio) {
+            if let Some(table) = fork_window::seek_table(index_audio) { // fork: fast-write
                 parsed.sections[at] = table;
             }
         }
