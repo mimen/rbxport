@@ -486,6 +486,29 @@ fn replaced(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMa
         .cloned().collect()
 }
 
+/// The host's files that it has and could not read the last time. The stick's
+/// record lists the revision they had, so the exporter would find nothing to
+/// do, for good. It is told that they have changed since.
+fn unread(stick: &Path, tracks: &[rbl_export::SourceTrack], files: &[HostFile], places: &Places<'_>) -> HashSet<PathBuf> {
+    let Some(record) = rbl_export::Manifest::load(stick) else { return HashSet::new() };
+    let Some(generation) = &record.generation else { return HashSet::new() };
+    // What cannot be read here is a placeholder, which nobody may open.
+    let warned = |song: bool| -> HashSet<u64> {
+        generation.warnings.iter().filter(|w| if song { w.reason == "source-unavailable" } else { w.detail.as_deref().is_some_and(|d| d.contains("Permission denied")) })
+            .map(|w| w.track_id).collect()
+    };
+    let (songs, analyses) = (warned(true), warned(false));
+    let held: HashSet<u64> = record.tracks.iter().map(|track| track.library_id).collect();
+    let wanted: HashSet<&Path> = tracks.iter().flat_map(|track| [
+        (songs.contains(&track.id) || !held.contains(&track.id)).then_some(track.source_path.as_path()),
+        track.analysis_source.as_deref().filter(|_| analyses.contains(&track.id)),
+    ]).flatten().collect();
+    // The record names the host's files, or this Mac's while another stick is being filled.
+    let then = |file: &HostFile| [file.path.clone(), places.of(&file.path)].iter().find_map(|path| generation.inputs.get(&*path.to_string_lossy()));
+    files.iter().filter(|file| wanted.contains(&*file.path) && then(file).is_some_and(|then| then.as_ref() == Some(&file.revision())))
+        .map(|file| file.path.clone()).collect()
+}
+
 /// What the person looked at before asking for this. Nothing else is written.
 #[derive(Default)]
 struct Reviewed {
@@ -535,13 +558,21 @@ fn write_from_host<R: Runtime>(
         let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts, library_context: library_context.map(str::to_owned) };
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
         let places = Places::new(&cache, &answer.files);
-        let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (places.of(&f.path), f.revision())).collect();
         let mut selection = answer.selection;
+        let unread = unread(stick, &selection.tracks, &answer.files, &places);
+        let revision = |file: &HostFile| {
+            let mut revision = file.revision();
+            if unread.contains(&file.path) {
+                revision.changed = Some(revision.changed.unwrap_or(0) + 1);
+            }
+            revision
+        };
+        let revisions: HashMap<PathBuf, FileRevision> = answer.files.iter().map(|f| (places.of(&f.path), revision(f))).collect();
         let named: HashSet<PathBuf> = selection.tracks.iter().flat_map(input_paths).map(|name| places.of(&name)).filter(|path| !path.as_os_str().is_empty()).collect();
         let wanted = named.into_iter().map(|path| { let tag = revisions.get(&path).map_or_else(String::new, fetch::tag); (path, tag) }).collect();
         // Kept until the stick is written.
         let Some(held) = fetch::hold(wanted, &reservation.cancel).map_err(fetch::Stop::into_error)? else { continue };
-        fetch::register(&answer.files, &reservation.cancel, |path| places.of(path)).map_err(fetch::Stop::into_error)?;
+        fetch::register(&answer.files, &reservation.cancel, |path| places.of(path), revision).map_err(fetch::Stop::into_error)?;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
             for name in input_paths(track) {

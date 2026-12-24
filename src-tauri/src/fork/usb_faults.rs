@@ -624,3 +624,34 @@ async fn a_stick_set_to_be_backed_up_is_not_ejected_without() {
     assert!(backed_up.report.is_some() && !backed_up.ejected, "{:?}", backed_up.error);
     assert_ne!(backed_up.eject_error, plain.eject_error, "it went on to the eject without the backup");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_host_could_not_read_once_comes_with_the_next_sync() {
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let disk = Arc::clone(&failing);
+    let world = World::new(move |_, request| {
+        let path = wanted(request).filter(|_| disk.load(Ordering::SeqCst))?;
+        let bad = path.ends_with("Träck 2.wav") || path.ends_with("004/00000004/ANLZ0000.DAT");
+        bad.then(|| (StatusCode::INTERNAL_SERVER_ERROR, "Input/output error").into_response())
+    }).await;
+    // On a stick that has neither yet, and then on one that has older ones.
+    let first = world.sync().await;
+    assert_ne!(said(&first), "skipped [], failed 0, warned [], verified true");
+    failing.store(false, Ordering::SeqCst);
+    let next = world.sync().await;
+    world.as_the_host_would(&next, "a new song and a new grid").await;
+
+    let song = world.dir.path().join("music/Träck 2.wav");
+    wav(&song, 151);
+    load(&world.state, &world.location);
+    let arrived = || contents(world.stick.path()).into_values().any(|held| held == blake3::hash(&std::fs::read(&song).unwrap()).to_string());
+    failing.store(true, Ordering::SeqCst);
+    let first = world.sync().await;
+    assert!(!arrived() && said(&first).contains("source-unavailable"), "{}", said(&first));
+    failing.store(false, Ordering::SeqCst);
+    let next = world.sync().await;
+    assert!(arrived(), "the new recording never comes: {next:?}");
+    // And then there is nothing left to do.
+    world.sync().await.unwrap();
+    assert!(world.sync().await.unwrap().up_to_date);
+}

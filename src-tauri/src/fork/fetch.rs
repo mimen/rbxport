@@ -507,8 +507,8 @@ fn placeholder(local: &Path, file: &HostFile) -> std::io::Result<()> {
     std::fs::rename(&made, local)
 }
 
-/// Registers `files` with the exporter, each at `local(path)`.
-pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -> PathBuf) -> Result<(), Stop> {
+/// Registers `files` with the exporter, each at `local(path)` and as of `revision(file)`.
+pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -> PathBuf, revision: impl Fn(&HostFile) -> FileRevision) -> Result<(), Stop> {
     if let Some(file) = files.first() {
         make_room(&local(&file.path), 0);
     }
@@ -524,7 +524,7 @@ pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -
             placeholder(&path, file).map_err(|e| Stop::Failed(AppError::internal(format!("Could not prepare this Mac's copy of {}: {e}", file.path.display()))))?;
         }
         FILES.lock().insert(path.clone(), file.clone());
-        rbl_export::fork_sources::register(path, file.path.clone(), file.revision(), file.probe.clone(), Arc::clone(&fetch));
+        rbl_export::fork_sources::register(path, file.path.clone(), revision(file), file.probe.clone(), Arc::clone(&fetch));
     }
     Ok(())
 }
@@ -872,7 +872,7 @@ mod tests {
         let file = HostFile { path: "/host/Music/a.mp3".into(), size: size as u64, modified_ns: 1_700_000_000_000_000_005, revision: Some(revision), probe: None };
         // Never let go, so no other test's end clears what this one registered.
         std::mem::forget(hold(vec![(local.clone(), tag(&file.revision()))], &AtomicBool::new(false)).unwrap());
-        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone()).unwrap();
+        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone(), HostFile::revision).unwrap();
         (local, file)
     }
 
@@ -1032,9 +1032,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (local, file) = song(dir.path(), 10);
         let node = std::fs::metadata(&local).unwrap().ino();
-        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone()).unwrap();
+        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone(), HostFile::revision).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().ino(), node);
-        register(&[HostFile { size: 11, revision: None, ..file }], &AtomicBool::new(false), |_| local.clone()).unwrap();
+        register(&[HostFile { size: 11, revision: None, ..file }], &AtomicBool::new(false), |_| local.clone(), HostFile::revision).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
     }
 
@@ -1068,7 +1068,7 @@ mod tests {
         let (local, file) = song(dir.path(), 10);
         let _theirs = Claim::take(&local, &|| false).unwrap();
         let mine = local.clone();
-        let stop = ends(Duration::from_secs(2), move || register(&[file], &AtomicBool::new(true), |_| mine.clone())).expect("it hangs");
+        let stop = ends(Duration::from_secs(2), move || register(&[file], &AtomicBool::new(true), |_| mine.clone(), HostFile::revision)).expect("it hangs");
         assert!(matches!(stop, Err(Stop::Cancelled)));
     }
 
