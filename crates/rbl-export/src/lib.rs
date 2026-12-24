@@ -1726,9 +1726,24 @@ fn export_cancellable_inner(
     let db_dir = destination.join(root_name).join("rekordbox");
     catalogs::require_no_catalog_rollback_journal(&db_dir)?;
     if expected.is_none() {
-        rbl_core::durable::create_dir_all(destination.join("Contents"))?;
-        rbl_core::durable::create_dir_all(destination.join(root_name).join("USBANLZ"))?;
-        rbl_core::durable::create_dir_all(&db_dir)?;
+        // fork: fast-write. Create the three top-level folders with one drive barrier instead of three.
+        let dirs = [destination.join("Contents"), destination.join(root_name).join("USBANLZ"), db_dir.clone()];
+        let mut created = Vec::new();
+        for dir in &dirs {
+            let mut cur = dir.as_path();
+            while !cur.exists() {
+                if let Some(p) = cur.parent().filter(|p| !p.as_os_str().is_empty()) { created.push(p.to_path_buf()); }
+                let Some(p) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else { break };
+                cur = p;
+            }
+            std::fs::create_dir_all(dir)?;
+        }
+        if !created.is_empty() {
+            created.sort();
+            created.dedup();
+            let refs: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
+            rbl_core::durable::sync_dirs(&refs)?;
+        }
     }
 
     if destination.join(PUBLICATION).exists() {
@@ -2959,7 +2974,12 @@ fn export_cancellable_inner(
         .unwrap_or_default();
     let structure = incremental::manifest_structure(&manifest)?;
     if let Some(g) = &mut manifest.generation { g.structure = structure; }
-    manifest.save_at(publication.stage(), root_name)
+    // fork: fast-write. Stage manifest directly; Publication::commit flushes the stage.
+    (|| -> std::io::Result<()> {
+        let path = publication.stage().join(root_name).join("rbxport/manifest.json");
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::write(&path, serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?)
+    })()
     .map_err(context("Could not write the rbxport manifest".to_owned()))?;
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
     let mut files = staged_files(publication.stage(), &named)?;
@@ -3641,9 +3661,8 @@ fn write_one_library(
     } else {
         fresh()
     };
-    // An export is written into a fresh directory, but a resumed one may find
-    // the previous attempt's file; replacing it is correct, keeping it is not.
-    let staging = tempfile::tempdir_in(db_dir)?;
+    // fork: fast-write. Build SQLite on fast local temp, then copy once into stage (Publication flushes stage).
+    let staging = tempfile::tempdir().or_else(|_| tempfile::tempdir_in(db_dir))?;
     let staged = staging.path().join("exportLibrary.db");
     let mut builder = Builder::create_with(&staged, &settings).map_err(ExportError::from)?;
 
@@ -3725,7 +3744,8 @@ fn write_one_library(
     }
     let created = rbl_core::time::local_date();
     builder.finish(&settings.device_name, &created, master_db_id).map_err(ExportError::from)?;
-    rbl_core::durable::replace(&staged, &path).map_err(context("could not write exportLibrary.db: could not stage it".into()))?;
+    let _ = std::fs::remove_file(&path);
+    std::fs::copy(&staged, &path).map_err(context("could not write exportLibrary.db: could not stage it".into()))?;
     Ok(())
 }
 
@@ -4043,9 +4063,44 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
         return Err(CopyIoError::Destination(std::io::Error::new(std::io::ErrorKind::StorageFull, "Not enough space to stage the audio while keeping the previous library")));
     }
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let staging = tempfile::NamedTempFile::new_in(parent).map_err(CopyIoError::Destination)?;
-    let mut target = staging.reopen().map_err(CopyIoError::Destination)?;
+    // fork: fast-write. Staged copies (!durable) write directly into the private stage without
+    // per-file NamedTempFile+rename, and small files (artwork) avoid thread spawn and 1 MiB allocs.
+    if !durable && total <= 256 * 1024 {
+        let mut target = std::fs::File::create(to).map_err(CopyIoError::Destination)?;
+        let mut buf = [0_u8; 64 * 1024];
+        let mut written: u64 = 0;
+        let run = (|| -> std::result::Result<(), CopyIoError> {
+            loop {
+                if !progress(written, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
+                #[cfg(all(test, any(unix, windows)))]
+                inject_copy_error(from, CopyFault::Read).map_err(CopyIoError::Source)?;
+                let read = source.read(&mut buf).map_err(CopyIoError::Source)?;
+                if read == 0 { break; }
+                let slice = &buf[..read];
+                incremental::read_bytes(from, read as u64);
+                for byte in slice { hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3); }
+                target.write_all(slice).map_err(CopyIoError::Destination)?;
+                written += read as u64;
+            }
+            if !progress(written, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
+            #[cfg(all(test, any(unix, windows)))]
+            inject_copy_error(from, CopyFault::Persist).map_err(CopyIoError::Destination)?;
+            Ok(())
+        })();
+        drop(target);
+        if let Err(err) = run {
+            let _ = std::fs::remove_file(to);
+            return Err(err);
+        }
+        return Ok((written, hash));
+    }
+    let staging = if durable { Some(tempfile::NamedTempFile::new_in(parent).map_err(CopyIoError::Destination)?) } else { None };
+    let mut target = match &staging {
+        Some(temp) => temp.reopen().map_err(CopyIoError::Destination)?,
+        None => std::fs::File::create(to).map_err(CopyIoError::Destination)?,
+    };
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(COPY_QUEUE);
+    let (recycle_send, recycle_receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(COPY_QUEUE + 1);
     let (ack, acknowledgements) = std::sync::mpsc::channel();
     let mut acknowledged = 0;
     let writer = std::thread::spawn(move || -> std::io::Result<u64> {
@@ -4054,6 +4109,7 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
             target.write_all(&chunk)?;
             total += chunk.len() as u64;
             let _ = ack.send(total);
+            let _ = recycle_send.try_send(chunk);
         }
         if durable { rbl_core::durable::flush(&target)?; }
         Ok(total)
@@ -4062,7 +4118,8 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
         loop {
             if let Some(done) = acknowledgements.try_iter().last() { acknowledged = done; }
             if !progress(acknowledged, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
-            let mut buffer = vec![0_u8; COPY_BUFFER];
+            let mut buffer = recycle_receive.try_recv().unwrap_or_else(|_| Vec::with_capacity(COPY_BUFFER));
+            buffer.resize(COPY_BUFFER, 0);
             #[cfg(all(test, any(unix, windows)))]
             inject_copy_error(from, CopyFault::Read).map_err(CopyIoError::Source)?;
             let read = source.read(&mut buffer).map_err(CopyIoError::Source)?;
@@ -4082,14 +4139,26 @@ fn copy_data_observed(from: &Path, to: &Path, durable: bool, progress: &mut dyn 
     let written = writer
         .join()
         .map_err(|_| CopyIoError::Other(std::io::Error::other("the copy's writer thread panicked")))?
-        .map_err(CopyIoError::Destination)?;
-    read_result?;
-    if !progress(written, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
-    #[cfg(all(test, any(unix, windows)))]
-    inject_copy_error(from, CopyFault::Persist).map_err(CopyIoError::Destination)?;
-    staging.persist(to).map_err(|error| CopyIoError::Destination(error.error))?;
-    if durable { rbl_core::durable::sync_dir(parent).map_err(CopyIoError::Destination)?; }
-    Ok((written, hash))
+        .map_err(CopyIoError::Destination);
+    let finish = (|| -> std::result::Result<u64, CopyIoError> {
+        let written = written?;
+        read_result?;
+        if !progress(written, total) { return Err(CopyIoError::Other(std::io::Error::new(std::io::ErrorKind::Interrupted, "Export stopped"))); }
+        #[cfg(all(test, any(unix, windows)))]
+        inject_copy_error(from, CopyFault::Persist).map_err(CopyIoError::Destination)?;
+        if let Some(staging) = staging {
+            staging.persist(to).map_err(|error| CopyIoError::Destination(error.error))?;
+            if durable { rbl_core::durable::sync_dir(parent).map_err(CopyIoError::Destination)?; }
+        }
+        Ok(written)
+    })();
+    match finish {
+        Ok(written) => Ok((written, hash)),
+        Err(err) => {
+            if !durable { let _ = std::fs::remove_file(to); }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(all(test, any(unix, windows)))]
