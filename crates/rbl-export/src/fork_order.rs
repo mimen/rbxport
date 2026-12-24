@@ -86,6 +86,15 @@ pub(crate) fn still_moved(destination: &Path, kept_names: &[PathBuf], (count, by
     (count.saturating_sub(kept_names.len()), bytes.saturating_sub(kept))
 }
 
+/// Whether a look at an interrupted sync met a file the stick was pulled while
+/// making. Its name is there with nothing behind it, and macOS 15 answers
+/// EINVAL to anything asked of it, even to delete it. It lies in the journal and
+/// says nothing about the library, so it must not stop recovery, or the stick
+/// could never be synced again. An export checks the tags once more after it.
+pub(crate) fn is_scrap(error: &crate::ExportError) -> bool {
+    matches!(error, crate::ExportError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput && error.raw_os_error().is_some())
+}
+
 /// Folds a database's log into it, in one rename, just before the first change.
 /// The log leaves before the database is replaced, and what rekordbox or a
 /// player had only written there would be gone if the stick were pulled in
@@ -133,6 +142,15 @@ pub(crate) fn replaced<'a>(tracks: &[SourceTrack], previous: Option<&'a Manifest
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_the_disk_itself_refuses_is_a_scrap() {
+        use crate::ExportError;
+        #[cfg(unix)]
+        assert!(is_scrap(&ExportError::Io(std::io::Error::from_raw_os_error(22))));
+        assert!(!is_scrap(&ExportError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a malformed journal"))));
+        assert!(!is_scrap(&ExportError::Io(std::io::Error::from_raw_os_error(5))));
+    }
 
     #[test]
     fn songs_arrive_before_the_libraries_and_leave_after_them() {

@@ -62,6 +62,43 @@ pub(crate) fn free_name(root: &Path, prefix: &str) -> PathBuf {
     }
 }
 
+/// Where a folder with a scrap in it ends up. Nothing here removes one.
+const DAMAGED: &str = ".rbxport-damaged-";
+
+/// Deletes a finished journal or an old stage, as far as the stick allows.
+///
+/// A file the stick was pulled while making can be a scrap: a name whose place
+/// on the stick was never taken. macOS 15 will not delete one, and once
+/// another file has that place, deleting the scrap would free it under that
+/// file. So what holds a scrap is put aside for good, with nothing else in it,
+/// for a disk repair to clear.
+pub(crate) fn discard(root: &Path, folder: &Path) {
+    if crate::durable::remove_tree(folder).is_err() && clear(folder, &refused) {
+        let _ = std::fs::rename(folder, free_name(root, DAMAGED));
+    }
+}
+
+fn refused(path: &Path) -> bool {
+    path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::InvalidInput)
+}
+
+/// Removes all it can below `folder`, and says whether it met a scrap.
+fn clear(folder: &Path, is_scrap: &dyn Fn(&Path) -> bool) -> bool {
+    let mut scrap = false;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if is_scrap(&path) {
+            scrap = true;
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            scrap |= clear(&path, is_scrap);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let _ = std::fs::remove_dir(folder);
+    scrap
+}
+
 /// The highest folder above `path` that the stick does not have yet, when all
 /// that is staged in it is new. It can then move into place whole. A folder
 /// made on the stick is written in two parts, its name first, and one pulled
@@ -332,6 +369,23 @@ mod tests {
         drop(publication);
         let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().flatten().map(|entry| entry.file_name()).filter(|name| name.to_string_lossy().contains("rbxport-")).collect();
         assert!(left.iter().all(|name| name == ".rbxport-write.lock"), "{left:?}");
+    }
+
+    #[test]
+    fn a_folder_with_a_scrap_keeps_only_the_scrap() {
+        let root = tempfile::tempdir().unwrap();
+        for path in ["old/.previous/a/one", "old/.previous/two", "old/.sealed/scrap", "old/three"] { put(root.path(), path, b"x"); }
+        let scrap = root.path().join("old/.sealed/scrap");
+        assert!(super::clear(&root.path().join("old"), &|path| path == scrap));
+        let left = |folder: &str| std::fs::read_dir(root.path().join(folder)).unwrap().count();
+        assert!(scrap.exists());
+        assert_eq!((left("old"), left("old/.sealed")), (1, 1));
+        assert!(!super::clear(&root.path().join("old"), &|_| false));
+        assert!(!root.path().join("old").exists());
+        // What was put aside is not a leftover to a later publication.
+        put(root.path(), ".rbxport-damaged-7/.sealed/scrap", b"x");
+        drop(Publication::new(root.path(), ".journal").unwrap());
+        assert!(root.path().join(".rbxport-damaged-7/.sealed/scrap").exists());
     }
 
     #[test]

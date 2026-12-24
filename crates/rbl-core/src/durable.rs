@@ -1399,7 +1399,7 @@ impl Publication {
             std::fs::rename(&journal, &discarded)
                 .map_err(at("set aside the interrupted publication on", root))?;
             sync_dir(root)?;
-            let _ = remove_tree(&discarded);
+            fork_keep::discard(root, &discarded);
         }
         sync_dir(keep)?;
         Ok(Some(kept_paths))
@@ -1639,7 +1639,7 @@ impl Publication {
         // its images stay when this fails.
         sync_dir(root)?;
         // Whatever this leaves, the next publication clears.
-        let _ = remove_tree(&discarded);
+        fork_keep::discard(root, &discarded);
         Ok(())
     }
 }
@@ -1744,7 +1744,7 @@ fn remove_leftovers(root: &Path) {
         let name = entry.file_name();
         let ours = name.to_str().is_some_and(|n| n.starts_with(STAGE_PREFIX) || n.starts_with(RETIRED_PREFIX));
         if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = remove_tree(&entry.path());
+            fork_keep::discard(root, &entry.path()); // fork: pulled sticks
         }
     }
 }

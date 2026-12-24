@@ -1673,7 +1673,9 @@ pub fn check_my_tags_before_recovery(
 /// catalog recovery would leave, merged with `my_tags`, must be describable.
 fn check_settled_my_tags(destination: &Path, my_tags: &[SourceMyTag]) -> Result<()> {
     let pending = destination.join(PUBLICATION).symlink_metadata().is_ok();
-    let device = recovery_dry_run::settled_my_tags(destination).map_err(|error| {
+    let settled = recovery_dry_run::settled_my_tags(destination);
+    if pending && settled.as_ref().is_err_and(fork_order::is_scrap) { return Ok(()); } // fork: pulled sticks
+    let device = settled.map_err(|error| {
         ExportError::Conflict(format!(
             "This USB's library could not be checked for My Tag names that fit before anything was changed ({error}). Nothing on the USB was changed{}.",
             if pending { "; its interrupted sync was not settled" } else { "" },

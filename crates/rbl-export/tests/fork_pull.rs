@@ -257,7 +257,7 @@ fn kept_sticks_recover() {
         let generations = [titles(0..24), titles(12..36)];
         let stick = Mounted::new(&image, dir.path().join("mnt")).unwrap();
         let before = as_a_player(&stick.0, &generations);
-        let recovered = rbl_export::recover(&stick.0).map_err(|e| e.to_string());
+        let recovered = rbl_export::verify(&stick.0).map(|report| report.errors).map_err(|e| e.to_string());
         let after = as_a_player(&stick.0, &generations);
         drop(stick);
         let attached = Command::new("hdiutil").args(["attach", "-nomount"]).arg(&image).output().unwrap();
