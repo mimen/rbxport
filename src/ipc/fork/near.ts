@@ -93,25 +93,41 @@ export function createRowStore(get: Get) {
   };
 }
 
-/** Tells the forward which songs are on screen, a moment after the last one came into view. */
-export function createWarmer(send: (tracks: string[]) => void, later = (run: () => void) => { setTimeout(run, SETTLE_MS); }) {
+/** At most one screen's worth of rows warmed at once, keeping slow-line fetches small. */
+const WARM_WINDOW = 32;
+
+/** Tells the forward which songs are on screen, once scrolling settles. */
+export function createWarmer(
+  send: (tracks: string[]) => void,
+  later: (run: () => void) => () => void = (run) => {
+    const timer = setTimeout(run, SETTLE_MS);
+    return () => { clearTimeout(timer); };
+  },
+) {
   const waiting = new Set<string>();
   const sent = new Set<string>();
-  let asked = false;
+  let cancel: (() => void) | null = null;
   return (track: unknown) => {
     if (typeof track !== "string" || !/^\d+$/.test(track) || sent.has(track)) return;
+    waiting.delete(track);
     waiting.add(track);
-    sent.add(track);
-    if (sent.size > 300) {
-      const oldest = sent.values().next().value;
-      if (oldest !== undefined) sent.delete(oldest);
+    if (waiting.size > WARM_WINDOW) {
+      const oldest = waiting.values().next().value;
+      if (oldest !== undefined) waiting.delete(oldest);
     }
-    if (asked) return;
-    asked = true;
-    later(() => {
-      asked = false;
-      send([...waiting]);
+    cancel?.();
+    cancel = later(() => {
+      cancel = null;
+      const batch = [...waiting];
       waiting.clear();
+      for (const id of batch) {
+        sent.add(id);
+        if (sent.size > 300) {
+          const oldest = sent.values().next().value;
+          if (oldest !== undefined) sent.delete(oldest);
+        }
+      }
+      if (batch.length > 0) send(batch);
     });
   };
 }

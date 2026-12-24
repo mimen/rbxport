@@ -66,12 +66,23 @@ it("tells reads from edits", () => {
   for (const edit of ["set_track_field", "create_playlist", "add_tracks_to_playlist", "analyse_track", "relocate_track", "undo", "reload_library", "track_rate"]) expect(changesNothing(edit), edit).toBe(false);
 });
 
-it("names each song on screen once, together", () => {
+it("names each song on screen once, after scrolling settles, capped to one view", () => {
   const send = vi.fn();
   let run: () => void = () => {};
-  const warm = createWarmer(send, (later) => { run = later; });
+  const cancelled = vi.fn();
+  const warm = createWarmer(send, (later) => {
+    run = later;
+    return cancelled;
+  });
   for (const track of ["1", "2", "1", "file:/x", 5]) warm(track);
+  expect(cancelled).toHaveBeenCalledTimes(2);
   run();
   warm("2");
-  expect(send.mock.calls).toEqual([[["1", "2"]]]);
+  expect(send.mock.calls).toEqual([[["2", "1"]]]);
+
+  for (let i = 10; i < 60; i++) warm(String(i));
+  run();
+  expect(send.mock.calls[1]?.[0]).toHaveLength(32);
+  expect(send.mock.calls[1]?.[0]?.[0]).toBe("28");
+  expect(send.mock.calls[1]?.[0]?.[31]).toBe("59");
 });

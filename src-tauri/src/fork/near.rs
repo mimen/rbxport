@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,11 @@ const PIECE: u64 = 64 * 1024;
 /// Warmed songs at once, few enough that the first ones finish soon on a slow line.
 const WARMING: usize = 6;
 /// Songs remembered, the least recently used forgotten first.
-const SONGS: usize = 400;
+const SONGS: usize = 200;
+/// Preview bytes kept at once; leaves plenty of headroom under the client's 20 GB limit.
+const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Songs warmed from one screen view.
+const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
 pub const REVISION: &str = "x-rbxport-revision";
 
@@ -42,6 +46,7 @@ struct Song {
     revision: String,
     file: Mutex<std::fs::File>,
     held: Mutex<Vec<bool>>,
+    bytes: AtomicU64,
     /// When the host was last asked whether this is still the song.
     checked: Mutex<Option<Instant>>,
     replaced: AtomicBool,
@@ -68,7 +73,10 @@ impl Song {
         }
         let mut held = self.held.lock();
         if let Some(held) = usize::try_from(index).ok().and_then(|index| held.get_mut(index)) {
-            *held = true;
+            if !*held {
+                *held = true;
+                self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -80,6 +88,7 @@ pub struct Near {
     base: String,
     songs: Songs,
     warm: tokio::sync::Semaphore,
+    warm_gen: AtomicU64,
 }
 
 /// Why a song could not be read from the host.
@@ -97,7 +106,12 @@ fn unreachable() -> Response {
 
 impl Near {
     pub fn new(target: &str) -> Arc<Self> {
-        Arc::new(Self { base: format!("http://{target}"), songs: Songs::default(), warm: tokio::sync::Semaphore::new(WARMING) })
+        Arc::new(Self {
+            base: format!("http://{target}"),
+            songs: Songs::default(),
+            warm: tokio::sync::Semaphore::new(WARMING),
+            warm_gen: AtomicU64::new(0),
+        })
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -122,14 +136,23 @@ impl Near {
         songs.0.insert(key.to_owned(), song);
         songs.1.retain(|k| k != key);
         songs.1.push(key.to_owned());
-        while songs.1.len() > SONGS {
+        Self::evict(&mut songs);
+    }
+
+    fn evict(songs: &mut (HashMap<String, Arc<Song>>, Vec<String>)) {
+        let mut total: u64 = songs.0.values().map(|song| song.bytes.load(Ordering::Relaxed)).sum();
+        while songs.1.len() > SONGS || (total > CACHE_BYTES && songs.1.len() > 1) {
             let oldest = songs.1.remove(0);
-            songs.0.remove(&oldest);
+            if let Some(removed) = songs.0.remove(&oldest) {
+                total = total.saturating_sub(removed.bytes.load(Ordering::Relaxed));
+            }
         }
     }
 
     fn forget(&self, key: &str) {
-        self.songs.lock().0.remove(key);
+        let mut songs = self.songs.lock();
+        songs.0.remove(key);
+        songs.1.retain(|k| k != key);
     }
 
     /// Asks the host for `from..=to` of a track, and says what song it is.
@@ -158,6 +181,7 @@ impl Near {
             revision: text(REVISION).unwrap_or_default(),
             file: Mutex::new(tempfile::tempfile().map_err(|_| Lost::Gone)?),
             held: Mutex::new(vec![false; usize::try_from(size.div_ceil(PIECE)).map_err(|_| Lost::Gone)?]),
+            bytes: AtomicU64::new(0),
             checked: Mutex::new(None),
             replaced: AtomicBool::new(false),
         };
@@ -204,6 +228,7 @@ impl Near {
         while let Ok(Some(chunk)) = response.chunk().await {
             pieces.take(&chunk);
         }
+        Self::evict(&mut self.songs.lock());
         Ok(song)
     }
 }
@@ -262,6 +287,14 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
             },
         };
         let whole = request.headers().get(header::RANGE).is_none();
+        if whole && song.size == 0 {
+            let mut response = Response::new(Body::empty());
+            response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            if let Some(kind) = &song.kind {
+                response.headers_mut().insert(header::CONTENT_TYPE, kind.clone());
+            }
+            return response;
+        }
         let Some((from, to)) = (if whole { song.size.checked_sub(1).map(|to| (0, to)) } else { range(request.headers(), song.size) }) else {
             return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", song.size))]).into_response();
         };
@@ -375,12 +408,19 @@ struct Warm {
 
 /// The page shows these tracks. Replaces the request before it.
 async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusCode {
-    for track in asked.tracks.into_iter().take(80).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
+    let generation = near.warm_gen.fetch_add(1, Ordering::Relaxed) + 1;
+    for track in asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
         let (near, token) = (Arc::clone(&near), asked.token.clone());
         tauri::async_runtime::spawn(async move {
             let Ok(_turn) = near.warm.acquire().await else { return };
+            if near.warm_gen.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let key = key(&track, &token);
             let Ok(song) = near.hold(&key, &track, &token, 0, 0).await else { return };
+            if near.warm_gen.load(Ordering::Relaxed) != generation {
+                return;
+            }
             // Sound begins after the tag, which holds the cover and can be long. An MP4's index may be at its end.
             let after = song.piece(0).map_or(0, |head| sound_at(&head));
             let index = after / PIECE;
