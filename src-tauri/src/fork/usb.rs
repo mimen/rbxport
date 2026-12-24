@@ -464,7 +464,7 @@ fn write_from_host<R: Runtime>(
         // Kept until the stick is written.
         let Some(held) = fetch::hold(wanted, &reservation.cancel).map_err(fetch::Stop::into_error)? else { continue };
         tries += 1;
-        fetch::register(&answer.files, |path| cache_path(&cache, path))?;
+        fetch::register(&answer.files, &reservation.cancel, |path| cache_path(&cache, path)).map_err(fetch::Stop::into_error)?;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
             for name in input_paths(track) {

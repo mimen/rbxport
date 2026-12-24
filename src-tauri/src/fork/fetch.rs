@@ -411,7 +411,7 @@ fn placeholder(local: &Path, file: &HostFile) -> std::io::Result<()> {
 }
 
 /// Registers `files` with the exporter, each at `local(path)`.
-pub fn register(files: &[HostFile], local: impl Fn(&Path) -> PathBuf) -> AppResult<()> {
+pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -> PathBuf) -> Result<(), Stop> {
     let fetch: rbl_export::fork_sources::Fetch = Arc::new(|path| {
         SESSION.with_borrow(Clone::clone).map_or(Ok(()), |session| {
             get(&session, path, true).map_err(|stop| std::io::Error::new(std::io::ErrorKind::Interrupted, stop.into_error().message))
@@ -419,9 +419,9 @@ pub fn register(files: &[HostFile], local: impl Fn(&Path) -> PathBuf) -> AppResu
     });
     for file in files {
         let path = local(&file.path);
-        let _claim = Claim::take(&path, &|| false);
+        let _claim = Claim::take(&path, &|| cancel.load(Ordering::Relaxed))?;
         if !fresh(&path, file) {
-            placeholder(&path, file).map_err(|e| AppError::internal(format!("Could not prepare this Mac's copy of {}: {e}", file.path.display())))?;
+            placeholder(&path, file).map_err(|e| Stop::Failed(AppError::internal(format!("Could not prepare this Mac's copy of {}: {e}", file.path.display()))))?;
         }
         FILES.lock().insert(path.clone(), file.clone());
         rbl_export::fork_sources::register(path, file.path.clone(), file.revision(), file.probe.clone(), Arc::clone(&fetch));
@@ -722,7 +722,7 @@ mod tests {
         let file = HostFile { path: "/host/Music/a.mp3".into(), size: size as u64, modified_ns: 1_700_000_000_000_000_005, revision: Some(revision), probe: None };
         // Never let go, so no other test's end clears what this one registered.
         std::mem::forget(hold(vec![(local.clone(), tag(&file.revision()))], &AtomicBool::new(false)).unwrap());
-        register(&[file.clone()], |_| local.clone()).unwrap();
+        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone()).unwrap();
         (local, file)
     }
 
@@ -882,9 +882,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (local, file) = song(dir.path(), 10);
         let node = std::fs::metadata(&local).unwrap().ino();
-        register(&[file.clone()], |_| local.clone()).unwrap();
+        register(&[file.clone()], &AtomicBool::new(false), |_| local.clone()).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().ino(), node);
-        register(&[HostFile { size: 11, revision: None, ..file }], |_| local.clone()).unwrap();
+        register(&[HostFile { size: 11, revision: None, ..file }], &AtomicBool::new(false), |_| local.clone()).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
     }
 
@@ -908,6 +908,16 @@ mod tests {
         let stop = ends(Duration::from_secs(10), move || get(&session, &local, true)).expect("it hangs").unwrap_err();
         let said = stop.into_error().message;
         assert!(said.contains("a.mp3") && said.contains("m5"), "{said}");
+    }
+
+    #[test]
+    fn cancel_works_while_another_stick_downloads_the_same_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, file) = song(dir.path(), 10);
+        let _theirs = Claim::take(&local, &|| false).unwrap();
+        let mine = local.clone();
+        let stop = ends(Duration::from_secs(2), move || register(&[file], &AtomicBool::new(true), |_| mine.clone())).expect("it hangs");
+        assert!(matches!(stop, Err(Stop::Cancelled)));
     }
 
     #[test]
