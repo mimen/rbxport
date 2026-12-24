@@ -28,6 +28,8 @@ const WARMING: usize = 6;
 const SONGS: usize = 200;
 /// Preview bytes kept at once; leaves plenty of headroom under the client's 20 GB limit.
 const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Pieces of one song kept in memory when this Mac's disk takes no more, enough for any one chunk from the host.
+const UNWRITTEN: usize = 32;
 /// Songs warmed from one screen view.
 const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
@@ -46,6 +48,8 @@ struct Song {
     revision: String,
     file: Mutex<std::fs::File>,
     held: Mutex<Vec<bool>>,
+    /// The latest pieces the disk had no room for.
+    unwritten: Mutex<Vec<(u64, Bytes)>>,
     bytes: AtomicU64,
     /// When the host was last asked whether this is still the song.
     checked: Mutex<Option<Instant>>,
@@ -55,7 +59,7 @@ struct Song {
 impl Song {
     fn piece(&self, index: u64) -> Option<Bytes> {
         if !*self.held.lock().get(usize::try_from(index).ok()?)? {
-            return None;
+            return self.unwritten.lock().iter().find(|(at, _)| *at == index).map(|(_, bytes)| bytes.clone());
         }
         let mut bytes = vec![0; usize::try_from(PIECE.min(self.size - index * PIECE)).ok()?];
         let mut file = self.file.lock();
@@ -68,6 +72,11 @@ impl Song {
         {
             let mut file = self.file.lock();
             if file.seek(SeekFrom::Start(index * PIECE)).and_then(|_| file.write_all(bytes)).is_err() {
+                let mut unwritten = self.unwritten.lock();
+                if unwritten.len() == UNWRITTEN {
+                    unwritten.remove(0);
+                }
+                unwritten.push((index, Bytes::copy_from_slice(bytes)));
                 return;
             }
         }
@@ -202,6 +211,7 @@ impl Near {
             revision: text(REVISION).unwrap_or_default(),
             file: Mutex::new(tempfile::tempfile().map_err(|_| Lost::Gone)?),
             held: Mutex::new(vec![false; usize::try_from(size.div_ceil(PIECE)).map_err(|_| Lost::Gone)?]),
+            unwritten: Mutex::default(),
             bytes: AtomicU64::new(0),
             checked: Mutex::new(None),
             replaced: AtomicBool::new(false),
@@ -649,6 +659,31 @@ mod tests {
         assert!(!status.is_success() && !bytes.contains(&2), "{status} {bytes:?}");
         assert_eq!(play(&base, "b", "bytes=200000-200009").await.1, [2; 10], "pressed again");
         assert!(!play(&base, "a", "bytes=0-9").await.0.is_success(), "the first play stays over");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_disk_here_does_not_stop_the_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp3");
+        std::fs::write(&path, vec![1_u8; 300_000]).unwrap();
+        let (target, asked) = host(path.clone(), Arc::new(Mutex::new("one".into()))).await;
+        let near = Near::new(&target);
+        // Its start is held, and nothing more can be written.
+        let mut held = vec![false; 5];
+        held[0] = true;
+        near.remember(&key("7", "t"), Arc::new(Song {
+            size: 300_000, kind: None, revision: "one".into(), file: Mutex::new(std::fs::File::open(&path).unwrap()),
+            held: Mutex::new(held), unwritten: Mutex::default(), bytes: AtomicU64::new(PIECE), checked: Mutex::new(None), replaced: AtomicBool::new(false),
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = near.router();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let whole = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).send().await.unwrap().bytes();
+        let ended = tokio::time::timeout(Duration::from_secs(5), whole).await;
+        assert!(ended.is_ok(), "still asking, {} times so far", asked.load(Ordering::SeqCst));
+        assert_eq!(ended.unwrap().unwrap(), vec![1_u8; 300_000]);
+        assert!(asked.load(Ordering::SeqCst) <= 2, "the rest in one go");
     }
 
     #[tokio::test(flavor = "multi_thread")]
