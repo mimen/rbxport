@@ -307,14 +307,11 @@ async fn two_sticks_at_once_are_both_the_hosts_and_each_song_comes_once() {
     let args: SyncArgs = serde_json::from_value(serde_json::json!({ "playlists": [fixture::playlist_id(0)], "destinations": sticks })).unwrap();
     let reports = tokio::task::spawn_blocking(move || sync_devices(&app, &host, &args)).await.unwrap().unwrap();
     assert_eq!(songs.load(Ordering::SeqCst), N);
+    let mut other = Some(other);
     for report in reports {
+        assert_eq!(world.stick.path().to_str(), Some(&*report.path));
         world.as_the_host_would(&Ok(report.report.unwrap()), &report.path).await;
-        world.stick = tempfile::Builder::new().tempdir().unwrap();
-        for (from, _) in contents(other.path()) {
-            let to = world.stick.path().join(&from);
-            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-            std::fs::copy(other.path().join(&from), to).unwrap();
-        }
+        if let Some(other) = other.take() { world.stick = other }
     }
 }
 
