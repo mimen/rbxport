@@ -502,7 +502,7 @@ export async function appBusy(): Promise<string | null> {
 }
 
 /** The release `goBack` installs; `VERSION` in `steady.rs`. */
-export const STEADY_VERSION = "1.14.1-fork.20261223.2339";
+export const STEADY_VERSION = "1.14.1-fork.20261223.1107";
 
 /** Installs the last proven release and restarts into it. Resolves never, or rejects with why not. */
 export async function goBack(): Promise<void> {

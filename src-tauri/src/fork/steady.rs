@@ -10,7 +10,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 
 /// Its exporter is upstream's own, as in every fork release before it, and it
 /// works with newer builds on other Macs.
-pub const VERSION: &str = "1.14.1-fork.20261223.2339";
+pub const VERSION: &str = "1.14.1-fork.20261223.1107";
 
 fn failed(message: &str, error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Internal, message).with_detail(error.to_string())
