@@ -3030,7 +3030,7 @@ fn export_cancellable_inner(
             if relocated_sources.contains(&candidate) { continue; }
             let unchanged = trusted.contains(&candidate) || previous.as_ref().is_some_and(|m| m.tracks.iter().any(|t| {
                 t.audio.trim_start_matches('/') == candidate && copy_stamp(&under(destination, &candidate)).is_ok_and(|now| same_copy(t.copy_stamp, now))
-            }));
+            })) || fork_order::still_ours(destination, previous.as_ref(), &candidate); // fork: pulled sticks
             if unchanged { files.push(candidate.into()); }
         }
     }

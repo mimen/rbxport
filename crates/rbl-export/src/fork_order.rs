@@ -235,6 +235,18 @@ fn recipe(image: &Path, number: u32) -> crate::Result<String> {
     incremental::digest(&sources.iter().map(|source| Ok((fork_sources::name(source), incremental::revision(source)?))).collect::<std::io::Result<Vec<_>>>()?)
 }
 
+/// Whether an analysis file is still the one the record's sync wrote. For a
+/// set finished after a pull: its record has no receipts, and the files of a
+/// song that then moves on would stay on the stick for good.
+pub(crate) fn still_ours(destination: &Path, previous: Option<&Manifest>, file: &str) -> bool {
+    let file = Path::new(file);
+    let (Some(folder), Some(extension)) = (file.parent(), file.extension().and_then(|extension| extension.to_str())) else { return false };
+    previous.into_iter().flat_map(|manifest| &manifest.tracks)
+        .filter(|track| Path::new(track.anlz_dir.trim_start_matches('/')) == folder)
+        .filter_map(|track| track.analysis_hashes.get(extension))
+        .any(|then| std::fs::read(destination.join(file)).is_ok_and(|bytes| crate::manifest::hash(&bytes) == *then))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
