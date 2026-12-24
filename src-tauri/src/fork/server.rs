@@ -318,15 +318,16 @@ const ROWS_AT_ONCE: u32 = 4096;
 
 /// `GET /rows/<view>?from=&len=&columns=a,b`: what `fetch_rows` answers for
 /// each part of the span, as one list, so a client can hold a whole view.
-async fn rows<R: Runtime>(State(ctx): State<Ctx<R>>, Path(view): Path<u32>, request: Request) -> Response {
-    let number = |key| query_value(request.uri(), key).and_then(|v| v.parse::<u32>().ok());
-    let (Some(from), Some(len)) = (number("from"), number("len").filter(|len| *len <= ROWS_AT_ONCE)) else {
+async fn rows<R: Runtime>(State(ctx): State<Ctx<R>>, Path(view): Path<u32>, uri: axum::http::Uri) -> Response {
+    let from = query_value(&uri, "from").and_then(|v| v.parse::<u32>().ok());
+    let len = query_value(&uri, "len").and_then(|v| v.parse::<u32>().ok()).filter(|len| *len <= ROWS_AT_ONCE);
+    let (Some(from), Some(len)) = (from, len) else {
         return refuse(StatusCode::BAD_REQUEST, "badRequest", "Rows need from and len.");
     };
-    let columns: Vec<String> = query_value(request.uri(), "columns").unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect();
+    let columns: Vec<String> = query_value(&uri, "columns").unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect();
     let mut out = String::from("[");
     for offset in (from..from.saturating_add(len)).step_by(crate::commands::MAX_ROWS as usize) {
-        let part = crate::commands::MAX_ROWS.min(from + len - offset);
+        let part = crate::commands::MAX_ROWS.min(from.saturating_add(len).saturating_sub(offset));
         let args = json!({ "viewId": view, "offset": offset, "len": part, "extraColumns": columns });
         match dispatch(&ctx.app, "fetch_rows".to_owned(), args).await {
             Ok(InvokeResponseBody::Json(rows)) => {
