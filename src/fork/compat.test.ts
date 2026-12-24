@@ -40,6 +40,9 @@ describe("compatibility", () => {
     expect(check(before, shape({ id: "String" }, { from: "u64" })).breaking).toHaveLength(1);
     expect(check(before, shape({ id: "String", note: "Option<String>" }, { from: "u32", to: "Option<u32>" })))
       .toMatchObject({ breaking: [], added: [expect.any(String), expect.any(String)] });
+    const without = (served: string[]) => ({ commands: {}, types: {}, served: new Set(served) });
+    expect(check(before, without([])).breaking).toEqual(["command list is gone"]);
+    expect(check(before, without(["list"])), "a client runs it itself, and an older one can still send it").toMatchObject({ breaking: [], added: [expect.any(String)] });
   });
 });
 

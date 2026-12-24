@@ -136,6 +136,8 @@ export function shared(files, routes) {
   const start = lib.indexOf("generate_handler![");
   const listed = new Set(split(lib.slice(lib.indexOf("[", start) + 1, closing(lib, lib.indexOf("[", start)) - 1)).map((e) => e.split("::").pop().trim()));
   const out = { commands: {}, types: {} };
+  // Not saved: every command the host still takes, whether or not a client sends it.
+  Object.defineProperty(out, "served", { value: listed });
   const visit = (text) => {
     for (const [name] of text.matchAll(/\b[A-Z]\w*/g)) {
       if (out.types[name] || !types[name]) continue;
@@ -167,6 +169,8 @@ export function compare(before, now) {
   const breaking = [], added = [];
   for (const [name, was] of Object.entries(before.commands)) {
     const is = now.commands[name];
+    // One a client now runs itself is still there for an older client.
+    if (!is && now.served?.has(name)) { added.push(`command ${name} is no longer sent`); continue; }
     if (!is) { breaking.push(`command ${name} is gone`); continue; }
     if (answered(is.answer) !== answered(was.answer)) breaking.push(`command ${name} answers ${is.answer}, was ${was.answer}`);
     for (const [arg, type] of Object.entries(was.args)) {
