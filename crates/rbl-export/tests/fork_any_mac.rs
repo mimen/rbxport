@@ -124,3 +124,115 @@ fn a_replaced_song_is_fetched_and_not_taken_for_unreadable() {
         }
     }
 }
+
+/// A library's Mac with one 96 kHz song in it, its analysis and its cover, and a client with nothing of it.
+struct Pair {
+    dir: tempfile::TempDir,
+    client: Client,
+    cache: rbl_export::cache::PreparationCache,
+    song: rbl_export::SourceTrack,
+}
+
+impl Pair {
+    fn new(probes: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for folder in ["stick", "library"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let mut client = Client::new(&home.join("borrowed"));
+        client.probes = probes;
+        let folder = home.join("library");
+        let song = rbl_export::SourceTrack {
+            id: 1, source_path: folder.join("a.aiff"), title: "Song 1".into(), artist: "Ann".into(), sample_rate: 96_000, duration_sec: 1,
+            analysis_source: Some(folder.join("ANLZ0000.DAT")), artwork: Some(folder.join("artwork.jpg")), ..Default::default()
+        };
+        let pair = Self { cache: rbl_export::cache::PreparationCache::new(home.join("cache")), dir, client, song };
+        pair.put_song(1);
+        pair.put_analysis(11);
+        pair.put_cover("sunrise");
+        pair
+    }
+
+    fn stick(&self) -> std::path::PathBuf {
+        self.dir.path().canonicalize().unwrap().join("stick")
+    }
+
+    fn put_song(&self, recording: u32) {
+        std::fs::write(&self.song.source_path, fork_common::audio(true, recording, 1500)).unwrap();
+    }
+
+    fn put_analysis(&self, beat: u32) {
+        for (ext, bytes) in fork_common::analysis(beat) {
+            std::fs::write(self.song.source_path.with_file_name(format!("ANLZ0000.{ext}")), bytes).unwrap();
+        }
+    }
+
+    fn put_cover(&self, name: &str) {
+        for size in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] {
+            std::fs::write(self.song.source_path.with_file_name(size), format!("{name} {size}")).unwrap();
+        }
+    }
+
+    fn sync(&self, compatibility: Option<rbl_export::CompatibilityFormat>, verify_all: bool) -> rbl_export::ExportReport {
+        let source = rbl_export::SyncSource { db_id: 123, tree: vec![rbl_export::SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+        let options = rbl_export::ExportOptions { sync: Some(&source), compatibility, cache: Some(&self.cache), verify_all, ..Default::default() };
+        let list = rbl_export::SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() };
+        let tracks = self.client.tracks(std::slice::from_ref(&self.song));
+        let report = rbl_export::export_with_options(&self.stick(), &tracks, &[list], &[], &options, &mut |_| {}).unwrap();
+        rbl_export::fork_sources::clear();
+        report
+    }
+
+    /// The recording, the beat and the small cover the stick has for the song.
+    fn holds(&self) -> (u32, Option<u32>, String) {
+        let stick = self.stick();
+        let track = rbl_export::Manifest::load(&stick).unwrap().tracks.first().cloned().expect("the song is on the stick");
+        let read = |path: &str| std::fs::read(stick.join(path.trim_start_matches('/'))).unwrap();
+        let (_, beat, _) = fork_common::heard(&read(&format!("{}/ANLZ0000.EXT", track.anlz_dir))).unwrap();
+        (fork_common::recording(&read(&track.audio)).unwrap(), beat, String::from_utf8(read(&track.artwork)).unwrap())
+    }
+}
+
+const WAV: Option<rbl_export::CompatibilityFormat> = Some(rbl_export::CompatibilityFormat::Wav);
+
+/// Changes one thing at the host, and says what the stick must hold after the next sync.
+fn replaced_at_the_host(change: impl Fn(&Pair), want: (u32, Option<u32>, &str)) {
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (probes, compatibility) in [(true, None), (false, None), (true, WAV), (false, WAV)] {
+        let pair = Pair::new(probes);
+        pair.sync(compatibility, false);
+        assert_eq!(pair.holds(), (1, Some(11), "sunrise artwork_s.jpg".into()), "at first. Probes {probes}, {compatibility:?}");
+        change(&pair);
+        let report = pair.sync(compatibility, false);
+        assert_eq!(pair.holds(), (want.0, want.1, want.2.into()), "probes {probes}, {compatibility:?}: {:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|warning| warning.reason == "source-unavailable"), "{:?}", report.warnings);
+    }
+}
+
+#[test]
+fn a_replaced_song_that_is_converted_arrives() {
+    replaced_at_the_host(|pair| { pair.put_song(2); pair.put_analysis(12); }, (2, Some(12), "sunrise artwork_s.jpg"));
+}
+
+#[test]
+fn a_replaced_cue_file_arrives() {
+    replaced_at_the_host(|pair| pair.put_analysis(12), (1, Some(12), "sunrise artwork_s.jpg"));
+}
+
+#[test]
+fn a_replaced_cover_arrives() {
+    replaced_at_the_host(|pair| pair.put_cover("sunset"), (1, Some(11), "sunset artwork_s.jpg"));
+}
+
+/// A full check works without this Mac's own cache, which is what fetches a song before looking into it.
+#[test]
+fn a_full_check_of_an_empty_stick_fetches_a_song_it_has_to_convert() {
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for probes in [true, false] {
+        let pair = Pair::new(probes);
+        let report = pair.sync(WAV, true);
+        assert!(report.failed.is_empty() && report.skipped.is_empty(), "probes {probes}: {report:?}");
+        assert_eq!(pair.holds(), (1, Some(11), "sunrise artwork_s.jpg".into()), "probes {probes}");
+    }
+}

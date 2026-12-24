@@ -324,7 +324,8 @@ pub(super) fn prepare(
         #[cfg(all(test, any(unix, windows)))]
         inject_source_fault(&track.source_path, SourceFaultPoint::Probe)?;
         cache.map_or_else(
-            || rbl_audio::compatibility::inspect(&track.source_path).map_err(super::audio_probe_error),
+            || super::fork_sources::ready(&track.source_path).map_err(ExportError::from) // fork: remote-usb
+                .and_then(|()| rbl_audio::compatibility::inspect(&track.source_path).map_err(super::audio_probe_error)),
             |cache| cache.properties(&track.source_path),
         )
     };

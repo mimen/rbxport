@@ -64,7 +64,7 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `crates/rbl-export/src/incremental.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources`. Fast writes: an inspection resolves each folder on the stick once (`fork_inside`) |
 | `crates/rbl-export/src/manifest.rs` | Remote USB: the record names the host's files (`fork_sources`) |
 | `crates/rbl-export/src/cache.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
-| `crates/rbl-export/src/prepared_audio.rs` | Pulled sticks: `fork_order::Held` keeps every name and analysis folder of the previous set from other songs in the same sync, and from the song itself when it is another recording now |
+| `crates/rbl-export/src/prepared_audio.rs` | Pulled sticks: `fork_order::Held` keeps every name and analysis folder of the previous set from other songs in the same sync, and from the song itself when it is another recording now. Remote USB: a full check fetches a song before it looks into it |
 | `crates/rbl-export/src/fat_limit.rs` | Remote USB: revisions, names and reads of a source that lives on the host go through `fork_sources` |
 | `src/ipc/invoke.ts` | Server mode: `tauriInvoke` wraps its function in `withRemote` |
 | `src/ipc/client.ts` | Server mode: `subscribe` takes host events, `getBackend` wraps the backend, native drag-out off on a client |
