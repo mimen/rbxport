@@ -154,7 +154,9 @@ fn ordinary_audio_path(
 ) -> Result<bool> {
     let parent = place.audio.rsplit_once('/').map_or("/Contents", |(parent, _)| parent);
     let directory = super::checked_under(destination, parent)?;
+    let held = reservations.contains_key(&audio_reservation_key(&place.audio)); // fork: pulled sticks
     match audio_leaf(&directory, &place.file_name)? {
+        _ if held => {} // fork: pulled sticks. Another song's name until the libraries have switched.
         None => return Ok(true),
         Some(metadata) if metadata.is_file() => {
             let candidate = directory.join(&place.file_name);
@@ -722,10 +724,6 @@ pub(super) fn batch(
     for layout in &layouts {
         *audio_reservations.entry(audio_reservation_key(&layout.audio)).or_insert(0_usize) += 1;
     }
-    for audio in super::fork_order::replaced(tracks, previous, source_contents_unchanged) { // fork: pulled sticks
-        managed_paths.remove(&audio_reservation_key(audio));
-        *audio_reservations.entry(audio_reservation_key(audio)).or_insert(0_usize) += 1;
-    }
     let mut written_analysis_paths: BTreeSet<String> = tracks
         .iter()
         .zip(&layouts)
@@ -754,6 +752,7 @@ pub(super) fn batch(
             reserved_analysis[index] = Some(slot);
         }
     }
+    let held = super::fork_order::Held::new(tracks, previous, source_contents_unchanged, &mut audio_reservations, &mut written_analysis_paths); // fork: pulled sticks
     let mut ready = Vec::with_capacity(tracks.len());
     for (index, (track, place)) in tracks.iter().zip(layouts).enumerate() {
         check_root(index, track)?;
@@ -773,6 +772,7 @@ pub(super) fn batch(
         let old = recorded
             .get(&super::track_key(track.id, &track.source_path.to_string_lossy()))
             .copied();
+        let claims = held.release(old, &mut audio_reservations, &mut written_analysis_paths); // fork: pulled sticks
         let prepared = if let Some(error) = &track.preparation_error {
             Ok(AudioPreparation::Failed(error.clone()))
         } else {
@@ -813,6 +813,7 @@ pub(super) fn batch(
                 ),
             })
         };
+        held.hold_again(old, claims, &mut audio_reservations, &mut written_analysis_paths); // fork: pulled sticks
         let stop = prepared.is_err();
         ready.push(prepared);
         if stop {

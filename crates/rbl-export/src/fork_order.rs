@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{incremental, Manifest, SourceTrack};
+use crate::{incremental, Manifest, ManifestTrack, SourceTrack};
 
 /// The player libraries, in the order they switch over. Each one's `-wal` and
 /// `-shm` leave just before it: `SQLite` would replay an old log into a new
@@ -119,10 +119,61 @@ pub(crate) fn settle(database: &Path) {
     }
 }
 
-/// Where the stick keeps songs whose source is another recording by now. The
-/// new one gets a name of its own, and with it an analysis folder, so the old
-/// libraries go on naming the old song and its cues until they are replaced.
-pub(crate) fn replaced<'a>(tracks: &[SourceTrack], previous: Option<&'a Manifest>, unchanged: &BTreeSet<String>) -> Vec<&'a str> {
+/// The names and analysis folders the stick's songs have before a sync. The old
+/// libraries go on naming them until they are replaced, so no other song may
+/// take one in the same sync, also when the song that had it leaves it or the
+/// stick altogether. A song whose source is another recording by now may not
+/// have its own again either: the new recording goes to a new name.
+pub(crate) struct Held {
+    songs: BTreeMap<String, Song>,
+}
+
+struct Song {
+    name: String,
+    folder: String,
+    /// This guard took the folder, not upstream's own for songs that stay.
+    folder_is_ours: bool,
+    replaced: bool,
+}
+
+impl Held {
+    /// `names` and `folders` are upstream's reservations, which this adds to.
+    pub(crate) fn new(tracks: &[SourceTrack], previous: Option<&Manifest>, unchanged: &BTreeSet<String>, names: &mut BTreeMap<String, usize>, folders: &mut BTreeSet<String>) -> Self {
+        let replaced = replaced(tracks, previous, unchanged);
+        let songs = previous.into_iter().flat_map(|manifest| &manifest.tracks).filter(|old| !old.in_place && !old.audio.is_empty()).map(|old| {
+            let (name, folder) = (crate::audio_reservation_key(&old.audio), crate::analysis_slot_key(&old.anlz_dir, crate::ANLZ_NAME));
+            *names.entry(name.clone()).or_default() += 1;
+            let folder_is_ours = folders.insert(folder.clone());
+            (old.key(), Song { name, folder, folder_is_ours, replaced: replaced.contains(&old.key()) })
+        }).collect();
+        Self { songs }
+    }
+
+    /// Lets a song have its own name and folder while it is being placed.
+    /// Returns the claims on the name, for [`Held::hold_again`].
+    pub(crate) fn release(&self, old: Option<&ManifestTrack>, names: &mut BTreeMap<String, usize>, folders: &mut BTreeSet<String>) -> usize {
+        let Some(song) = old.and_then(|old| self.songs.get(&old.key())) else { return 0 };
+        if song.replaced {
+            folders.insert(song.folder.clone());
+            return 0;
+        }
+        if song.folder_is_ours {
+            folders.remove(&song.folder);
+        }
+        names.remove(&song.name).unwrap_or_default()
+    }
+
+    /// Whether it stayed or went, nobody after it may have them.
+    pub(crate) fn hold_again(&self, old: Option<&ManifestTrack>, claims: usize, names: &mut BTreeMap<String, usize>, folders: &mut BTreeSet<String>) {
+        if let Some(song) = old.and_then(|old| self.songs.get(&old.key())) {
+            *names.entry(song.name.clone()).or_default() += claims;
+            folders.insert(song.folder.clone());
+        }
+    }
+}
+
+/// The songs whose source is another recording than the one on the stick.
+fn replaced(tracks: &[SourceTrack], previous: Option<&Manifest>, unchanged: &BTreeSet<String>) -> BTreeSet<String> {
     let inputs = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.inputs);
     let recorded: BTreeMap<_, _> = previous.into_iter().flat_map(|manifest| &manifest.tracks).map(|track| (track.key(), track)).collect();
     tracks.iter().filter(|track| !track.source_unavailable && !track.device.as_ref().is_some_and(|device| device.preserve)).filter_map(|track| {
@@ -130,11 +181,12 @@ pub(crate) fn replaced<'a>(tracks: &[SourceTrack], previous: Option<&'a Manifest
         let key = crate::track_key(track.id, &source);
         let old = recorded.get(&key).filter(|old| !old.in_place && old.preserved != Some(true) && !unchanged.contains(&key))?;
         let now = incremental::revision(&track.source_path).ok().flatten()?;
-        let same = match inputs.and_then(|inputs| inputs.get(&*source)) {
+        // The receipt for this source is this song's only if it was the song's source then.
+        let same = match inputs.and_then(|inputs| inputs.get(&*source)).filter(|_| old.source == source) {
             Some(then) => then.as_ref() == Some(&now),
             None => std::fs::metadata(&track.source_path).is_ok_and(|meta| crate::source_stamp(&meta) == (old.size, old.modified)),
         };
-        (!same).then_some(old.audio.as_str())
+        (!same).then_some(key)
     }).collect()
 }
 
