@@ -1371,15 +1371,16 @@ impl Publication {
                 move_away(&entry.path, "theirs")?;
             }
         }
-        if forward {
+        let rest: Vec<PublicationEntry> = entries
+            .iter()
+            .zip(&theirs)
+            .filter(|(_, theirs)| !**theirs)
+            .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
+            .collect();
+        write(&record, &serde_json::to_vec(&rest)?)?;
+        // fork: pulled sticks. What the pull left halfway is settled first, and going back is a rollback like any other.
+        if forward && !Self::half_done(root, &journal, &rest, &moves)? {
             // Finish the rest as a run's own publication would.
-            let rest: Vec<PublicationEntry> = entries
-                .iter()
-                .zip(&theirs)
-                .filter(|(_, theirs)| !**theirs)
-                .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
-                .collect();
-            write(&record, &serde_json::to_vec(&rest)?)?;
             Self::finish(root, &journal, FinishMode::Publish)?;
             // A retained publication stops short of retiring its journal
             // until it is verified. The other writer has already taken the
@@ -1392,40 +1393,8 @@ impl Publication {
                 Self::retire(root, &journal)?;
             }
         } else {
-            for (entry, theirs) in entries.iter().zip(&theirs).rev() {
-                if *theirs {
-                    continue;
-                }
-                recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
-                let target = root.join(&entry.path);
-                let previous = journal.join(".previous").join(&entry.path);
-                if let Some(from) = moves.get(&entry.path) {
-                    // fork: pulled sticks. A renamed song goes back in its turn, as in a rollback.
-                    if target.try_exists()? && !root.join(from).try_exists()? {
-                        if let Some(parent) = from.parent() { fork_keep::make_folders(root, &journal, parent)?; }
-                        rename(&target, &root.join(from))?;
-                        fork_fast::left(target.parent())?;
-                        sync_dir(root.join(from).parent().unwrap_or(root))?;
-                    }
-                    continue;
-                }
-                if previous.try_exists()? {
-                    if let Some(parent) = target.parent() {
-                        create_dir_all(parent)?;
-                    }
-                    rename(&previous, &target).map_err(at("put back", &target))?;
-                    sync_dir(target.parent().unwrap_or(root))?;
-                } else if entry.present && entry.had_target == Some(false) && published(entry) && target.try_exists()? {
-                    // Published where the device had nothing.
-                    in_stored_form(&target, |p| std::fs::remove_file(p)).map_err(at("remove", &target))?;
-                }
-            }
-            // As `finish` retires a journal: out of the way first, then deleted.
-            let discarded = fork_keep::free_name(root, RETIRED_PREFIX); // fork: pulled sticks
-            std::fs::rename(&journal, &discarded)
-                .map_err(at("set aside the interrupted publication on", root))?;
-            sync_dir(root)?;
-            fork_keep::discard(root, &discarded);
+            write(&journal.join(".rollback"), b"1")?;
+            Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
         Ok(Some(kept_paths))
@@ -1462,15 +1431,10 @@ impl Publication {
             fork_keep::settle_record(root, journal, entries.iter().map(|entry| entry.path.as_path()))?;
             check_external_changes(root, journal, &entries)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
-            let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
-                .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
-            fork_keep::finish_removals(root, journal, &steps)?;
-            fork_keep::settle_moves(root, journal, &moves)?;
-            if fork_keep::lost(root, journal, &steps)? {
+            if Self::half_done(root, journal, &entries, &moves)? {
                 write(&journal.join(".rollback"), b"1")?;
                 return Self::rollback_at(root, journal);
             }
-            fork_keep::part_previous(root, journal, &steps)?;
         }
         let root_handle = same_file::Handle::from_path(root)?;
         // The previous generation stays inside the journal until every new
@@ -1664,6 +1628,17 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // Retire the verification marker atomically with the recovery images.
         Self::retire(root, journal)
+    }
+
+    /// fork: pulled sticks. Settles what a pull left under two names, and says whether the publication can only go back.
+    fn half_done(root: &Path, journal: &Path, entries: &[PublicationEntry], moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<bool> {
+        let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
+            .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
+        fork_keep::finish_removals(root, journal, &steps)?;
+        fork_keep::settle_moves(root, journal, moves)?;
+        if fork_keep::lost(root, journal, &steps)? { return Ok(true); }
+        fork_keep::part_previous(root, journal, &steps)?;
+        Ok(false)
     }
 
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
