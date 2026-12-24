@@ -77,6 +77,47 @@ pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &BT
     Ok(Some(folder.to_path_buf()))
 }
 
+/// Whether two names stand for one file: a rename the stick kept only the
+/// first half of, the new name written and the old one not yet removed. Both
+/// then have the same place on the stick, so also the same bytes and time.
+fn doubled(one: &Path, other: &Path) -> std::io::Result<bool> {
+    let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return Ok(false) };
+    Ok(a.is_file() && b.is_file() && a.modified()? == b.modified()? && same_file_contents(one, other)?)
+}
+
+/// Removes both names of a doubled file, one right after the other. Removing
+/// one frees what the other still points at, so nothing may be written in
+/// between, and neither can be kept.
+pub(crate) fn undouble(root: &Path, one: &Path, other: &Path) -> std::io::Result<()> {
+    if !doubled(one, other)? {
+        return Ok(());
+    }
+    for path in [other, one] {
+        // The two may share their folder as well, and then both are gone at once.
+        match std::fs::remove_file(path) {
+            Err(error) if path.try_exists().unwrap_or(false) => return Err(error),
+            _ => {}
+        }
+    }
+    let mut folder = other.parent();
+    while let Some(empty) = folder.filter(|folder| *folder != root && folder.starts_with(root)) {
+        if std::fs::remove_dir(empty).is_err() {
+            break;
+        }
+        folder = empty.parent();
+    }
+    Ok(())
+}
+
+/// A file the new set does not have, seen under its name and in the journal
+/// at once, was on its way out: it goes.
+pub(crate) fn finish_removals(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<()> {
+    for step in steps.iter().filter(|step| !step.present && step.from.is_none()) {
+        undouble(root, &journal.join(".previous").join(step.path), &root.join(step.path))?;
+    }
+    Ok(())
+}
+
 /// One file of a publication, in its order.
 pub(crate) struct Step<'a> {
     pub path: &'a Path,
@@ -120,10 +161,18 @@ impl Step<'_> {
 /// rename changes two folders, and a stick can keep the change to one.
 /// Upstream marked such a journal, and refused every later sync of that stick.
 ///
-/// Only what was on its way at the end can be halfway: a step after a flush
+/// A file under both names is halfway too, wherever it stands.
+///
+/// Else only what was on its way at the end can be halfway: a step after a flush
 /// says that everything before the flush is on the stick. Without that rule a
 /// file published with the bytes it had before looks halfway for good.
 pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
+    for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
+        let replaced = step.had_target == Some(false) || journal.join(".previous").join(step.path).try_exists()?;
+        if replaced && doubled(&journal.join(step.path), &root.join(step.path))? {
+            return Ok(true);
+        }
+    }
     let mut last = None;
     for (at, step) in steps.iter().enumerate().rev() {
         if step.begun(root, journal)? {
@@ -196,7 +245,12 @@ mod tests {
     fn half_a_rename_brings_the_old_set_back_and_the_stick_syncs_again() {
         let no = |path: &'static str| move |root: &Path, _: &Path| std::fs::remove_file(root.join(path)).unwrap();
         let old = |path: &'static str| move |root: &Path, journal: &Path| { std::fs::copy(journal.join(".previous").join(path), root.join(path)).unwrap(); };
-        let cases: [(usize, Box<dyn Fn(&Path, &Path)>); 6] = [(1, Box::new(no(SONG))), (3, Box::new(no(SONG))), (3, Box::new(old(CUES))), (4, Box::new(old(LIBRARY))), (5, Box::new(no(RECORD))), (5, Box::new(old(RECORD)))];
+        // The other half: the new name is written and the old one still there.
+        let both = |path: &'static str| move |root: &Path, journal: &Path| {
+            std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+            std::fs::hard_link(root.join(path), journal.join(path)).unwrap();
+        };
+        let cases: [(usize, Box<dyn Fn(&Path, &Path)>); 9] = [(1, Box::new(both(SONG))), (3, Box::new(both(CUES))), (4, Box::new(both(LIBRARY))), (1, Box::new(no(SONG))), (3, Box::new(no(SONG))), (3, Box::new(old(CUES))), (4, Box::new(old(LIBRARY))), (5, Box::new(no(RECORD))), (5, Box::new(old(RECORD)))];
         for (case, (done, undo)) in cases.into_iter().enumerate() {
             let root = pulled(done, undo);
             Publication::recover(root.path(), ".journal").unwrap();
@@ -222,6 +276,24 @@ mod tests {
             }
             assert!(Publication::validation_pending(root.path(), ".journal"));
         }
+    }
+
+    #[test]
+    fn a_file_not_replaced_yet_is_never_taken_for_a_doubled_one() {
+        // Its new image has the very bytes and time of the file it is about to replace.
+        let root = pulled(1, |root, journal| {
+            std::fs::remove_file(journal.join(CUES)).unwrap();
+            std::fs::hard_link(root.join(CUES), journal.join(CUES)).unwrap();
+        });
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"old cues"[..]));
+    }
+
+    #[test]
+    fn a_song_on_its_way_out_under_both_names_goes() {
+        let root = pulled(6, |root, journal| std::fs::hard_link(journal.join(".previous").join(GONE), root.join(GONE)).unwrap());
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!((read(root.path(), LIBRARY).as_deref(), read(root.path(), GONE)), (Some(&b"new library"[..]), None));
     }
 
     #[test]

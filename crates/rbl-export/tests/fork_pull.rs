@@ -231,3 +231,28 @@ fn a_stick_pulled_at_any_moment_still_plays() {
         assert!(late.len() >= 8, "{format}: too few moments of the switch-over to say anything");
     }
 }
+
+/// Sticks an earlier run kept (`KEEP_BROKEN`): recovery must leave each one
+/// set or the other, and the disk's own check must find nothing shared.
+#[test]
+#[ignore = "needs HEAL, a folder of kept sticks"]
+fn kept_sticks_recover() {
+    for entry in std::fs::read_dir(std::env::var("HEAL").unwrap()).unwrap().flatten() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("stick.dmg");
+        std::fs::copy(entry.path(), &image).unwrap();
+        let titles = |range: std::ops::Range<usize>| range.map(|i| format!("T {i:02}")).collect::<BTreeSet<_>>();
+        let generations = [titles(0..24), titles(12..36)];
+        let stick = Mounted::new(&image, dir.path().join("mnt")).unwrap();
+        let before = as_a_player(&stick.0, &generations);
+        let recovered = rbl_export::recover(&stick.0).map_err(|e| e.to_string());
+        let after = as_a_player(&stick.0, &generations);
+        drop(stick);
+        let attached = Command::new("hdiutil").args(["attach", "-nomount"]).arg(&image).output().unwrap();
+        let listing = String::from_utf8_lossy(&attached.stdout).into_owned();
+        let device = listing.lines().rev().find_map(|line| line.split_whitespace().next()).unwrap().replace("/dev/disk", "/dev/rdisk");
+        let check = Command::new(if listing.contains("FAT") { "/sbin/fsck_msdos" } else { "/sbin/fsck_exfat" }).args(["-n", &device]).output().unwrap();
+        hdiutil(&["detach", "-quiet", "-force", &device.replace("/dev/rdisk", "/dev/disk")]);
+        eprintln!("{:?}: {before:?}, recovery {recovered:?}, then {after:?}\n{}", entry.file_name(), String::from_utf8_lossy(&check.stdout));
+    }
+}

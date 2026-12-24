@@ -3,15 +3,12 @@
 //! 1. `flush_staged`: flushes every staged file and directory with `fsync`
 //!    one after another, and issues a single drive-cache barrier at the end instead of calling `F_FULLFSYNC` on
 //!    every file.
-//! 2. `DirBatch`: during `Publication::finish`, batches directory creation
-//!    and `sync_dirs` across contiguous `New` entries (invisible until the
-//!    libraries switch) and contiguous `Removed` entries (after the libraries
-//!    have already switched), flushing with one `sync_dirs` barrier before
-//!    any changed, moved, or catalog file is touched.
+//! 2. `DirBatch`: during `Publication::finish`, flushes each folder change
+//!    with a plain `fsync` before the next, and issues one drive-cache barrier
+//!    per run of `New` or `Removed` entries, before any catalog is touched.
 //! 3. `write_plain`: atomic write with `fsync` (no `F_FULLFSYNC`), for
 //!    journal markers and receipts immediately followed by a full barrier.
 
-use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -64,7 +61,7 @@ fn plain_sync_files(stage: &Path, files: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
-fn plain_sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+fn plain_sync_dirs(dirs: &[impl AsRef<Path>]) -> io::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = dirs;
@@ -73,7 +70,7 @@ fn plain_sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
     #[cfg(unix)]
     {
         for dir in dirs {
-            if let Err(error) = std::fs::File::open(dir).and_then(|file| plain_sync(&file)) {
+            if let Err(error) = std::fs::File::open(dir.as_ref()).and_then(|file| plain_sync(&file)) {
                 if !unsupported(&error) {
                     return Err(error);
                 }
@@ -109,13 +106,15 @@ pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[Path
         .map_err(at("flush", &last))
 }
 
-/// Accumulates parent directories modified by a contiguous batch of `New` or
-/// `Removed` renames so they can be flushed together with one `F_FULLFSYNC`
-/// barrier before the next catalog or replacement step.
+/// Puts each change of a folder on the stick before the next begins, and one
+/// drive-cache barrier after a run of them.
+///
+/// Only the barrier may wait. With several changes under way a pulled stick
+/// can keep the later ones without the earlier: a folder's list then has a
+/// gap, and what stands after it comes back once the gap is filled.
 #[derive(Default)]
 pub(crate) struct DirBatch {
-    dirs: BTreeSet<PathBuf>,
-    known: HashSet<PathBuf>,
+    pending: Option<PathBuf>,
 }
 
 impl DirBatch {
@@ -123,54 +122,39 @@ impl DirBatch {
         Self::default()
     }
 
-    /// Creates `path` and any missing ancestors without issuing an immediate
-    /// `F_FULLFSYNC`, recording each modified parent for the next [`Self::flush`].
+    /// Creates `path` and any missing folder above it, each written before it is used.
     pub(crate) fn create_dir_all(&mut self, path: &Path) -> io::Result<()> {
-        if self.known.contains(path) {
-            return Ok(());
-        }
-        let mut missing = Vec::new();
-        let mut cur = path;
-        while !self.known.contains(cur) && !cur.exists() {
-            missing.push(cur.to_path_buf());
-            let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                break;
-            };
-            cur = parent;
-        }
-        if !missing.is_empty() {
-            std::fs::create_dir_all(path)?;
-            for dir in missing.iter().rev() {
-                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    self.dirs.insert(parent.to_path_buf());
-                } else {
-                    self.dirs.insert(PathBuf::from("."));
-                }
-                self.known.insert(dir.clone());
+        let mut missing: Vec<&Path> = path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists()).collect();
+        while let Some(dir) = missing.pop() {
+            match std::fs::create_dir(dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
             }
-        } else {
-            self.known.insert(path.to_path_buf());
+            let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            plain_sync_dirs(&[dir, parent])?;
+            self.pending = Some(parent.to_path_buf());
         }
         Ok(())
     }
 
-    pub(crate) fn mark(&mut self, dir: &Path) {
-        self.dirs.insert(dir.to_path_buf());
+    /// A file or folder went from the folder `from` to the folder `to`. The old
+    /// name goes first: a file under neither name is staged again by the next
+    /// sync, while two names for one file share its place on the stick.
+    pub(crate) fn moved(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        plain_sync_dirs(&[from, to])?;
+        self.pending = Some(to.to_path_buf());
+        Ok(())
     }
 
-    /// Flushes every directory recorded in the batch (`plain_sync` each,
-    /// then one `sync_dir` drive-cache barrier).
+    /// The barrier, if anything changed since the last.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
-        if self.dirs.is_empty() {
-            return Ok(());
-        }
-        let paths: Vec<PathBuf> = std::mem::take(&mut self.dirs).into_iter().collect();
-        let Some((last, rest)) = paths.split_last() else {
-            return Ok(());
-        };
-        plain_sync_dirs(rest)?;
-        sync_dir(last)
+        self.pending.take().map_or(Ok(()), |dir| sync_dir(&dir))
     }
+}
+
+/// The old name of a file that was just renamed out of `folder` is off the stick.
+pub(crate) fn left(folder: Option<&Path>) -> io::Result<()> {
+    folder.map_or(Ok(()), |folder| plain_sync_dirs(&[folder]))
 }
 
 #[cfg(test)]
@@ -195,11 +179,10 @@ mod tests {
         let leaf = root.path().join("a/b/c");
         batch.create_dir_all(&leaf).unwrap();
         assert!(leaf.is_dir());
-        assert!(!batch.dirs.is_empty());
+        assert!(batch.pending.is_some());
         batch.flush().unwrap();
-        assert!(batch.dirs.is_empty());
         batch.create_dir_all(&leaf).unwrap();
-        assert!(batch.dirs.is_empty());
+        assert!(batch.pending.is_none(), "nothing to make, nothing to flush");
     }
 
     #[test]

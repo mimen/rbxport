@@ -925,6 +925,13 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
         let moves = Self::moves(journal)?;
+        if retire {
+            for entry in entries.iter().filter(|entry| entry.present && !moves.contains_key(&entry.path) && !is_appledouble(&entry.path)) {
+                // Without the previous file nothing was replaced yet, and what is there is the only copy.
+                if entry.had_target != Some(false) && !journal.join(".previous").join(&entry.path).try_exists()? { continue; }
+                fork_keep::undouble(root, &journal.join(&entry.path), &root.join(&entry.path))?;
+            }
+        }
         let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<()> {
             check(from, RecoveryPoint::Before)?;
             check(to, RecoveryPoint::Before)?;
@@ -1430,6 +1437,7 @@ impl Publication {
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
                 .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
+            fork_keep::finish_removals(root, journal, &steps)?;
             if fork_keep::lost(root, journal, &steps)? {
                 write(&journal.join(".rollback"), b"1")?;
                 return Self::rollback_at(root, journal);
@@ -1534,19 +1542,20 @@ impl Publication {
                         if let Some(folder) = fork_keep::new_folder(root, journal, &entry.path, &arrivals)? {
                             // fork: pulled sticks. With all that is staged in it, so no half-made folder is ever on the stick.
                             rename(&journal.join(&folder), &root.join(&folder)).map_err(at("publish", &target))?;
-                            batch.mark(root.join(&folder).parent().unwrap_or(root));
+                            batch.moved(journal.join(&folder).parent().unwrap_or(journal), root.join(&folder).parent().unwrap_or(root))?;
                             return Ok(());
                         }
                         if let Some(parent) = target.parent() {
                             batch.create_dir_all(parent).map_err(at("create the folder", parent))?;
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
-                        batch.mark(target.parent().unwrap_or(root));
+                        batch.moved(image.parent().unwrap_or(journal), target.parent().unwrap_or(root))?;
                     } else {
                         if let Some(parent) = target.parent() {
                             create_dir_all(parent).map_err(at("create the folder", parent))?;
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
+                        fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
                 } else if !target.try_exists()?
@@ -1586,8 +1595,7 @@ impl Publication {
                         batch.create_dir_all(parent)?;
                     }
                     rename(&target, &previous).map_err(at("remove", &target))?;
-                    batch.mark(target.parent().unwrap_or(root));
-                    batch.mark(previous.parent().unwrap_or(journal));
+                    batch.moved(target.parent().unwrap_or(root), previous.parent().unwrap_or(journal))?;
                 } else {
                     if let Some(parent) = previous.parent() {
                         create_dir_all(parent)?;
