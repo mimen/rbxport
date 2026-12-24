@@ -117,15 +117,18 @@ impl World {
 
     /// Fills another stick at the host, as upstream does.
     async fn twin(&self) -> (AppResult<ExportReportDto>, tempfile::TempDir) {
-        let (app, state, twin) = (self.app.handle().clone(), Arc::clone(&self.state), tempfile::tempdir().unwrap());
-        let stick = twin.path().to_path_buf();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let twin = tempfile::tempdir().unwrap();
+        (self.fill_there(twin.path(), None).await, twin)
+    }
+
+    async fn fill_there(&self, stick: &Path, format: Option<rbl_export::CompatibilityFormat>) -> AppResult<ExportReportDto> {
+        let (app, state, stick) = (self.app.handle().clone(), Arc::clone(&self.state), stick.to_path_buf());
+        tokio::task::spawn_blocking(move || {
             let library = state.library().unwrap();
             let chosen = ExportSelection::from_playlists(&state, &library, &state.share_root(), &[fixture::playlist_id(0)], false).unwrap();
             let reservation = reserve_export(&app, &stick, None).unwrap();
-            write_export_registered(&app, &stick, &chosen, None, None, &reservation)
-        }).await.unwrap();
-        (outcome, twin)
+            write_export_registered(&app, &stick, &chosen, None, format, &reservation)
+        }).await.unwrap()
     }
 
     /// The stick and what is said of it are what the host would have made of the library as it is now.
@@ -654,4 +657,55 @@ async fn what_the_host_could_not_read_once_comes_with_the_next_sync() {
     // And then there is nothing left to do.
     world.sync().await.unwrap();
     assert!(world.sync().await.unwrap().up_to_date);
+}
+
+/// A song in 32 bits, which players cannot play and the exporter converts if asked to.
+fn wav32(path: &Path, seed: u8) {
+    let data: Vec<u8> = (0..705_600_u32).map(|n| (n as u8).wrapping_mul(seed) ^ (n >> 9) as u8).collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    out.extend(44_100_u32.to_le_bytes());
+    out.extend(352_800_u32.to_le_bytes());
+    out.extend(b"\x08\0\x20\0data");
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    std::fs::write(path, out).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_changed_since_the_last_sync_arrives_over_a_slow_line() {
+    use rbl_export::CompatibilityFormat::Wav;
+    for (format, asked) in [(None, Value::Null), (Some(Wav), serde_json::json!("wav"))] {
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let line = Arc::clone(&slow);
+        let world = World::new(move |_, request| (line.load(Ordering::SeqCst) && request.method() == axum::http::Method::GET && wanted(request).is_some()).then(|| SLOW.into_response())).await;
+        let share = |file: String| world.dir.path().join("share/PIONEER").join(file);
+        let (twin, more) = (tempfile::tempdir().unwrap(), serde_json::json!({ "compatibilityFormat": asked }));
+        wav32(&world.dir.path().join("music/Träck 0.wav"), 3);
+        load(&world.state, &world.location);
+        assert!(world.press(more.clone()).await.report.is_some());
+        world.fill_there(twin.path(), format).await.unwrap();
+        assert_eq!(contents(world.stick.path()), contents(twin.path()), "{format:?}: at first");
+
+        // Another recording, a grid, coloured waveforms, a cover, and a cue.
+        wav32(&world.dir.path().join("music/Träck 0.wav"), 77);
+        let beats: Vec<_> = (0..4_u32).map(|n| rbl_anlz::Beat { beat_number: n as u16 + 1, tempo_x100: 14000, time_ms: n * 428 }).collect();
+        let anlz = |i: usize, name: &str| share(format!("USBANLZ/{i:03}/0000{i:04}/ANLZ0000.{name}"));
+        std::fs::write(anlz(1, "DAT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").beat_grid(&beats).waveform_preview(b"PWAV", &[9; 1200]).finish()).unwrap();
+        std::fs::write(anlz(2, "EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_preview(b"PWV3", &[5; 600]).finish()).unwrap();
+        for name in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] {
+            std::fs::write(share(format!("Artwork/003/00000003/{name}")), format!("another cover {name}").repeat(500)).unwrap();
+        }
+        fixture::add_raw_cue(&world.location, 4, 777).unwrap();
+        load(&world.state, &world.location);
+        let old = contents(twin.path());
+        let there = world.fill_there(twin.path(), format).await;
+        let (new, _) = (contents(twin.path()), std::fs::remove_dir_all(world.cache()));
+        assert!(new.iter().filter(|(path, hash)| old.get(*path) != Some(hash)).count() >= 7, "{format:?}: the changes show on a stick");
+        slow.store(true, Ordering::SeqCst);
+        let here = world.press(more).await;
+        assert_eq!(said(&here.report.ok_or_else(|| AppError::internal(here.error.unwrap_or_default()))), said(&there), "{format:?}");
+        assert_eq!(contents(world.stick.path()), new, "{format:?}: over a slow line");
+    }
 }
