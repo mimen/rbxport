@@ -733,6 +733,7 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
             reserve_reviewed(app, Path::new(path), reviewed).map(|mut ticket| {
                 ticket.verify_all = args.verify_all.unwrap_or(false);
                 ticket.xdj_r1_support = args.xdj_r1_support.unwrap_or(false);
+                ticket.preserve_automatic_sync = args.automatic.is_none();
                 ticket
             })
         })

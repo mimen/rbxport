@@ -2497,7 +2497,7 @@ pub(crate) struct ExportReservation<R: tauri::Runtime> { // fork: remote-usb
     pub(crate) volume: Option<rbl_core::durable::VolumeIdentity>, // fork: remote-usb
     pub(crate) verify_all: bool, // fork: remote-usb
     pub(crate) xdj_r1_support: bool, // fork: remote-usb
-    preserve_automatic_sync: bool,
+    pub(crate) preserve_automatic_sync: bool, // fork: remote-usb
     pub(crate) catalog_revision: Option<String>, // fork: remote-usb
 }
 

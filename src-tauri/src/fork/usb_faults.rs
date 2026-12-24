@@ -506,3 +506,14 @@ async fn songs_edited_one_after_another_do_not_end_a_sync() {
     let outcome = world.sync().await;
     world.as_the_host_would(&outcome, "each song edited once").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_that_syncs_by_itself_goes_on_doing_so() {
+    let world = World::new(|_, _| None).await;
+    // The Sync Manager says nothing about it, which leaves it as the stick has it.
+    for more in [serde_json::json!({ "automatic": true }), serde_json::json!({})] {
+        let report = world.press(more.clone()).await;
+        assert!(report.report.is_some(), "{:?}", report.error);
+        assert!(rbl_export::sync_record::read(world.stick.path()).unwrap().automatic, "after {more}");
+    }
+}
