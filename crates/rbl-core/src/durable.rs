@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[allow(dead_code)] // fork: fast-write uses fork_fast::flush_staged
 mod staged_sync;
 
 /// Flushes a directory's entries to the device, with [`flush`].
@@ -844,8 +845,12 @@ impl Publication {
         &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
-        write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit_with_staged_check(paths, expected_absent, staged_sync::flush, check)
+        // fork: fast-write. Covered by publication.json's full flush; use parallel flush_staged for FAT & exFAT.
+        fork_fast::write_plain(&self.stage.path().join(".verification-required"), b"1")?;
+        self.commit_with_staged_check(paths, expected_absent, |owner, images, dirs| {
+            fork_fast::flush_staged(owner.stage.path(), images, dirs)?;
+            Ok(true)
+        }, check)
     }
 
     /// Mark independently verified files committed before reclaiming old images.
@@ -898,8 +903,8 @@ impl Publication {
         self.check_root()?;
         validate_paths(&[path.to_path_buf()])?;
         let receipt = self.journal.join(".sealed").join(path);
-        if let Some(parent) = receipt.parent() { create_dir_all(parent)?; }
-        write(&receipt, bytes)?;
+        // fork: fast-write. Receipt uses plain fsync; the following durable::write issues the drive barrier.
+        fork_fast::write_plain(&receipt, bytes)?;
         write(&self.root.join(path), bytes)
     }
 

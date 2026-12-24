@@ -1,20 +1,25 @@
 //! Fast, pull-safe directory and staging barrier batching for USB exports.
 //!
-//! 1. `flush_staged`: when the macOS FAT staged-sync path does not apply
-//!    (exFAT, or when `F_FULLFSYNC` is refused on a stick), flushes every
-//!    staged file and directory with `fsync` and issues a single drive-cache
-//!    barrier at the end instead of calling `F_FULLFSYNC` on every file.
+//! 1. `flush_staged`: flushes every staged file and directory with `fsync`
+//!    (in parallel when there are many entries) and issues a single
+//!    drive-cache barrier at the end instead of calling `F_FULLFSYNC` on
+//!    every file.
 //! 2. `DirBatch`: during `Publication::finish`, batches directory creation
 //!    and `sync_dirs` across contiguous `New` entries (invisible until the
 //!    libraries switch) and contiguous `Removed` entries (after the libraries
 //!    have already switched), flushing with one `sync_dirs` barrier before
 //!    any changed, moved, or catalog file is touched.
+//! 3. `write_plain`: atomic write with `fsync` (no `F_FULLFSYNC`), for
+//!    journal markers and receipts immediately followed by a full barrier.
 
 use std::collections::{BTreeSet, HashSet};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::durable::{at, flush, plain_sync, sync_dir, sync_dirs, unsupported};
+use crate::durable::{at, flush, plain_sync, sync_dir, unsupported};
+
+const PARALLEL_SYNC_MIN: usize = 8;
+const SYNC_WORKERS: usize = 8;
 
 /// Whether `path` is a player catalog, its SQLite companion, or the rbxport
 /// manifest. Those always flush individually in publication order.
@@ -25,37 +30,149 @@ pub(crate) fn is_catalog_or_record(path: &Path) -> bool {
         || path.ends_with("rbxport/manifest.json")
 }
 
-/// Flushes every staged file and directory with a blocking `fsync`, then
-/// issues a single drive-cache barrier (`F_FULLFSYNC` via `durable::flush`)
-/// on the last staged file (or the stage directory when no files are staged).
-///
-/// Any real I/O error on a file fails immediately, naming that file, as the
-/// serial path does. Directory `ENOTSUP` is skipped, as in `sync_dirs`.
-pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[PathBuf]) -> io::Result<()> {
-    let Some((last_image, earlier_images)) = images.split_last() else {
-        let refs: Vec<PathBuf> = directories.iter().map(|d| stage.join(d)).collect();
-        let slices: Vec<&Path> = refs.iter().map(PathBuf::as_path).collect();
-        return sync_dirs(&slices);
-    };
-    for path in earlier_images {
+/// Atomic file write using `plain_sync` (no `F_FULLFSYNC`), for internal
+/// journal files immediately followed by a full drive-cache barrier.
+pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    plain_sync(temp.as_file())?;
+    temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(parent).and_then(|dir| plain_sync(&dir)) {
+        if !unsupported(&error) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn plain_sync_files(stage: &Path, files: &[PathBuf]) -> io::Result<()> {
+    let sync_one = |path: &PathBuf| -> io::Result<()> {
         let image = stage.join(path);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&image)
             .and_then(|file| plain_sync(&file))
-            .map_err(at("flush", &image))?;
+            .map_err(at("flush", &image))
+    };
+    if files.len() < PARALLEL_SYNC_MIN {
+        for path in files {
+            sync_one(path)?;
+        }
+        return Ok(());
     }
-    for directory in directories {
-        let dir = stage.join(directory);
-        #[cfg(unix)]
-        if let Err(error) = std::fs::File::open(&dir).and_then(|file| plain_sync(&file)) {
-            if !unsupported(&error) {
-                return Err(error);
+    let chunk_size = files.len().div_ceil(SYNC_WORKERS);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> io::Result<()> {
+                    for path in chunk {
+                        sync_one(path)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let mut first_err: Option<io::Error> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::other("staged sync worker panicked"));
+                    }
+                }
             }
         }
-        #[cfg(not(unix))]
-        let _ = dir;
+        first_err.map_or(Ok(()), Err)
+    })
+}
+
+fn plain_sync_dirs(dirs: &[PathBuf]) -> io::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = dirs;
+        return Ok(());
     }
+    #[cfg(unix)]
+    {
+        let sync_one = |dir: &PathBuf| -> io::Result<()> {
+            if let Err(error) = std::fs::File::open(dir).and_then(|file| plain_sync(&file)) {
+                if !unsupported(&error) {
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
+        if dirs.len() < PARALLEL_SYNC_MIN {
+            for dir in dirs {
+                sync_one(dir)?;
+            }
+            return Ok(());
+        }
+        let chunk_size = dirs.len().div_ceil(SYNC_WORKERS);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = dirs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> io::Result<()> {
+                        for dir in chunk {
+                            sync_one(dir)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let mut first_err: Option<io::Error> = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::other("directory sync worker panicked"));
+                        }
+                    }
+                }
+            }
+            first_err.map_or(Ok(()), Err)
+        })
+    }
+}
+
+/// Flushes every staged file and directory with a blocking `fsync` (in
+/// parallel when many entries are staged), then issues a single drive-cache
+/// barrier (`F_FULLFSYNC` via `durable::flush`) on the last staged file
+/// (or the stage directory when no files are staged).
+///
+/// Any real I/O error on a file fails immediately, naming that file, as the
+/// serial path does. Directory `ENOTSUP` is skipped, as in `sync_dirs`.
+pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[PathBuf]) -> io::Result<()> {
+    let dir_paths: Vec<PathBuf> = directories.iter().map(|d| stage.join(d)).collect();
+    let Some((last_image, earlier_images)) = images.split_last() else {
+        if let Some((last_dir, rest_dirs)) = dir_paths.split_last() {
+            plain_sync_dirs(rest_dirs)?;
+            sync_dir(last_dir)?;
+        }
+        return Ok(());
+    };
+    plain_sync_files(stage, earlier_images)?;
+    plain_sync_dirs(&dir_paths)?;
     let last = stage.join(last_image);
     std::fs::OpenOptions::new()
         .write(true)
@@ -66,7 +183,7 @@ pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[Path
 }
 
 /// Accumulates parent directories modified by a contiguous batch of `New` or
-/// `Removed` renames so they can be flushed together with one `sync_dirs`
+/// `Removed` renames so they can be flushed together with one `F_FULLFSYNC`
 /// barrier before the next catalog or replacement step.
 #[derive(Default)]
 pub(crate) struct DirBatch {
@@ -114,15 +231,18 @@ impl DirBatch {
         self.dirs.insert(dir.to_path_buf());
     }
 
-    /// Flushes every directory recorded in the batch with a single drive-cache
-    /// barrier (`sync_dirs`).
+    /// Flushes every directory recorded in the batch (`plain_sync` in parallel
+    /// + one `sync_dir` drive-cache barrier).
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         if self.dirs.is_empty() {
             return Ok(());
         }
         let paths: Vec<PathBuf> = std::mem::take(&mut self.dirs).into_iter().collect();
-        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        sync_dirs(&refs)
+        let Some((last, rest)) = paths.split_last() else {
+            return Ok(());
+        };
+        plain_sync_dirs(rest)?;
+        sync_dir(last)
     }
 }
 
@@ -151,20 +271,23 @@ mod tests {
         assert!(!batch.dirs.is_empty());
         batch.flush().unwrap();
         assert!(batch.dirs.is_empty());
-        // Second call is a cached no-op.
         batch.create_dir_all(&leaf).unwrap();
         assert!(batch.dirs.is_empty());
     }
 
     #[test]
-    fn flush_staged_syncs_files_and_dirs_and_reports_missing_file_with_path() {
+    fn flush_staged_syncs_files_and_dirs_in_parallel_and_reports_missing_file() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("a/b")).unwrap();
-        std::fs::write(root.path().join("a/b/one"), b"one").unwrap();
-        std::fs::write(root.path().join("two"), b"two").unwrap();
+        let mut files = Vec::new();
+        for i in 0..20 {
+            let rel = PathBuf::from(format!("a/b/f{i:02}"));
+            std::fs::write(root.path().join(&rel), b"data").unwrap();
+            files.push(rel);
+        }
         flush_staged(
             root.path(),
-            &[PathBuf::from("a/b/one"), PathBuf::from("two")],
+            &files,
             &[PathBuf::from("a/b"), PathBuf::from("a"), PathBuf::new()],
         )
         .unwrap();
