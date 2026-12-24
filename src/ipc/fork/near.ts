@@ -24,7 +24,7 @@ interface List {
 }
 
 /** Commands that change nothing. Any other forgets the rows, as an edit would show in them. */
-const READS = /^(?:open_view|fetch_rows|playlist_tree|library_summary|backup_progress|view_ids_in_range|any_|list_|get_|link_|rekordbox_view|color_names|validate_|history_)|^(?:track|selection|playlist|deck)_(?:details|waveform|pcm_waveform|cues|phrases|playlists|histories|missing|grid|beats?|state)|_(?:info|settings|status|preview)$/;
+const READS = /^(?:open_view|fetch_rows|playlist_tree|library_summary|backup_progress|view_ids_in_range|any_|list_|get_|link_|rekordbox_view|color_names|validate_|history_)|^(?:track|selection|playlist|deck)_(?:details|waveform|pcm_waveform|cues|phrases|playlists|histories|missing|grid|beats?|state)|_(?:info|settings|status|preview)$|^(?:selection_my_tags|track_lookups|track_vocals|grid_state|filter_values|playlist_duplicates|playlist_deletion_context|played_tracks|smart_rule|library_problem|analysis_stages|unanalysed_tracks|relocation_targets)$/;
 export const changesNothing = (command: string): boolean => READS.test(command);
 
 export function createRowStore(get: Get) {

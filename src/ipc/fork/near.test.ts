@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { changesNothing, createRowStore, createWarmer } from "./near";
+import { ROUTES } from "./remote";
 
 const settled = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
@@ -13,6 +16,27 @@ function library(len: number) {
   store.opened(3, len);
   return { get, store };
 }
+
+describe("commands that change nothing", () => {
+  // Every command the client may send to the host, by `lib.rs`.
+  const lib = readFileSync(join(import.meta.dirname, "../../../src-tauri/src/lib.rs"), "utf8");
+  const start = lib.indexOf("generate_handler![") + "generate_handler![".length;
+  const hosts = lib.slice(start, lib.indexOf("]", start)).split("\n")
+    .map((line) => (line.split("//")[0] ?? "").trim().replace(/,$/, "").split("::").pop() ?? "").filter((name) => name && !(name in ROUTES));
+
+  it("are never edits", () => {
+    const edit = /^(?:set|add|remove|delete|create|move|rename|put|clear|reset|write|save|undo|redo|edit|merge|convert|reorder|sort|analyse|relocate|start|stop|cancel|switch|use|reload|record|disable|back_up)_|^grid_(?:edit|undo|redo|lock)$/;
+    expect(hosts.filter((name) => edit.test(name)).length).toBeGreaterThan(50);
+    expect(hosts.filter((name) => edit.test(name) && changesNothing(name))).toEqual([]);
+  });
+
+  it("include every look a click or a panel takes, or each one drops the rows on screen", () => {
+    const looks = ["selection_my_tags", "track_lookups", "grid_state", "track_vocals", "filter_values", "playlist_duplicates", "playlist_deletion_context",
+      "played_tracks", "smart_rule", "library_problem", "analysis_stages", "unanalysed_tracks", "relocation_targets", "track_details", "track_waveform"];
+    expect(looks.filter((name) => !hosts.includes(name))).toEqual([]);
+    expect(looks.filter((name) => !changesNothing(name))).toEqual([]);
+  });
+});
 
 describe("held rows", () => {
   it("holds a whole list after the first page is asked for", async () => {
