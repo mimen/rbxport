@@ -3,7 +3,8 @@
 //!
 //! The stick is a disk image. A clone of its backing file taken during the
 //! sync is the stick pulled at that moment. `PULLS` sets how many moments of
-//! the switch-over are read per format (24).
+//! the switch-over are read per format (24), and `KEEP_BROKEN` names a folder
+//! for a copy of each stick that was not right, as it was when it was pulled.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
@@ -181,6 +182,10 @@ fn a_stick_pulled_at_any_moment_still_plays() {
             for _ in 0..4 {
                 scope.spawn(|| loop {
                     let Some((k, (moment, stage))) = work.lock().unwrap().pop() else { return };
+                    let as_pulled = std::env::var_os("KEEP_BROKEN").map(|folder| (dir.path().join(format!("kept{k}.dmg")), PathBuf::from(folder)));
+                    if let Some((copy, _)) = &as_pulled {
+                        std::fs::copy(&moment, copy).unwrap();
+                    }
                     let found = match Mounted::new(&moment, dir.path().join(format!("at{k}"))) {
                         None => "broken: would not mount".to_owned(),
                         Some(pulled) => {
@@ -196,6 +201,12 @@ fn a_stick_pulled_at_any_moment_still_plays() {
                             }
                         }
                     };
+                    if let Some((copy, folder)) = as_pulled {
+                        if found.starts_with("broken") {
+                            std::fs::copy(&copy, folder.join(format!("{}-{k}.dmg", format.replace(' ', "-")))).unwrap();
+                        }
+                        let _ = std::fs::remove_file(copy);
+                    }
                     *seen.lock().unwrap().entry(found).or_default() += 1;
                 });
             }
