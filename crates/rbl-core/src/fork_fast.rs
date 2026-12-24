@@ -28,6 +28,16 @@ pub(crate) fn is_catalog_or_record(path: &Path) -> bool {
         || is_manifest(path)
 }
 
+/// A temporary file in `folder`, under a name without a leading dot.
+///
+/// A stick pulled during the write keeps the name with nothing readable behind
+/// it. Before it recovers, a sync copies the journal's dot files and takes
+/// only the size of others (`recovery_dry_run.rs`), so a `.tmp` scrap stopped
+/// every later sync of that stick.
+pub(crate) fn part(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix("part-").tempfile_in(folder)
+}
+
 /// Atomic file write using `plain_sync` (no `F_FULLFSYNC`), for internal
 /// journal files immediately followed by a full drive-cache barrier.
 pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -36,17 +46,11 @@ pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = part(parent)?;
     temp.write_all(bytes)?;
     plain_sync(temp.as_file())?;
     temp.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    if let Err(error) = std::fs::File::open(parent).and_then(|dir| plain_sync(&dir)) {
-        if !unsupported(&error) {
-            return Err(error);
-        }
-    }
-    Ok(())
+    plain_sync_dirs(&[parent])
 }
 
 fn plain_sync_files(stage: &Path, files: &[PathBuf]) -> io::Result<()> {
@@ -170,6 +174,16 @@ mod tests {
         assert!(!is_catalog_or_record(Path::new("Contents/Artist/Album/song.mp3")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/Artwork/00001/a1.jpg")));
+    }
+
+    #[test]
+    fn what_a_pull_can_leave_half_written_has_no_leading_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let name = part(root.path()).unwrap().path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("part-"), "{name}");
+        write_plain(&root.path().join("a/record"), b"one").unwrap();
+        assert_eq!(std::fs::read(root.path().join("a/record")).unwrap(), b"one");
+        assert_eq!(std::fs::read_dir(root.path().join("a")).unwrap().count(), 1, "no scrap");
     }
 
     #[test]
