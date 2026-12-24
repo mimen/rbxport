@@ -564,7 +564,11 @@ function mediaUrl(kind: "artwork" | "audio", trackId: string): string | undefine
   return `${base}/${kind}/${trackId}?token=${encodeURIComponent(host.token)}`;
 }
 
-export const remoteArtworkUrl = (trackId: string) => mediaUrl("artwork", trackId);
+/** Upstream puts `?retry=1` behind the address to ask again, which must not become part of the token. */
+export const remoteArtworkUrl = (trackId: string) => {
+  const url = mediaUrl("artwork", trackId);
+  return url && `${url}&again=`;
+};
 export const remoteAudioUrl = (trackId: string) => mediaUrl("audio", trackId);
 
 /** Checks a host before it is saved: reachable, the token accepted, a build this one works with. */

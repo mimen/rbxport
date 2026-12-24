@@ -145,7 +145,7 @@ describe("media and events", () => {
   it("loads artwork from the host, and only for library ids", async () => {
     const host = remoteHost();
     if (host) await reachHost(host);
-    expect(remoteArtworkUrl("42")).toBe("http://127.0.0.1:50123/artwork/42?token=t0k");
+    expect(remoteArtworkUrl("42")).toBe("http://127.0.0.1:50123/artwork/42?token=t0k&again=");
     expect(remoteArtworkUrl("file:/etc/passwd")).toBeUndefined();
   });
 

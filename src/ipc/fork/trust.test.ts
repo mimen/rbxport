@@ -1,5 +1,6 @@
 /** What a client may believe about its host: that it answered, that an edit was made, that nothing changed. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { attemptUrl } from "../artwork";
 import { COMPAT } from "./compat";
 
 class Socket {
@@ -152,6 +153,17 @@ describe("a list the host dropped", () => {
     const before = host;
     host = (url, init) => url.endsWith("open_view") ? Promise.resolve(Response.json({ viewId: 50, len: 9000, gen: 5 })) : before(url, init);
     await expect(rows(), "the library changed").rejects.toMatchObject({ kind: "notFound" });
+  });
+});
+
+describe("a cover", () => {
+  it("keeps the token when upstream asks for it again", async () => {
+    const { reachHost, remoteArtworkUrl, remoteHost } = await page();
+    await reachHost(remoteHost() as { url: string; token: string });
+    // The library was still loading the first time. `<Artwork>` puts this behind the address it was given.
+    const again = new URL(attemptUrl(remoteArtworkUrl("7") ?? "", 1));
+    expect(again.searchParams.get("token")).toBe("t0k");
+    expect(again.href).not.toBe(remoteArtworkUrl("7"));
   });
 });
 
