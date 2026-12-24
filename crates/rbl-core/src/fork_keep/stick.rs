@@ -455,6 +455,8 @@ impl Stick {
         // Names that hold a number or chance are numbered in their order.
         for (name, id) in names.get(&folder).into_iter().flatten() {
             let text = name.to_string_lossy();
+            // This one holds a time, by which nothing another program wrote is told from the stick's own here.
+            if text.starts_with(".seen-") { plain.insert(".seen-1799999999".into(), *id); continue; }
             let name = [".tmp", ".rbxport-staging-", ".rbxport-retired-", ".rbxport-damaged-", ".parting-", ".theirs-", ".folder-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
                 (1..).map(|n| OsString::from(format!("{start}{n}"))).find(|name| !plain.contains_key(name)).unwrap()
             });

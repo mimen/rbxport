@@ -12,7 +12,6 @@
 //! there next is what the other then shows, or loses when that name goes too.
 //! So recovery parts the two before it writes anything ([`settle`]).
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write as _};
@@ -88,6 +87,8 @@ const WHOLE: &str = ".whole-";
 const LOST: &str = ".lost-";
 /// Which two names are being parted.
 const PARTING: &str = ".parting-";
+/// When the publication last did something, once another program was seen to have written since.
+const SEEN: &str = ".seen-";
 /// What another program wrote and keeps.
 const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
@@ -199,22 +200,28 @@ pub(crate) fn previous(journal: &Path, path: &Path) -> std::io::Result<PathBuf> 
 
 // ---- Two names for one file ----
 
-/// Whether two names stand for one place on the stick.
+/// Whether two names stand for one place on the stick, where one may also be a copy of the other.
 ///
 /// macOS numbers the files of a stick by where they begin, so such names have
 /// one number, and a copy has another: `getFileID` in Apple's FATVolume.m and
 /// `msdosfs_defileid` before it, and exFAT the same as measured on macOS 26.
-/// Other systems make numbers up. There the same bytes and time are taken for it.
+/// Other systems make numbers up. There a copy is taken for a second name.
 fn doubled(one: &Path, other: &Path) -> std::io::Result<bool> {
-    let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return Ok(false) };
-    if !a.is_file() || !b.is_file() { return Ok(false); }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt as _;
-        Ok(a.len() > 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return Ok(false) };
+        Ok(a.is_file() && b.is_file() && a.len() > 0 && (a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
     #[cfg(not(target_os = "macos"))]
-    Ok(a.modified()? == b.modified()? && same_file_contents(one, other)?)
+    twins(one, other)
+}
+
+/// As [`doubled`], where the file only ever moved from one name to the other.
+/// The same bytes and time then say it on every system.
+fn twins(one: &Path, other: &Path) -> std::io::Result<bool> {
+    let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return Ok(false) };
+    Ok(a.is_file() && b.is_file() && a.len() > 0 && a.modified()? == b.modified()? && same_file_contents(one, other)?)
 }
 
 /// Removes two names for one place. It is free as soon as one has gone, and a
@@ -270,7 +277,7 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
         if step.present && step.had_target != Some(false) {
             // The copy of the previous file was not done, and that file is still in place.
             let copying = unfinished(&kept)?;
-            if doubled(&kept, &copying)? {
+            if twins(&kept, &copying)? {
                 part(root, journal, [&kept, &copying])?;
             } else if copying.try_exists()? {
                 remove(&copying)?;
@@ -278,8 +285,9 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
             }
         }
         settle_outgoing(root, journal, step.path)?;
-        if back && step.present && step.replaced(journal)? && doubled(&target, &image)? { part(root, journal, [&target, &image])?; }
-        if !doubled(&target, &kept)? { continue; }
+        if back && step.present && step.replaced(journal)? && twins(&target, &image)? { part(root, journal, [&target, &image])?; }
+        // What is removed is only moved, and what is replaced was copied.
+        if !(if step.present { doubled(&target, &kept)? } else { twins(&target, &kept)? }) { continue; }
         if !back && !step.present {
             part(root, journal, [&target, &kept])?;
         } else if back {
@@ -293,7 +301,7 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
     for (to, from) in moves {
         settle_outgoing(root, journal, from)?;
         let (old, new) = (root.join(from), root.join(to));
-        if doubled(&old, &new)? {
+        if twins(&old, &new)? {
             separate(root, journal, from, [&new, &old])?;
         } else if is_spare(journal, from)? && !old.try_exists()? && !new.try_exists()? {
             put_copy(root, journal, &previous(journal, from)?, from)?;
@@ -320,7 +328,7 @@ fn separate(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std:
 /// Parts a file from its name in the journal, where [`put_with`] had it. It is put again from the journal's other copy, if there is one.
 fn settle_outgoing(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
     let (out, target) = (aside(journal, OUTGOING, path)?, root.join(path));
-    if !doubled(&target, &out)? { return Ok(()); }
+    if !twins(&target, &out)? { return Ok(()); }
     if readable(&previous(journal, path)?)? { part(root, journal, [&target, &out]) } else { separate(root, journal, path, [&target, &out]) }
 }
 
@@ -388,7 +396,7 @@ fn drop_emptied<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a
 pub(crate) fn settle_record<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
     for path in paths.filter(|path| is_manifest(path)) {
         let (out, target, sealed) = (aside(journal, OUTGOING, path)?, root.join(path), journal.join(".sealed").join(path));
-        if doubled(&target, &out)? { part(root, journal, [&target, &out])?; }
+        if twins(&target, &out)? { part(root, journal, [&target, &out])?; }
         if readable(&sealed)? && !target.try_exists()? {
             put(root, journal, path, &std::fs::read(&sealed)?)?;
         }
@@ -453,7 +461,8 @@ pub(crate) fn with_digests(stage: &Path, record: &[u8], empty: &BTreeSet<PathBuf
 /// it. By time alone they then look like another program's.
 pub(crate) struct Digests {
     libraries: BTreeMap<PathBuf, String>,
-    last: OnceCell<SystemTime>,
+    /// When the publication last did something.
+    last: SystemTime,
 }
 
 /// How long after the publication's last change macOS may still give its files a later time, and to spare.
@@ -463,7 +472,13 @@ impl Digests {
     pub(crate) fn of(journal: &Path) -> std::io::Result<Self> {
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         let libraries = entries.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["digest"].as_str()?.to_owned()))).collect();
-        Ok(Self { libraries, last: OnceCell::new() })
+        let seen = std::fs::read_dir(journal)?.flatten().find_map(|entry| entry.file_name().to_str()?.strip_prefix(SEEN)?.parse().ok());
+        Ok(Self { libraries, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)) })
+    }
+
+    /// Keeps that time for the settling to come: by then recovery may have changed the journal itself.
+    pub(crate) fn note(&self, journal: &Path) -> std::io::Result<()> {
+        note(journal, &format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()))
     }
 
     /// Whether the file at `path`, though its time is late, is this
@@ -475,11 +490,11 @@ impl Digests {
         if is_catalog_or_record(path) {
             return Ok(self.libraries.get(path).is_some_and(|known| digest(&root.join(path)).is_ok_and(|now| now == *known)));
         }
-        Ok(root.join(path).metadata()?.modified()? <= *self.last.get_or_init(|| last_change(journal)) + RESTLESS)
+        Ok(root.join(path).metadata()?.modified()? <= self.last + RESTLESS)
     }
 }
 
-/// When the publication last did something: each step changes a folder of the journal.
+/// Each step of a publication changes a folder of the journal.
 fn last_change(journal: &Path) -> SystemTime {
     let time = |path: &Path| path.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let (mut last, mut folders) = (time(&journal.join("publication.json")), vec![journal.to_owned()]);
@@ -603,6 +618,8 @@ pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &Ar
 /// What a publication brings, and which of it the stick did not have.
 pub(crate) struct Arrivals<'a> {
     all: Vec<&'a Path>,
+    /// Asked about for every new folder, of which a first sync has thousands.
+    libraries: Vec<&'a Path>,
     new: BTreeSet<&'a Path>,
 }
 
@@ -613,11 +630,11 @@ impl<'a> Arrivals<'a> {
             all.push(path);
             if is_new { new.insert(path); }
         }
-        Self { all, new }
+        Self { libraries: all.iter().copied().filter(|path| is_catalog_or_record(path)).collect(), all, new }
     }
 
     pub(crate) fn has_library(&self, folder: &Path) -> bool {
-        self.all.iter().any(|path| path.starts_with(folder) && is_catalog_or_record(path))
+        self.libraries.iter().any(|path| path.starts_with(folder))
     }
 
     /// Whether nothing outside `folder` is still to come: a library may only follow what it lists.
@@ -722,7 +739,7 @@ impl Step<'_> {
 /// file published with the bytes it had before looks halfway for good.
 pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
     for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
-        if doubled(&journal.join(step.path), &root.join(step.path))? && step.replaced(journal)? {
+        if step.replaced(journal)? && twins(&journal.join(step.path), &root.join(step.path))? {
             return Ok(true);
         }
     }
@@ -937,6 +954,29 @@ mod tests {
     }
 
     #[test]
+    fn cues_another_program_changed_since_stay_though_recovery_changed_the_journal_first() {
+        // The new song was also pulled halfway, so the way is back, and recovery begins with an old parting.
+        let root = pulled(3, |root, journal| {
+            std::fs::remove_file(root.join(SONG)).unwrap();
+            put(journal, ".parting-1", b"[]");
+        });
+        let time = |path: &str, seconds: u64| {
+            let file = std::fs::File::open(root.path().join(path)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds)).unwrap();
+        };
+        put(root.path(), CUES, b"theirs");
+        // The sync was an hour ago, and theirs ten minutes.
+        for path in [".journal/publication.json", ".journal/.previous/PIONEER/USBANLZ/P1", ".journal/.previous/PIONEER/USBANLZ", ".journal/.previous/PIONEER/Artwork/00001", ".journal/.previous/PIONEER/Artwork", ".journal/.previous/PIONEER/rekordbox", ".journal/.previous/PIONEER/rbxport", ".journal/.previous/PIONEER", ".journal/.previous/Contents/a", ".journal/.previous/Contents", ".journal/.previous", ".journal/.sealed/PIONEER/rbxport", ".journal/.sealed/PIONEER", ".journal/.sealed", ".journal/Contents/a", ".journal/Contents", ".journal/PIONEER/USBANLZ/P1", ".journal/PIONEER/USBANLZ", ".journal/PIONEER/Artwork/00001", ".journal/PIONEER/Artwork", ".journal/PIONEER/rekordbox", ".journal/PIONEER/rbxport", ".journal/PIONEER", ".journal"] {
+            if root.path().join(path).exists() { time(path, 3600); }
+        }
+        time(CUES, 600);
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!((read(root.path(), CUES).as_deref(), read(root.path(), LIBRARY).as_deref()), (Some(&b"theirs"[..]), Some(&b"old library"[..])));
+    }
+
+    #[test]
     fn times_the_driver_moved_after_the_sync_are_not_another_program() {
         let root = pulled(4, |_, _| {});
         let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(12);
@@ -953,6 +993,59 @@ mod tests {
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), GONE).as_deref(), Some(&b"old song"[..]));
         assert_eq!(std::fs::metadata(root.path().join(GONE)).unwrap().ino(), song, "songs are long, and a sync may remove hundreds");
+    }
+
+    #[test]
+    fn a_name_a_repair_cut_to_nothing_counts_as_gone() {
+        // macOS repairs a pulled stick when it is plugged in: of two names for one file, one keeps it and the other has no bytes.
+        // First a song on its way out, then new cues that had just taken the name of the old ones.
+        for emptied_on_the_stick in [true, false] {
+            let root = pulled(6, |root, journal| {
+                let (name, kept) = (root.join(GONE), journal.join(".previous").join(GONE));
+                if !emptied_on_the_stick { std::fs::rename(&kept, &name).unwrap(); }
+                std::fs::write(if emptied_on_the_stick { name } else { kept }, b"").unwrap();
+            });
+            Publication::recover(root.path(), ".journal").unwrap();
+            assert_eq!((read(root.path(), LIBRARY).as_deref(), read(root.path(), GONE)), (Some(&b"new library"[..]), None), "{emptied_on_the_stick}");
+
+            let root = pulled(2, |root, journal| {
+                if emptied_on_the_stick { std::fs::rename(root.join(CUES), journal.join(CUES)).unwrap(); }
+                std::fs::write(if emptied_on_the_stick { root.join(CUES) } else { journal.join(CUES) }, b"").unwrap();
+            });
+            Publication::recover(root.path(), ".journal").unwrap();
+            for (path, want) in [(CUES, &b"new cues"[..]), (LIBRARY, b"new library")] { assert_eq!(read(root.path(), path).as_deref(), Some(want), "{path}, {emptied_on_the_stick}"); }
+        }
+    }
+
+    #[test]
+    fn a_doubled_file_is_known_by_its_bytes_where_file_numbers_say_nothing() {
+        let twin = |from: &Path, to: &Path| {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(from, to).unwrap();
+            std::fs::File::options().write(true).open(to).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+        };
+        let root = pulled(1, |root, journal| twin(&root.join(SONG), &journal.join(SONG)));
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!((read(root.path(), SONG), read(root.path(), LIBRARY).as_deref()), (None, Some(&b"old library"[..])));
+        let root = pulled(6, |root, journal| twin(&journal.join(".previous").join(GONE), &root.join(GONE)));
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!((read(root.path(), GONE), read(root.path(), LIBRARY).as_deref()), (None, Some(&b"new library"[..])));
+    }
+
+    #[test]
+    fn a_file_that_was_empty_all_along_stays() {
+        const LOG: &str = "PIONEER/rekordbox/exportLibrary.db-wal";
+        for back in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            put(root.path(), LOG, b"");
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            put(publication.stage(), SONG, b"");
+            publication.commit_retained(&[SONG, LOG].map(PathBuf::from)).unwrap();
+            drop(publication);
+            if back { Publication::rollback_pending(root.path(), ".journal") } else { Publication::recover(root.path(), ".journal") }.unwrap();
+            let empty = Some(Vec::new());
+            assert_eq!((read(root.path(), SONG), read(root.path(), LOG)), if back { (None, empty) } else { (empty, None) });
+        }
     }
 
     #[test]

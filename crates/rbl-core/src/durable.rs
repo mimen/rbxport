@@ -966,7 +966,7 @@ impl Publication {
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
             // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps those below.
             if retire {
-                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? { gone.push(path.display().to_string()); }
+                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? && !is_appledouble(&path) { gone.push(path.display().to_string()); }
                 check(&path, RecoveryPoint::After)?;
                 continue;
             }
@@ -1321,13 +1321,12 @@ impl Publication {
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
-        let moves = Self::moves(&journal)?; // fork: pulled sticks
+        let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
         fork_keep::begin(root, &journal, files(&entries), &moves)?;
         fork_keep::settle_record(root, &journal, files(&entries))?;
         create_dir_all(keep).map_err(at("create the folder", keep))?;
         write(&keep.join("publication.json"), &bytes)?;
         let since = published_at(&journal)?;
-        let digests = fork_keep::Digests::of(&journal)?; // fork: pulled sticks
         let changed: Vec<bool> = entries
             .iter()
             .map(|entry| Ok(written_since(&root.join(&entry.path), since)? && !digests.ours(root, &journal, &entry.path, entry.present)?))
@@ -1432,9 +1431,10 @@ impl Publication {
         }
         if mode == FinishMode::Replay {
             // fork: pulled sticks
+            let digests = fork_keep::Digests::of(journal)?;
             fork_keep::begin(root, journal, files(&entries), &moves)?;
             fork_keep::settle_record(root, journal, files(&entries))?;
-            check_external_changes(root, journal, &entries)?;
+            check_external_changes(root, journal, &entries, &digests)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             if Self::half_done(root, journal, &entries, &moves)? {
                 fork_keep::note(journal, fork_keep::ROLLBACK)?;
@@ -1787,9 +1787,9 @@ fn check_external_changes(
     root: &Path,
     journal: &Path,
     entries: &[PublicationEntry],
+    digests: &fork_keep::Digests, // fork: pulled sticks
 ) -> std::io::Result<()> {
     let since = published_at(journal)?;
-    let digests = fork_keep::Digests::of(journal)?; // fork: pulled sticks
     for entry in entries {
         if is_appledouble(&entry.path) {
             continue;
@@ -1811,6 +1811,7 @@ fn check_external_changes(
             None
         };
         if !expected.is_some_and(|path| same_file_contents(&target, path).unwrap_or(false)) {
+            digests.note(journal)?; // fork: pulled sticks
             return Err(std::io::Error::other(DeviceChanged { path: entry.path.clone() }));
         }
     }
