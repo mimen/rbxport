@@ -121,6 +121,11 @@ pub struct Stick {
     pub watch: bool,
     /// The name whose making starts the watch.
     pub watch_from: Option<PathBuf>,
+    /// How often new bytes took a place, and where that count stood when a file was freed under its other name.
+    written: usize,
+    freed_at: BTreeMap<u64, usize>,
+    /// Removals that would have freed a place something new had taken.
+    pub harm: Vec<String>,
     seen: HashSet<State>,
     pub states: Vec<(State, String)>,
     ops: usize,
@@ -174,7 +179,7 @@ impl Stick {
         let mut stick = Self {
             root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), flushed: BTreeMap::new(),
             pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: None, intent: INTENT,
-            watch: true, watch_from: None, seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
+            watch: true, watch_from: None, written: 0, freed_at: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
         };
         for (twin, real) in &stick.twins {
             stick.stands_for.insert(node(twin).unwrap(), node(real).unwrap());
@@ -258,9 +263,13 @@ impl Stick {
     /// Frees the place of the file at `path` if another name stands for it too.
     fn free(&mut self, path: &Path) -> Option<u64> {
         let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_file() && std::fs::read(path).is_ok_and(|bytes| bytes == FREED) && self.written > self.freed_at.get(&meta.ino()).copied().unwrap_or(0) {
+            self.harm.push(format!("{} is removed after its place was taken again", path.strip_prefix(&self.root).unwrap_or(path).display()));
+        }
         if !meta.is_file() || meta.nlink() < 2 {
             return None;
         }
+        self.freed_at.insert(meta.ino(), self.written);
         let (file, time) = (std::fs::File::options().write(true).open(path).unwrap(), meta.modified().unwrap());
         file.set_len(0).unwrap();
         file.write_all_at(FREED, 0).unwrap();
@@ -383,6 +392,7 @@ impl Stick {
             }
         } else {
             self.keep(id, path);
+            if self.files[&id].0.len() > 0 { self.written += 1; }
         }
     }
 
@@ -512,7 +522,7 @@ impl Stick {
         Self {
             root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(),
             flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: self.room, intent: self.intent,
-            watch: false, watch_from: None, seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
+            watch: false, watch_from: None, written: 0, freed_at: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
         }
     }
 }

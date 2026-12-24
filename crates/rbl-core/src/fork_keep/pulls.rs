@@ -4,7 +4,8 @@
 //! laid out, recovered as the exporter does it, and synced again. The states
 //! a pull during that recovery can leave are treated the same way in turn.
 //!
-//! `PULLS=all` follows recovery's own states to the end, and takes minutes.
+//! `PULLS=2` also pulls the stick during that recovery, and `PULLS=3` during
+//! the one after it as well. Those take long: see `SECONDS` and `SAVE`.
 //! `PLAN` picks a plan by name, `PART=k/n` runs a part of its states, `LOOK`
 //! prints those whose trail has that text, `PULLS_REPORT` names the report.
 //!
@@ -175,7 +176,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
 
 /// What the exporter does before it looks at a stick (`recover_checked`).
 /// `refuse` has its check of the new set fail.
-fn recover(root: &Path, plan: &Plan, refuse: bool) -> std::io::Result<()> {
+fn recover(root: &Path, plan: &Plan, refuse: bool, asked: &mut bool) -> std::io::Result<()> {
     match Publication::recover(root, JOURNAL) {
         Err(error) if is_device_changed(&error) => {
             let keep = (1..).map(|n| root.join(format!("PIONEER/rbxport/recovered-{n}"))).find(|keep| keep.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)).unwrap();
@@ -184,6 +185,7 @@ fn recover(root: &Path, plan: &Plan, refuse: bool) -> std::io::Result<()> {
         other => other,
     }?;
     if Publication::validation_pending(root, JOURNAL) {
+        *asked = true;
         if refuse || plays(plan, |path| std::fs::read(root.join(path)).ok()).is_err() {
             Publication::rollback_pending(root, JOURNAL)?;
             return Err(std::io::Error::other("did not verify; previous generation restored"));
@@ -254,6 +256,8 @@ struct Found {
     named: Option<String>,
     /// How many times it was asked to recover before it did.
     tries: usize,
+    /// Whether the new set was to be verified, so that a refusal makes a difference.
+    asked: bool,
     next: Vec<(State, String)>,
 }
 
@@ -264,8 +268,8 @@ struct Pull {
     trail: String,
 }
 
-/// Recovers the stick `pull` left and syncs it again.
-fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> Found {
+/// Recovers the stick `pull` left and syncs it again, unless one just like it was in `synced`.
+fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<HashSet<u64>>) -> Found {
     let mut found = Found::default();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -274,7 +278,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> Found {
     let (mut said, mut stick) = on(stick, || {
         let mut said = Vec::new();
         for _ in 0..4 {
-            match recover(&root, plan, refuse) {
+            match recover(&root, plan, refuse, &mut found.asked) {
                 Ok(()) => return (true, said),
                 Err(error) => said.push(error.to_string()),
             }
@@ -297,8 +301,11 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> Found {
         }
     }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
-    let (synced, stick) = on(stick, || sync(&root, plan, &[], false));
-    match synced {
+    found.wrong.append(&mut stick.harm);
+    if !synced.lock().unwrap().insert(mark(&left)) { return found; }
+    let (done, stick) = on(stick, || sync(&root, plan, &[], false));
+    found.wrong.extend(stick.harm.iter().map(|harm| format!("in the next sync, {harm}")));
+    match done {
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
@@ -346,6 +353,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     let (synced, stick) = on(stick, || sync(&root, plan, &plan.moves, true));
     synced.unwrap();
     assert_eq!(which(&stick.state(), plan), Ok("new"));
+    assert_eq!(stick.harm, Vec::<String>::new());
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
         for library in LIBRARIES.map(PathBuf::from) {
@@ -373,7 +381,9 @@ struct Tally {
     states: usize,
     /// States met so far, by hash.
     seen: HashSet<u64>,
-    left: Vec<Pull>,
+    /// Sticks that were synced after they recovered.
+    synced: HashSet<u64>,
+    left: std::collections::VecDeque<Pull>,
     wrong: BTreeMap<String, Vec<String>>,
     limits: BTreeMap<String, usize>,
     /// What recovery said was lost, and was.
@@ -403,7 +413,7 @@ impl Tally {
                 None => tally.wrong.entry(format!("as pulled: {why}")).or_default().push(pull.trail.clone()),
             }
         }
-        tally.left = all;
+        tally.left = all.into();
         tally
     }
 
@@ -421,6 +431,12 @@ impl Tally {
     }
 }
 
+/// Drops the folders of scraps put aside: nothing looks at them again, and there may be ever more of them.
+fn forget_scraps(state: &mut State) {
+    let aside = |path: &Path| path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"));
+    if !state.values().any(|thing| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real))) { state.retain(|path, _| !aside(path)); }
+}
+
 fn mark(state: &State) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -431,7 +447,7 @@ fn mark(state: &State) -> u64 {
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();
-    let all = env("PULLS").is_some_and(|pulls| pulls == "all");
+    let deepest: usize = env("PULLS").map_or(1, |pulls| pulls.parse().unwrap());
     let limit = env("SECONDS").map_or(std::time::Duration::MAX, |n| std::time::Duration::from_secs(n.parse().unwrap()));
     let clock = std::time::Instant::now();
     let (mut report, mut failed) = (String::new(), false);
@@ -440,27 +456,33 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
         let save = env("SAVE").map(|save| PathBuf::from(format!("{save}-{}.json", plan.name.replace(' ', "-"))));
         let saved = save.as_ref().and_then(|save| std::fs::read(save).ok()).map(|bytes| serde_json::from_slice(&bytes).unwrap());
         // Each thread takes a state, and is counted in `.1` while it is at it.
-        let work = Mutex::new((saved.unwrap_or_else(|| Tally::start(&plan)), 0));
+        let mut tally: Tally = saved.unwrap_or_else(|| Tally::start(&plan));
+        let synced = Mutex::new(std::mem::take(&mut tally.synced));
+        let work = Mutex::new((tally, 0));
         std::thread::scope(|scope| {
             for _ in 0..env("RUST_TEST_THREADS").and_then(|n| n.parse().ok()).unwrap_or(4) {
                 scope.spawn(|| while clock.elapsed() < limit {
-                    let pull = { let mut work = work.lock().unwrap(); let pull = work.0.left.pop(); if pull.is_some() { work.1 += 1; } else if work.1 == 0 { return; } pull };
+                    let pull = { let mut work = work.lock().unwrap(); let pull = work.0.left.pop_front(); if pull.is_some() { work.1 += 1; } else if work.1 == 0 { return; } pull };
                     let Some(pull) = pull else { std::thread::sleep(std::time::Duration::from_millis(1)); continue };
-                    let found = [false, true].map(|refuse| (format!("{}{}", pull.trail, if refuse { " (refused)" } else { "" }), follow(&pull, &plan, refuse, all)));
+                    let all = pull.trail.matches(" > ").count() + 1 < deepest;
+                    let mut found = vec![(pull.trail.clone(), follow(&pull, &plan, false, all, &synced))];
+                    if found[0].1.asked { found.push((format!("{} (refused)", pull.trail), follow(&pull, &plan, true, all, &synced))); }
                     let mut work = work.lock().unwrap();
                     for (trail, found) in found {
                         for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
                         if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
                         *work.0.tries.entry(found.tries).or_default() += 1;
-                        for (state, at) in found.next {
-                            if work.0.seen.insert(mark(&state)) { work.0.left.push(Pull { state, trail: format!("{trail} > {at}") }); }
+                        for (mut state, at) in found.next {
+                            forget_scraps(&mut state);
+                            if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull { state, trail: format!("{trail} > {at}") }); }
                         }
                     }
                     work.1 -= 1;
                 });
             }
         });
-        let tally = work.into_inner().unwrap().0;
+        let mut tally = work.into_inner().unwrap().0;
+        tally.synced = synced.into_inner().unwrap();
         failed |= !tally.wrong.is_empty();
         report += &tally.report(&plan);
         if let Some(save) = save { std::fs::write(save, serde_json::to_vec(&tally).unwrap()).unwrap(); }

@@ -682,6 +682,63 @@ mod tests {
         assert!(root.path().join(".rbxport-damaged-7/.sealed/scrap").exists());
     }
 
+    /// `work` in a thread of its own; `None` when it is still at it after some seconds.
+    fn ends<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(work()));
+        got.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn a_stick_that_no_longer_answers_ends_every_search_for_a_name() {
+        // A file where a folder should be refuses every name in it, as a stick that is gone does with EIO or ENXIO.
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "gone", b"x");
+        let (stick, gone) = (root.path().to_owned(), root.path().join("gone"));
+        assert_eq!(ends(move || super::make_folders(&stick, &gone, Path::new("new")).is_err()), Some(true), "a free name in the journal");
+        // Nor when every name is refused as a scrap is, which a name with a NUL in it stands for.
+        let (stick, refuses) = (root.path().to_owned(), root.path().join("\0"));
+        assert_eq!(ends(move || super::put(&stick, &refuses, Path::new(RECORD), b"x").is_err()), Some(true), "a way out of the journal");
+    }
+
+    #[test]
+    fn cues_another_program_changed_since_stay() {
+        // The stick was pulled with the new cues in place and the old libraries. rekordbox then changed both.
+        for libraries_too in [false, true] {
+            let root = pulled(3, |_, _| {});
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            for path in [CUES, LIBRARY].into_iter().take(1 + usize::from(libraries_too)) {
+                put(root.path(), path, b"theirs");
+                std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(later).unwrap();
+            }
+            let keep = root.path().join("kept");
+            if let Err(error) = Publication::recover(root.path(), ".journal") {
+                assert!(crate::durable::is_device_changed(&error), "{error}");
+                Publication::set_aside(root.path(), ".journal", &keep).unwrap();
+            }
+            assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"theirs"[..]), "libraries too: {libraries_too}");
+        }
+    }
+
+    #[test]
+    fn times_the_driver_moved_after_the_sync_are_not_another_program() {
+        let root = pulled(3, |_, _| {});
+        let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(12);
+        for path in [SONG, CUES, SAME] { std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(soon).unwrap(); }
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    #[test]
+    fn a_song_that_left_goes_back_without_being_copied() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = pulled(6, |_, _| {});
+        let song = std::fs::metadata(root.path().join(".journal/.previous").join(GONE)).unwrap().ino();
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!(read(root.path(), GONE).as_deref(), Some(&b"old song"[..]));
+        assert_eq!(std::fs::metadata(root.path().join(GONE)).unwrap().ino(), song, "songs are long, and a sync may remove hundreds");
+    }
+
     #[test]
     fn a_new_folder_arrives_whole_and_an_old_one_is_filled() {
         let root = tempfile::tempdir().unwrap();
