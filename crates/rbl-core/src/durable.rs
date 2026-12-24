@@ -1,5 +1,6 @@
 //! Durable replacement through a unique sibling, with data flushed before
 //! rename and the containing directory flushed afterwards on Unix.
+use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -291,7 +292,7 @@ struct PathIoError {
 }
 
 /// Name the affected file while preserving the underlying OS error.
-fn at<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
+pub(crate) fn at<'a>(action: &'static str, path: &'a Path) -> impl FnOnce(std::io::Error) -> std::io::Error + 'a {
     move |source| std::io::Error::new(source.kind(), PathIoError { action, path: path.to_owned(), source })
 }
 
@@ -345,12 +346,17 @@ pub fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
 
 /// `fsync` without the drive-cache barrier [`flush`] adds.
 #[cfg(all(unix, target_vendor = "apple"))]
-fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+pub(crate) fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
     rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(std::io::Error::from)
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+pub(crate) fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+    flush(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
     flush(file)
 }
 
@@ -1141,17 +1147,8 @@ impl Publication {
         // The images recorded in intent are exactly those synchronized.
         let staged_synced = sync(self, &images, &directories)?;
         if !staged_synced {
-            for path in &images {
-                let image = self.stage.path().join(path);
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&image)
-                    .and_then(|file| flush(&file))
-                    .map_err(at("flush", &image))?;
-            }
-            for directory in &directories {
-                sync_dir(&self.stage.path().join(directory))?;
-            }
+            // fork: fast-write. Batch per-file fsync + one drive barrier on exFAT or after fallback.
+            fork_fast::flush_staged(self.stage.path(), &images, &directories)?;
         }
         self.check_root()?;
         if staged_synced {
@@ -1424,9 +1421,17 @@ impl Publication {
         // audio file is published with atomic renames instead of being copied
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
-        let publish = |entry: &PublicationEntry| -> std::io::Result<()> {
+        let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
+        let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
+            }
+            let batchable = !moves.contains_key(&entry.path)
+                && !is_appledouble(&entry.path)
+                && !fork_fast::is_catalog_or_record(&entry.path)
+                && ((entry.present && entry.had_target == Some(false)) || !entry.present);
+            if !batchable {
+                batch.flush()?;
             }
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
             let image = journal.join(&entry.path);
@@ -1502,11 +1507,19 @@ impl Publication {
                             sync_dir(target.parent().unwrap_or(root))?;
                         }
                     }
-                    if let Some(parent) = target.parent() {
-                        create_dir_all(parent).map_err(at("create the folder", parent))?;
+                    if batchable {
+                        if let Some(parent) = target.parent() {
+                            batch.create_dir_all(parent).map_err(at("create the folder", parent))?;
+                        }
+                        rename(&image, &target).map_err(at("publish", &target))?;
+                        batch.mark(target.parent().unwrap_or(root));
+                    } else {
+                        if let Some(parent) = target.parent() {
+                            create_dir_all(parent).map_err(at("create the folder", parent))?;
+                        }
+                        rename(&image, &target).map_err(at("publish", &target))?;
+                        sync_dir(target.parent().unwrap_or(root))?;
                     }
-                    rename(&image, &target).map_err(at("publish", &target))?;
-                    sync_dir(target.parent().unwrap_or(root))?;
                 } else if !target.try_exists()?
                     || (entry.had_target == Some(true) && !previous.try_exists()?)
                 {
@@ -1539,11 +1552,20 @@ impl Publication {
                         entry.path.display()
                     )));
                 }
-                if let Some(parent) = previous.parent() {
-                    create_dir_all(parent)?;
+                if batchable {
+                    if let Some(parent) = previous.parent() {
+                        batch.create_dir_all(parent)?;
+                    }
+                    rename(&target, &previous).map_err(at("remove", &target))?;
+                    batch.mark(target.parent().unwrap_or(root));
+                    batch.mark(previous.parent().unwrap_or(journal));
+                } else {
+                    if let Some(parent) = previous.parent() {
+                        create_dir_all(parent)?;
+                    }
+                    rename(&target, &previous).map_err(at("remove", &target))?;
+                    sync_dir(target.parent().unwrap_or(root))?;
                 }
-                rename(&target, &previous).map_err(at("remove", &target))?;
-                sync_dir(target.parent().unwrap_or(root))?;
             }
             Ok(())
         };
@@ -1557,6 +1579,7 @@ impl Publication {
                 }
             })?;
         }
+        batch.flush()?; // fork: fast-write
         if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }
         check_rollback_journal_guards(root, &rollback_journals)?;
         // Retire the verification marker atomically with the recovery images.
