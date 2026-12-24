@@ -603,3 +603,24 @@ async fn an_export_reviewed_on_another_stick_is_not_written() {
     assert!(contents(stick).is_empty());
     export(serde_json::json!({ "playlist": fixture::playlist_id(0) }), &id, &catalog, &library).await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_set_to_be_backed_up_is_not_ejected_without() {
+    let mut world = World::new(|_, _| None).await;
+    // macOS knows a volume by its real path.
+    world.stick = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let disk = Small::at(world.stick.path());
+    let own = tempfile::tempdir().unwrap();
+    world.client.manage(Arc::new(AppState::with_backups(own.path().to_path_buf())));
+    // A disk image is no stick to the app. So neither the eject nor the backup can be made, and each says so itself.
+    let eject = || world.press(serde_json::json!({ "ejectAfterSync": true }));
+    let plain = eject().await;
+    assert!(plain.report.is_some() && !plain.ejected, "{:?}", plain.error);
+    let id = rbl_devices::persistent_volume_id(&disk.mount).unwrap();
+    let backups = own.path().join("device-libraries").join(blake3::hash(id.as_bytes()).to_hex().as_str());
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::write(backups.join("on-eject"), b"1").unwrap();
+    let backed_up = eject().await;
+    assert!(backed_up.report.is_some() && !backed_up.ejected, "{:?}", backed_up.error);
+    assert_ne!(backed_up.eject_error, plain.eject_error, "it went on to the eject without the backup");
+}

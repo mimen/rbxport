@@ -671,6 +671,16 @@ fn not_ejectable(report: &ExportReportDto) -> Option<String> {
     (!causes.is_empty()).then(|| format!("The sync was incomplete or could not be verified ({}). Review it before ejecting.", causes.join(", ")))
 }
 
+/// Ejects the stick that was written, after the backup of its library if one is wanted, as `sync_one_device` does.
+fn eject_written<R: Runtime>(app: &AppHandle<R>, stick: &Path, reservation: &mut ExportReservation<R>) -> AppResult<()> {
+    reservation.check(stick)?;
+    let volume = reservation.volume.as_ref().ok_or_else(|| AppError::internal("The export has finished."))?;
+    let mount_id = crate::device_settings::device_backups::before_eject(&app.state::<Arc<AppState>>(), stick, None, volume)?;
+    // Its open folder would keep the volume from going.
+    drop(reservation.volume.take());
+    rbl_devices::eject::eject_checked(stick, Some(&mount_id)).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))
+}
+
 /// Upstream's `sync_one_device` with the selection from the host.
 fn sync_one<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs, destination: String, reservation: &mut ExportReservation<R>) -> SyncDeviceReportDto {
     let progress = |state: &'static str| {
@@ -691,8 +701,7 @@ fn sync_one<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs, destin
                 if result.eject_error.is_none() {
                     progress("ejecting");
                     set_export_stage(app, stick, "ejecting");
-                    drop(reservation.volume.take());
-                    match rbl_devices::eject::eject(stick) {
+                    match eject_written(app, stick, reservation) {
                         Ok(()) => result.ejected = true,
                         Err(e) => result.eject_error = Some(e.to_string()),
                     }
