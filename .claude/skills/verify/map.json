@@ -14,12 +14,29 @@
         "cmd": ["bun", "{proof}/static.ts", "dist-mock", "{port}"],
         "ready": "/"
       },
-      "main": ["/"]
+      "main": ["/"],
+      "sizes": ["laptop", "wide"],
+      "flows": {
+        "/": [
+          "open /",
+          "see Safe With Me",
+          "fill Search within this track list=no such track anywhere",
+          "gone Safe With Me",
+          "fill Search within this track list=Safe With Me",
+          "see Safe With Me",
+          "gone Angels (Original Mix)",
+          "press Safe With Me",
+          "press Information",
+          "see Joel Corry",
+          "see Safe With Me (Extended Remix).mp3"
+        ]
+      }
     }
   },
   "jobs": {
     "fork": {
       "what": "The fork's CSP overlay, IPC wire shapes, identity, gig hold, and idle-restart rules all hold",
+      "when": "^scripts/fork/(csp|shapes)|^src/fork/|^src-tauri/src/|^crates/[^/]+/src/|^src-tauri/tauri\\.(fork\\.)?conf\\.json$",
       "cmd": ["node .claude/skills/verify/jobs/fork.mjs > \"$WORK/said\""],
       "list": "cat \"$WORK/said\" 2>/dev/null || true",
       "expect": ["+4"]
