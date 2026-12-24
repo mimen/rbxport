@@ -62,9 +62,12 @@ fn fs_format() -> String {
 }
 
 fn make_tracks(source: &Path, count: usize, audio_bytes: usize, with_art: bool) -> Vec<SourceTrack> {
-    std::fs::create_dir_all(source).unwrap();
+    let reuse = source.join("track_0000.mp3").is_file();
+    if !reuse {
+        std::fs::create_dir_all(source).unwrap();
+    }
     let art_dir = source.join("art");
-    if with_art {
+    if with_art && !reuse {
         std::fs::create_dir_all(&art_dir).unwrap();
     }
     let anlz_dat = rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish();
@@ -74,33 +77,41 @@ fn make_tracks(source: &Path, count: usize, audio_bytes: usize, with_art: bool) 
     if with_art {
         for a in 0..50 {
             let d = art_dir.join(format!("a{a:02}"));
-            std::fs::create_dir_all(&d).unwrap();
             let p = d.join("artwork.jpg");
-            let s = d.join("artwork_s.jpg");
-            let m = d.join("artwork_m.jpg");
-            let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
-            jpg.extend(std::iter::repeat_n((a as u8).wrapping_add(1), 4096));
-            std::fs::write(&p, &jpg).unwrap();
-            std::fs::write(&s, &jpg).unwrap();
-            std::fs::write(&m, &jpg).unwrap();
+            if !reuse {
+                std::fs::create_dir_all(&d).unwrap();
+                let s = d.join("artwork_s.jpg");
+                let m = d.join("artwork_m.jpg");
+                let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+                jpg.extend(std::iter::repeat_n((a as u8).wrapping_add(1), 4096));
+                std::fs::write(&p, &jpg).unwrap();
+                std::fs::write(&s, &jpg).unwrap();
+                std::fs::write(&m, &jpg).unwrap();
+            }
             art_paths.push(p);
         }
     }
-    let payload: Vec<u8> = (0..audio_bytes).map(|k| (k.wrapping_mul(31) & 0xff) as u8).collect();
+    let payload: Vec<u8> = if reuse {
+        Vec::new()
+    } else {
+        (0..audio_bytes).map(|k| (k.wrapping_mul(31) & 0xff) as u8).collect()
+    };
     for i in 0..count {
         let artist = format!("Artist {:02}", i / 10);
         let album = format!("Album {:02}", i / 5);
         let audio = source.join(format!("track_{i:04}.mp3"));
-        let mut buf = payload.clone();
-        if buf.len() >= 8 {
-            buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-        }
-        std::fs::write(&audio, &buf).unwrap();
         let anlz_dir = source.join("anlz").join(format!("t{i:04}"));
-        std::fs::create_dir_all(&anlz_dir).unwrap();
         let dat = anlz_dir.join("ANLZ0000.DAT");
-        std::fs::write(&dat, &anlz_dat).unwrap();
-        std::fs::write(anlz_dir.join("ANLZ0000.EXT"), &anlz_ext).unwrap();
+        if !reuse {
+            let mut buf = payload.clone();
+            if buf.len() >= 8 {
+                buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            }
+            std::fs::write(&audio, &buf).unwrap();
+            std::fs::create_dir_all(&anlz_dir).unwrap();
+            std::fs::write(&dat, &anlz_dat).unwrap();
+            std::fs::write(anlz_dir.join("ANLZ0000.EXT"), &anlz_ext).unwrap();
+        }
         tracks.push(SourceTrack {
             id: i as u64 + 1,
             source_path: audio,
@@ -164,24 +175,38 @@ fn c17_one_cue_500_songs() {
     let format = fs_format();
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("stick.dmg");
-    assert!(hdiutil(&[
-        "create",
-        "-quiet",
-        "-size",
-        "250m",
-        "-fs",
-        &format,
-        "-volname",
-        "SPEED17",
-        "-o",
-        image.to_str().unwrap()
-    ]));
-    let stick = Mounted::new(&image, dir.path().join("mnt"));
-    let mut tracks = make_tracks(&dir.path().join("src"), count, 32 * 1024, true);
-
-    arm(false);
-    let (init_ms, _) = run_sync(&stick.0, &tracks);
-    eprintln!("C17_SETUP format={format} tracks={count} init_ms={init_ms}");
+    let (mut tracks, stick) = if let Ok(fixture) = std::env::var("SPEED_FIXTURE") {
+        let fdir = PathBuf::from(fixture);
+        let fimg = fdir.join("stick.dmg");
+        let fsrc = fdir.join("src");
+        std::fs::create_dir_all(&fdir).unwrap();
+        let tracks = make_tracks(&fsrc, count, 32 * 1024, true);
+        if !fimg.is_file() {
+            assert!(hdiutil(&[
+                "create", "-quiet", "-size", "250m", "-fs", &format, "-volname", "SPEED17", "-o",
+                fimg.to_str().unwrap()
+            ]));
+            arm(false);
+            let setup = Mounted::new(&fimg, dir.path().join("setup_mnt"));
+            let (init_ms, stages) = run_sync(&setup.0, &tracks);
+            eprintln!("C17_FIXTURE_BUILT format={format} tracks={count} init_ms={init_ms} stages={stages:?}");
+            drop(setup);
+        }
+        assert!(Command::new("cp").args(["-c", fimg.to_str().unwrap(), image.to_str().unwrap()]).status().unwrap().success());
+        let stick = Mounted::new(&image, dir.path().join("mnt"));
+        (tracks, stick)
+    } else {
+        assert!(hdiutil(&[
+            "create", "-quiet", "-size", "250m", "-fs", &format, "-volname", "SPEED17", "-o",
+            image.to_str().unwrap()
+        ]));
+        let stick = Mounted::new(&image, dir.path().join("mnt"));
+        let tracks = make_tracks(&dir.path().join("src"), count, 32 * 1024, true);
+        arm(false);
+        let (init_ms, stages) = run_sync(&stick.0, &tracks);
+        eprintln!("C17_SETUP format={format} tracks={count} init_ms={init_ms} stages={stages:?}");
+        (tracks, stick)
+    };
 
     // Change one cue on one track.
     tracks[0].cues = Some(vec![
