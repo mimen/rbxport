@@ -1,0 +1,266 @@
+//! Rung 8 write-speed harness (C17 one-cue 500 songs, C18 first sync vs plain copy).
+//! Ignored by default so `cargo test --workspace` skips it; run explicitly with
+//! `--release --test fork_speed -- --ignored --nocapture` and `DYLD_INSERT_LIBRARIES=slowstick.dylib`.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr, clippy::print_stdout)]
+
+use rbl_anlz::cues::ExportCue;
+use rbl_export::{
+    export_with_options, ExportOptions, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+fn hdiutil(args: &[&str]) -> bool {
+    Command::new("hdiutil")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+struct Mounted(PathBuf);
+impl Mounted {
+    fn new(image: &Path, at: PathBuf) -> Self {
+        std::fs::create_dir_all(&at).unwrap();
+        assert!(hdiutil(&[
+            "attach",
+            "-quiet",
+            "-nobrowse",
+            "-mountpoint",
+            at.to_str().unwrap(),
+            image.to_str().unwrap()
+        ]));
+        Self(at)
+    }
+}
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        hdiutil(&["detach", "-quiet", "-force", self.0.to_str().unwrap()]);
+    }
+}
+
+fn arm(on: bool) {
+    if let Ok(path) = std::env::var("SLOWSTICK_ARM") {
+        if on {
+            std::fs::write(&path, b"1").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn fs_format() -> String {
+    match std::env::var("SPEED_FS").as_deref() {
+        Ok("exfat" | "ExFAT") => "ExFAT".to_owned(),
+        _ => "MS-DOS FAT32".to_owned(),
+    }
+}
+
+fn make_tracks(source: &Path, count: usize, audio_bytes: usize, with_art: bool) -> Vec<SourceTrack> {
+    std::fs::create_dir_all(source).unwrap();
+    let art_dir = source.join("art");
+    if with_art {
+        std::fs::create_dir_all(&art_dir).unwrap();
+    }
+    let anlz_dat = rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish();
+    let anlz_ext = rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish();
+    let mut tracks = Vec::with_capacity(count);
+    let mut art_paths = Vec::new();
+    if with_art {
+        for a in 0..50 {
+            let d = art_dir.join(format!("a{a:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let p = d.join("artwork.jpg");
+            let s = d.join("artwork_s.jpg");
+            let m = d.join("artwork_m.jpg");
+            let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+            jpg.extend(std::iter::repeat_n((a as u8).wrapping_add(1), 4096));
+            std::fs::write(&p, &jpg).unwrap();
+            std::fs::write(&s, &jpg).unwrap();
+            std::fs::write(&m, &jpg).unwrap();
+            art_paths.push(p);
+        }
+    }
+    let payload: Vec<u8> = (0..audio_bytes).map(|k| (k.wrapping_mul(31) & 0xff) as u8).collect();
+    for i in 0..count {
+        let artist = format!("Artist {:02}", i / 10);
+        let album = format!("Album {:02}", i / 5);
+        let audio = source.join(format!("track_{i:04}.mp3"));
+        let mut buf = payload.clone();
+        if buf.len() >= 8 {
+            buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        }
+        std::fs::write(&audio, &buf).unwrap();
+        let anlz_dir = source.join("anlz").join(format!("t{i:04}"));
+        std::fs::create_dir_all(&anlz_dir).unwrap();
+        let dat = anlz_dir.join("ANLZ0000.DAT");
+        std::fs::write(&dat, &anlz_dat).unwrap();
+        std::fs::write(anlz_dir.join("ANLZ0000.EXT"), &anlz_ext).unwrap();
+        tracks.push(SourceTrack {
+            id: i as u64 + 1,
+            source_path: audio,
+            analysis_source: Some(dat),
+            artwork: if with_art { Some(art_paths[i % art_paths.len()].clone()) } else { None },
+            title: format!("Track {i:04}"),
+            artist,
+            album,
+            genre: "House".into(),
+            bpm_x100: 12400,
+            duration_sec: 300,
+            cues: Some(vec![ExportCue {
+                kind: 1,
+                time_ms: 15_000,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+    }
+    tracks
+}
+
+fn run_sync(stick: &Path, tracks: &[SourceTrack]) -> (u128, BTreeMap<&'static str, u128>) {
+    let list = SourcePlaylist {
+        id: 10,
+        name: "Set".into(),
+        track_indices: (0..tracks.len()).collect(),
+        ..Default::default()
+    };
+    let source = SyncSource {
+        db_id: 123,
+        tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }],
+        automatic: false,
+        cloud_db_id: 0,
+    };
+    let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
+    let start = Instant::now();
+    let mut stage_ms: BTreeMap<&'static str, u128> = BTreeMap::new();
+    let mut last_stage: &'static str = "startup";
+    let mut last_at = start;
+    let report = export_with_options(stick, tracks, &[list], &[], &options, &mut |p| {
+        if p.stage != last_stage {
+            let now = Instant::now();
+            *stage_ms.entry(last_stage).or_default() += now.duration_since(last_at).as_millis();
+            last_stage = p.stage;
+            last_at = now;
+        }
+    })
+    .unwrap();
+    let now = Instant::now();
+    *stage_ms.entry(last_stage).or_default() += now.duration_since(last_at).as_millis();
+    assert!(report.verified);
+    assert_eq!(report.tracks, tracks.len());
+    (start.elapsed().as_millis(), stage_ms)
+}
+
+#[test]
+#[ignore = "Rung 8 benchmark; run explicitly with --ignored --nocapture"]
+fn c17_one_cue_500_songs() {
+    let count: usize = std::env::var("SPEED_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+    let format = fs_format();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("stick.dmg");
+    assert!(hdiutil(&[
+        "create",
+        "-quiet",
+        "-size",
+        "250m",
+        "-fs",
+        &format,
+        "-volname",
+        "SPEED17",
+        "-o",
+        image.to_str().unwrap()
+    ]));
+    let stick = Mounted::new(&image, dir.path().join("mnt"));
+    let mut tracks = make_tracks(&dir.path().join("src"), count, 32 * 1024, true);
+
+    arm(false);
+    let (init_ms, _) = run_sync(&stick.0, &tracks);
+    eprintln!("C17_SETUP format={format} tracks={count} init_ms={init_ms}");
+
+    // Change one cue on one track.
+    tracks[0].cues = Some(vec![
+        ExportCue { kind: 1, time_ms: 15_000, ..Default::default() },
+        ExportCue { kind: 2, time_ms: 42_000, comment: "drop".into(), ..Default::default() },
+    ]);
+
+    arm(true);
+    let (ms, stages) = run_sync(&stick.0, &tracks);
+    arm(false);
+    println!("C17 format={format} tracks={count} total_ms={ms} stages={stages:?}");
+    println!("{ms}");
+}
+
+#[test]
+#[ignore = "Rung 8 benchmark; run explicitly with --ignored --nocapture"]
+fn c18_first_sync() {
+    let count: usize = std::env::var("SPEED_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let audio_kb: usize = std::env::var("SPEED_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let format = fs_format();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("stick.dmg");
+    let size_mb = ((count * audio_kb) / 1024 + 128).max(200);
+    assert!(hdiutil(&[
+        "create",
+        "-quiet",
+        "-size",
+        &format!("{size_mb}m"),
+        "-fs",
+        &format,
+        "-volname",
+        "SPEED18",
+        "-o",
+        image.to_str().unwrap()
+    ]));
+    let stick = Mounted::new(&image, dir.path().join("mnt"));
+    let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
+
+    arm(true);
+    let (ms, stages) = run_sync(&stick.0, &tracks);
+    arm(false);
+    println!("C18_SYNC format={format} tracks={count} audio_kb={audio_kb} total_ms={ms} stages={stages:?}");
+    println!("{ms}");
+}
+
+#[test]
+#[ignore = "Rung 8 benchmark; run explicitly with --ignored --nocapture"]
+fn c18_plain_copy() {
+    let count: usize = std::env::var("SPEED_TRACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let audio_kb: usize = std::env::var("SPEED_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let format = fs_format();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("stick.dmg");
+    let size_mb = ((count * audio_kb) / 1024 + 128).max(200);
+    assert!(hdiutil(&[
+        "create",
+        "-quiet",
+        "-size",
+        &format!("{size_mb}m"),
+        "-fs",
+        &format,
+        "-volname",
+        "PLAIN18",
+        "-o",
+        image.to_str().unwrap()
+    ]));
+    let stick = Mounted::new(&image, dir.path().join("mnt"));
+    let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
+
+    arm(true);
+    let start = Instant::now();
+    let dst = stick.0.join("Contents");
+    std::fs::create_dir_all(&dst).unwrap();
+    for track in &tracks {
+        let name = track.source_path.file_name().unwrap();
+        std::fs::copy(&track.source_path, dst.join(name)).unwrap();
+    }
+    let ms = start.elapsed().as_millis();
+    arm(false);
+    println!("C18_PLAIN format={format} tracks={count} audio_kb={audio_kb} total_ms={ms}");
+    println!("{ms}");
+}
