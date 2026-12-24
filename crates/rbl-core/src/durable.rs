@@ -1147,9 +1147,11 @@ impl Publication {
                 parent = dir.parent();
             }
         }
-        // fork: pulled sticks. What the previous files are kept in is made, and flushed below, before anything changes.
-        for entry in entries.iter().filter(|entry| entry.had_target == Some(true) && !moves.contains_key(&entry.path)) {
-            let kept = Path::new(".previous").join(entry.path.parent().unwrap_or(Path::new("")));
+        // fork: pulled sticks. The folders for the previous files and the sealed record are made, and flushed below, before anything changes.
+        let kept = entries.iter().filter(|entry| entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| (".previous", &entry.path));
+        let sealed = entries.iter().filter(|entry| fork_fast::is_manifest(&entry.path)).map(|entry| (".sealed", &entry.path));
+        for (under, path) in kept.chain(sealed) {
+            let kept = Path::new(under).join(path.parent().unwrap_or(Path::new("")));
             std::fs::create_dir_all(self.stage.path().join(&kept)).map_err(at("create the folder", &kept))?;
             directories.extend(kept.ancestors().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf));
         }
