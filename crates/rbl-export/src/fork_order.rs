@@ -72,6 +72,18 @@ pub(crate) fn leave_equal(files: &mut Vec<PathBuf>, destination: &Path, stage: &
     });
 }
 
+/// Makes the folder for cues when no published file brings it, since every
+/// export leaves one. Else it comes with its files, and on a blank stick all
+/// cues arrive in one step (`fork_keep::new_folder`).
+pub(crate) fn cue_folder(destination: &Path, files: &[PathBuf], root_name: &str) -> std::io::Result<()> {
+    let folder = Path::new(root_name).join("USBANLZ");
+    let companion = |path: &Path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("._"));
+    if files.iter().any(|path| path.starts_with(&folder) && !companion(path)) {
+        return Ok(());
+    }
+    rbl_core::durable::create_dir_all(destination.join(folder))
+}
+
 /// The old names of songs that only change their name. Removing them in this
 /// publication makes upstream copy each song to its new name instead of
 /// renaming it, so the old libraries can still play it until they are

@@ -1734,24 +1734,9 @@ fn export_cancellable_inner(
     let db_dir = destination.join(root_name).join("rekordbox");
     catalogs::require_no_catalog_rollback_journal(&db_dir)?;
     if expected.is_none() {
-        // fork: fast-write. Create the three top-level folders with one drive barrier instead of three.
-        let dirs = [destination.join("Contents"), destination.join(root_name).join("USBANLZ"), db_dir.clone()];
-        let mut created = Vec::new();
-        for dir in &dirs {
-            let mut cur = dir.as_path();
-            while !cur.exists() {
-                if let Some(p) = cur.parent().filter(|p| !p.as_os_str().is_empty()) { created.push(p.to_path_buf()); }
-                let Some(p) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else { break };
-                cur = p;
-            }
-            std::fs::create_dir_all(dir)?;
-        }
-        if !created.is_empty() {
-            created.sort();
-            created.dedup();
-            let refs: Vec<&Path> = created.iter().map(PathBuf::as_path).collect();
-            rbl_core::durable::sync_dirs(&refs)?;
-        }
+        rbl_core::durable::create_dir_all(destination.join("Contents"))?;
+        // fork: fast-write. `USBANLZ` comes with the cues in it (`fork_order::cue_folder`).
+        rbl_core::durable::create_dir_all(&db_dir)?;
     }
 
     if destination.join(PUBLICATION).exists() {
@@ -3107,6 +3092,7 @@ fn export_cancellable_inner(
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
         && empty_history_export_tree(destination, root_name).unwrap_or(false);
     catalogs::protect_player_catalog_publication(&mut files, &mut required_absent);
+    if expected.is_none() { fork_order::cue_folder(destination, &files, root_name)?; } // fork: fast-write
     let published = save_phase("publication", || {
         publication.commit_retained_staged_checked(&files, &required_absent, || {
             catalogs::require_no_catalog_rollback_journal(&db_dir)?;

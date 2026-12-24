@@ -89,6 +89,41 @@ fn everything_below(folder: &Path, found: &mut Vec<PathBuf>) {
 }
 
 #[test]
+fn a_blank_stick_gets_its_folders_whole_with_the_companions_macos_writes() {
+    for companions in [false, true] {
+        let (home, stick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let tracks = library(home.path());
+        let mut staged = (0, 0);
+        sync(stick.path(), &tracks, |at, stage| {
+            // What macOS does on FAT32 and exFAT: a `._` file beside each file and folder.
+            if companions && at == "verifying" {
+                let mut found = Vec::new();
+                everything_below(stage, &mut found);
+                for path in found {
+                    std::fs::write(path.with_file_name(format!("._{}", path.file_name().unwrap().to_string_lossy())), b"x").unwrap();
+                }
+            }
+            if at == "publishing" {
+                assert!(!stick.path().join("PIONEER/USBANLZ").exists(), "it comes with the cues in it");
+                staged = (node(stage.join("Contents/Artist 0")), node(stage.join("PIONEER/USBANLZ")));
+            }
+        }).unwrap();
+        assert_eq!((node(stick.path().join("Contents/Artist 0")), node(stick.path().join("PIONEER/USBANLZ"))), staged, "the staged folders themselves, companions: {companions}");
+        assert!(rbl_export::verify(stick.path()).unwrap().is_ok());
+        assert!(sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date);
+    }
+}
+
+#[test]
+fn a_sync_of_nothing_still_leaves_the_folders() {
+    let stick = tempfile::tempdir().unwrap();
+    sync(stick.path(), &[], |_, _| {}).unwrap();
+    for folder in ["Contents", "PIONEER/USBANLZ", "PIONEER/rekordbox"] {
+        assert!(stick.path().join(folder).is_dir(), "{folder}");
+    }
+}
+
+#[test]
 fn a_song_that_went_missing_or_changed_or_leads_off_the_stick_is_still_noticed() {
     let (home, stick, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let tracks = library(home.path());
