@@ -38,11 +38,14 @@ const CONNECT: Duration = Duration::from_secs(3);
 const SILENT: Duration = Duration::from_secs(8);
 /// How long a sync waits for a host that went away before it gives up.
 const PATIENCE: Duration = Duration::from_secs(75);
-/// `SILENT` and `PATIENCE`, which tests shorten.
+/// How often a sync tells the host that it goes on. Between two songs it may ask for nothing
+/// for a long time, and the host would sleep or restart into an update.
+const WORD: Duration = Duration::from_secs(60);
+/// `SILENT`, `PATIENCE` and `WORD`, which tests shorten.
 #[derive(Clone, Copy)]
-pub struct Waits { pub silent: Duration, pub patience: Duration }
+pub struct Waits { pub silent: Duration, pub patience: Duration, pub word: Duration }
 impl Default for Waits {
-    fn default() -> Self { Self { silent: SILENT, patience: PATIENCE } }
+    fn default() -> Self { Self { silent: SILENT, patience: PATIENCE, word: WORD } }
 }
 
 /// Downloads at once for one stick, the exporter's own included.
@@ -169,7 +172,11 @@ impl Host {
     /// Whether a whole answer comes from the host, for a request it is taking
     /// long over or broke off. Headers alone may come through a bad network.
     async fn alive(&self) -> bool {
-        let Ok(request) = self.request(reqwest::Method::GET, "/version") else { return false };
+        self.answers("/version").await
+    }
+
+    async fn answers(&self, path: &str) -> bool {
+        let Ok(request) = self.request(reqwest::Method::GET, path) else { return false };
         match request.timeout(CONNECT).send().await {
             Ok(response) => response.bytes().await.is_ok(),
             Err(_) => false,
@@ -750,6 +757,10 @@ pub fn exporting<T>(session: &Arc<Session>, ahead: Vec<PathBuf>, export: impl Fn
                 }
             });
         }
+        scope.spawn(|| while !session.rest(session.host.waits.word) {
+            // An older host does not know the address, and goes to sleep as before.
+            let _ = tauri::async_runtime::block_on(unless_cancelled(&|| session.quit(), session.host.answers("/usb/awake")));
+        });
         SESSION.set(Some(Arc::clone(session)));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(export));
         SESSION.set(None);
@@ -1027,6 +1038,8 @@ mod tests {
         assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
     }
 
+    fn quick() -> Waits { Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1), word: Duration::from_millis(200) } }
+
     /// Whether `work` ends in time. It goes on by itself if it does not.
     fn ends<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         let (say, said) = std::sync::mpsc::channel();
@@ -1043,7 +1056,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (local, _) = song(dir.path(), 1000);
         let mut session = session(&host.base);
-        Arc::get_mut(&mut session).unwrap().host.waits = Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1) };
+        Arc::get_mut(&mut session).unwrap().host.waits = quick();
         let stop = ends(Duration::from_secs(10), move || get(&session, &local, true)).expect("it hangs").unwrap_err();
         let said = stop.into_error().message;
         assert!(said.contains("a.mp3") && said.contains("m5"), "{said}");
@@ -1057,6 +1070,16 @@ mod tests {
         let mine = local.clone();
         let stop = ends(Duration::from_secs(2), move || register(&[file], &AtomicBool::new(true), |_| mine.clone())).expect("it hangs");
         assert!(matches!(stop, Err(Stop::Cancelled)));
+    }
+
+    #[test]
+    fn the_host_hears_that_it_is_still_needed_while_a_song_is_written() {
+        let host = fake(|_, socket, _| respond(socket, "204 No Content", 0, b""));
+        let mut session = session(&host.base);
+        Arc::get_mut(&mut session).unwrap().host.waits = quick();
+        exporting(&session, vec![], || std::thread::sleep(Duration::from_millis(700)));
+        let heard = host.asked.lock().iter().filter(|head| head.starts_with("GET /usb/awake")).count();
+        assert!(heard >= 2, "{heard}");
     }
 
     #[test]

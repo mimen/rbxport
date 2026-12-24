@@ -566,3 +566,19 @@ async fn songs_that_changed_stay_on_a_full_disk_until_the_exporter_has_seen_them
     let there: HashSet<String> = contents(world.stick.path()).into_values().collect();
     for i in 0..N { assert!(there.contains(&blake3::hash(&std::fs::read(world.dir.path().join(format!("music/Träck {i}.wav"))).unwrap()).to_string()), "song {i}") }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_stays_awake_while_a_stick_is_filled_from_it() {
+    let held = Arc::new(parking_lot::Mutex::new(String::new()));
+    let seen = Arc::clone(&held);
+    let world = World::new(move |_, request| {
+        if wanted(request).is_some() && seen.lock().is_empty() {
+            let out = std::process::Command::new("pmset").args(["-g", "assertions"]).output().unwrap();
+            *seen.lock() = String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+        None
+    }).await;
+    world.sync().await.unwrap();
+    let held = held.lock().clone();
+    assert!(held.contains("USB stick on another Mac"), "{held}");
+}

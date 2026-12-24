@@ -62,6 +62,7 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
         .route("/events", get(events::<R>))
         .route("/rows/{view}", get(rows::<R>))
         .route("/usb/file", get(super::usb::file))
+        .route("/usb/awake", get(|| async { StatusCode::NO_CONTENT }))
         .route("/usb/selection", post(super::usb::selection::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route("/usb/sync-state", post(super::usb::sync_state::<R>).layer(DefaultBodyLimit::max(STICK_FILES_LIMIT)))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), compatible::<R>));
@@ -121,6 +122,9 @@ async fn authorized<R: Runtime>(
     if allowed {
         if !page_or_file {
             return next.run(request).await;
+        }
+        if request.uri().path().starts_with("/usb/") {
+            super::idle::AWAKE.stay(super::idle::AWAKE_FOR);
         }
         let mut running = super::idle::SERVER.begin();
         let response = next.run(request).await;

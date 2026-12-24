@@ -102,6 +102,46 @@ impl HttpBody for Sending {
     }
 }
 
+/// After a client's last word about its stick. It says something every minute (`fetch.rs`).
+pub const AWAKE_FOR: Duration = Duration::from_secs(3 * 60);
+
+/// Keeps this Mac from going to sleep by itself while a client fills a stick from it.
+pub struct Awake(Mutex<Option<(rbl_devices::awake::KeepAwake, Instant)>>);
+
+pub static AWAKE: Awake = Awake::new();
+
+impl Awake {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub fn stay(&'static self, long: Duration) {
+        let until = Instant::now() + long;
+        let mut held = self.0.lock();
+        if let Some((_, end)) = held.as_mut() {
+            *end = until;
+            return;
+        }
+        *held = Some((rbl_devices::awake::KeepAwake::new("RBXport is filling a USB stick on another Mac"), until));
+        drop(held);
+        tauri::async_runtime::spawn(async move {
+            while let Some(left) = self.left() {
+                tokio::time::sleep(left).await;
+            }
+        });
+    }
+
+    /// How much longer, letting go when that is over.
+    fn left(&self) -> Option<Duration> {
+        let mut held = self.0.lock();
+        let left = held.as_ref()?.1.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            *held = None;
+        }
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 /// How long since anyone used this Mac's keyboard or pointer.
 fn mac_idle() -> Option<Duration> {
     if let Some(idle) = set_by_test("RBXFORK_MAC_IDLE_MS") {
@@ -206,6 +246,18 @@ mod tests {
         usage.0.lock().1 = None;
         usage.begin().refused = true;
         assert!(!usage.busy(Instant::now()), "a refused build is not");
+    }
+
+    #[tokio::test]
+    async fn a_mac_kept_awake_may_sleep_again_after_the_last_word() {
+        let awake: &'static Awake = Box::leak(Box::new(Awake::new()));
+        awake.stay(Duration::from_millis(400));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        awake.stay(Duration::from_millis(400));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(awake.0.lock().is_some(), "each word counts from when it came");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(awake.0.lock().is_none());
     }
 
     #[test]
