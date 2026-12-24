@@ -675,7 +675,7 @@ pub(crate) fn path_key(path: &str) -> String {
 /// such a component is copied under `Contents/` like any other, as there.
 fn on_stick(destination: &Path, source: &Path) -> Option<String> {
     use unicode_normalization::UnicodeNormalization;
-    let root = destination.canonicalize().ok()?;
+    let root = fork_inside::real(destination).ok()?; // fork: fast-write
     let file = source.canonicalize().ok().filter(|f| f.is_file())?;
     let relative = file.strip_prefix(&root).ok()?;
     let mut parts = Vec::new();
@@ -1190,6 +1190,7 @@ fn same_copy(recorded: Option<(u64, i64)>, now: Option<(u64, i64)>) -> bool {
 /// changing the file. Deleting "the old path" afterwards would delete the copy
 /// just made, and the stick would name audio that is no longer there.
 fn same_file(a: &Path, b: &Path) -> bool {
+    if fork_inside::apart(a, b) { return false; } // fork: fast-write
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
