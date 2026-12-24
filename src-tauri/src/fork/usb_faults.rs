@@ -273,3 +273,24 @@ async fn two_sticks_at_once_are_both_the_hosts_and_each_song_comes_once() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cover_changed_at_the_host_is_not_kept_for_good() {
+    let world = World::new(|_, _| None).await;
+    let url = format!("{}/artwork/{}", world.host.base, fixture::track_id(2));
+    let ask = |tag: Option<String>| {
+        let request = reqwest::Client::new().get(&url).header("authorization", "Bearer t");
+        tag.map_or(request.try_clone().unwrap(), |tag| request.header("if-none-match", tag)).send()
+    };
+    let first = ask(None).await.unwrap();
+    let kept = first.headers()["cache-control"].to_str().unwrap().to_owned();
+    assert!(!kept.contains("immutable"), "{kept}");
+    let tag = first.headers()["etag"].to_str().unwrap().to_owned();
+    let bytes = first.bytes().await.unwrap();
+    let again = ask(Some(tag.clone())).await.unwrap();
+    assert_eq!((again.status(), again.bytes().await.unwrap().len()), (reqwest::StatusCode::NOT_MODIFIED, 0), "a cover that is still right costs no bytes");
+    std::fs::write(world.dir.path().join("share/PIONEER/Artwork/002/00000002/artwork.jpg"), b"another cover").unwrap();
+    let new = ask(Some(tag)).await.unwrap();
+    assert_eq!(new.status(), reqwest::StatusCode::OK);
+    assert_ne!(new.bytes().await.unwrap(), bytes);
+}

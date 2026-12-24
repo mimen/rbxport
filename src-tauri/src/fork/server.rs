@@ -305,7 +305,7 @@ fn library_track(track: &str) -> bool {
     !track.is_empty() && track.bytes().all(|b| b.is_ascii_digit())
 }
 
-async fn artwork<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>) -> Response {
+async fn artwork<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>, headers: HeaderMap) -> Response {
     if !library_track(&track) {
         return refuse(StatusCode::BAD_REQUEST, "badRequest", "Not a library track id.");
     }
@@ -318,6 +318,19 @@ async fn artwork<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String
     let Ok(Some(mut response)) = served else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
     // The CORS layer adds its own.
     response.headers_mut().remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    // Upstream's page starts over when a cover changes, so it keeps one for good. A client's does not.
+    if response.status() == StatusCode::OK {
+        let tag = format!("\"{}\"", blake3::hash(response.body()).to_hex());
+        if headers.get(header::IF_NONE_MATCH).is_some_and(|theirs| theirs.as_bytes() == tag.as_bytes()) {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            response.body_mut().clear();
+        }
+        // Shown at once from what the page holds, and asked about behind it.
+        response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("max-age=30, stale-while-revalidate=86400"));
+        if let Ok(tag) = header::HeaderValue::from_str(&tag) {
+            response.headers_mut().insert(header::ETAG, tag);
+        }
+    }
     response.map(Body::from)
 }
 
