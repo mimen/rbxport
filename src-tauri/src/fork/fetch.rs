@@ -87,8 +87,8 @@ pub fn tag(revision: &FileRevision) -> String {
 pub enum Stop {
     /// The user's Cancel, or the exporter ending.
     Cancelled,
-    /// A file changed on the host after the selection was built. Worth another selection.
-    Changed(String),
+    /// This file changed on the host after the selection was built. Worth another selection.
+    Changed(PathBuf),
     Failed(AppError),
 }
 
@@ -96,7 +96,12 @@ impl Stop {
     pub fn into_error(self) -> AppError {
         match self {
             Self::Cancelled => AppError::new(ErrorKind::Cancelled, "Export cancelled."),
-            Self::Changed(name) => AppError::new(ErrorKind::Conflict, format!("“{name}” kept changing on the library's Mac. Nothing more was written to the stick. Sync again once it is finished.")),
+            Self::Changed(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                // Named by rekordbox, for nobody to read.
+                let what = if name.starts_with("ANLZ") || name.starts_with("artwork") { "a song's analysis or cover".to_owned() } else { format!("“{name}”") };
+                AppError::new(ErrorKind::Conflict, format!("Files kept changing on the library's Mac while the stick was being filled, {what} last. Nothing more was written to the stick. Sync again once it is finished."))
+            }
             Self::Failed(error) => error,
         }
     }
@@ -547,7 +552,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     }
     let revision = tag(&file.revision());
     let ask = |method| session.host.request(method, "/usb/file").map(|r| r.query(&[("path", &*file.path.to_string_lossy()), ("rev", revision.as_str())])).map_err(Stop::Failed);
-    let changed = || Stop::Changed(file.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    let changed = || Stop::Changed(file.path.clone());
     // Any answer that is not the file.
     let other = |status: StatusCode| match status {
         // 404: gone since it was listed, or listed by an app that has restarted since. A new selection tells.
@@ -812,7 +817,7 @@ mod tests {
             let (local, _) = song(dir.path(), 10);
             let session = session(&host.base);
             assert!(matches!(get(&session, &local, true), Err(Stop::Changed(_))));
-            assert!(matches!(session.stopped(), Some(Stop::Changed(name)) if name == "a.mp3"));
+            assert!(matches!(session.stopped(), Some(Stop::Changed(path)) if path.ends_with("a.mp3")));
             assert!(std::fs::read(&local).is_err());
         }
     }

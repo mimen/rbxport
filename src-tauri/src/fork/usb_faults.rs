@@ -489,3 +489,20 @@ impl Drop for Small {
         let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_edited_one_after_another_do_not_end_a_sync() {
+    let (selections, edited) = (AtomicUsize::new(0), parking_lot::Mutex::new(HashSet::new()));
+    let world = World::new(move |dir, request| {
+        if request.uri().path() == "/usb/selection" { selections.fetch_add(1, Ordering::SeqCst); }
+        // On a slow line, the DJ at the library's Mac stays just ahead of the sync.
+        let turn = selections.load(Ordering::SeqCst).wrapping_sub(1);
+        let path = wanted(request)?;
+        let at = (0..N).find(|i| path.ends_with(format!("Träck {i}.wav")))?;
+        if at > turn { return Some(ASLEEP.into_response()) }
+        if at == turn && edited.lock().insert(at) { wav(&dir.join(format!("music/Träck {at}.wav")), 201 + 2 * at as u8) }
+        None
+    }).await;
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "each song edited once").await;
+}

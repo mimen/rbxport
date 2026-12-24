@@ -504,8 +504,10 @@ fn reserve_reviewed<R: Runtime>(app: &AppHandle<R>, stick: &Path, reviewed: Revi
     Ok(reservation)
 }
 
-/// How often a sync starts over because the library changed under it.
-const TRIES: usize = 3;
+/// How often one file may change under a sync, which starts over each time.
+const CHANGES: usize = 3;
+/// How many files may, one after another: someone is working on the library.
+const CHANGED: usize = 30;
 
 /// One sync, export or track export to `stick`: the host builds the
 /// selection, and upstream's exporter writes it here, fetching as it goes.
@@ -523,7 +525,7 @@ fn write_from_host<R: Runtime>(
     // The exporter's own begins later, and a Mac that sleeps while songs are still coming stops the sync.
     let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is filling {}", stick.display()));
     let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&host.name);
-    let mut tries = 0;
+    let mut changed: HashMap<PathBuf, usize> = HashMap::new();
     let result = loop {
         reservation.check(stick)?;
         // Playlists that were reviewed are written over as they are, as upstream does.
@@ -539,7 +541,6 @@ fn write_from_host<R: Runtime>(
         let wanted = named.into_iter().map(|path| { let tag = revisions.get(&path).map_or_else(String::new, fetch::tag); (path, tag) }).collect();
         // Kept until the stick is written.
         let Some(held) = fetch::hold(wanted, &reservation.cancel).map_err(fetch::Stop::into_error)? else { continue };
-        tries += 1;
         fetch::register(&answer.files, &reservation.cancel, |path| places.of(path)).map_err(fetch::Stop::into_error)?;
         for track in &mut selection.tracks {
             // A copy of something the host no longer has must not stand in for it.
@@ -585,7 +586,12 @@ fn write_from_host<R: Runtime>(
         match session.stopped() {
             // A stick that was written is written, and Cancel is the user's word.
             Some(stop) if written.is_err() && !reservation.cancel.load(Ordering::Relaxed) => {
-                if !matches!(stop, fetch::Stop::Changed(_)) || tries == TRIES {
+                let again = if let fetch::Stop::Changed(path) = &stop {
+                    let times = changed.entry(path.clone()).or_default();
+                    *times += 1;
+                    *times < CHANGES && changed.len() < CHANGED
+                } else { false };
+                if !again {
                     break Err(stop.into_error());
                 }
             }
