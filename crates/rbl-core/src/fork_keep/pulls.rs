@@ -5,6 +5,13 @@
 //! a pull during that recovery can leave are treated the same way in turn.
 //!
 //! `PULLS=all` follows recovery's own states to the end, and takes minutes.
+//! `PLAN` picks a plan by name, `PART=k/n` runs a part of its states, `LOOK`
+//! prints those whose trail has that text, `PULLS_REPORT` names the report.
+//!
+//! `SECONDS` ends a run early, and `SAVE` names a file to go on from next time.
+//!
+//! What no writer on FAT can avoid is in [`known`], with the reason. It is
+//! counted in the report, and allowed at no other moment than its own.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,13 +35,15 @@ struct Plan {
     moves: Vec<(&'static str, &'static str)>,
     /// The stick has no room for a second copy of anything.
     full: bool,
+    /// An edit of the stick itself: no record, and nothing to verify.
+    edit: bool,
 }
 
 fn files(list: &[(&str, &str)]) -> Files {
     list.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect()
 }
 
-fn plans() -> [Plan; 3] {
+fn plans() -> [Plan; 4] {
     let old = files(&[
         ("Contents/A/keep.mp3", "song keep"),
         ("Contents/A/gone.mp3", "song gone"),
@@ -63,10 +72,15 @@ fn plans() -> [Plan; 3] {
         (RECORD, "new record"),
     ]);
     let moves = vec![("Contents/A/before.mp3", "Contents/C/after.mp3")];
+    // Other libraries and cues for the songs that were there.
+    let mut edited = old.clone();
+    edited.retain(|path, _| !path.to_string_lossy().contains("db-"));
+    edited.extend(new.iter().filter(|(path, _)| old.contains_key(*path) && !path.starts_with("Contents") && **path != Path::new(RECORD)).map(|(path, bytes)| (path.clone(), bytes.clone())));
     [
-        Plan { name: "a sync", old: old.clone(), new: new.clone(), moves: moves.clone(), full: false },
-        Plan { name: "a sync without room", old, new: new.clone(), moves, full: true },
-        Plan { name: "a first sync", old: Files::new(), new, moves: Vec::new(), full: false },
+        Plan { name: "a sync", old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false },
+        Plan { name: "a sync without room", old: old.clone(), new: new.clone(), moves, full: true, edit: false },
+        Plan { name: "a first sync", old: Files::new(), new, moves: Vec::new(), full: false, edit: false },
+        Plan { name: "an edit", old, new: edited, moves: Vec::new(), full: false, edit: true },
     ]
 }
 
@@ -106,7 +120,8 @@ fn ours(path: &Path) -> bool {
 }
 
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
-fn sync(root: &Path, new: &Files, moves: &[(&str, &str)], full: bool, whole: bool) -> std::io::Result<()> {
+fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
+    let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
     let mut there = Files::new();
     walk(root, Path::new(""), &mut there);
@@ -125,6 +140,7 @@ fn sync(root: &Path, new: &Files, moves: &[(&str, &str)], full: bool, whole: boo
     // A renamed song keeps its old name until the end, when there is room for both.
     paths.extend(there.into_keys().filter(|path| !new.contains_key(path) && !(full && moves.iter().any(|(from, _)| Path::new(from) == path))));
     order(&mut paths, root, publication.stage(), &moved);
+    if plan.edit { return publication.commit(&paths); }
     publication.commit_retained_staged_checked(&paths, &BTreeSet::new(), || std::io::Result::Ok(()))?;
     publication.seal(Path::new(RECORD), &sealed(new))?;
     publication.finalize()
@@ -162,7 +178,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
 fn recover(root: &Path, plan: &Plan, refuse: bool) -> std::io::Result<()> {
     match Publication::recover(root, JOURNAL) {
         Err(error) if is_device_changed(&error) => {
-            let keep = (1..).map(|n| root.join(format!("PIONEER/rbxport/recovered-{n}"))).find(|keep| keep.symlink_metadata().is_err()).unwrap();
+            let keep = (1..).map(|n| root.join(format!("PIONEER/rbxport/recovered-{n}"))).find(|keep| keep.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)).unwrap();
             Publication::set_aside(root, JOURNAL, &keep).map(|_| ())
         }
         other => other,
@@ -217,19 +233,44 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
     Err(differ.swap_remove(0))
 }
 
-#[derive(Clone)]
+/// The files recovery named as lost, when the stick has the old set but for those:
+/// each is gone, or is the new set's. One that reads as anything else is never let pass.
+fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
+    let said = said.iter().find_map(|said| said.strip_prefix("The previous library is back, without ")?.strip_suffix(". Sync again to write what is missing"))?;
+    let mut whole = left.clone();
+    for path in said.split(", ").map(PathBuf::from) {
+        let there = bytes_at(left, &path);
+        if there.is_some() && there.as_ref() != plan.new.get(&path) || whole.contains_key(&path) && there.is_none() { return None; }
+        whole.insert(path.clone(), Thing::File { bytes: Arc::new(plan.old.get(&path)?.clone()), time: OLD });
+    }
+    (which(&whole, plan) == Ok("old")).then(|| said.to_owned())
+}
+
+/// What following one state gave.
+#[derive(Default)]
+struct Found {
+    wrong: Vec<String>,
+    /// What recovery said was lost, and was.
+    named: Option<String>,
+    /// How many times it was asked to recover before it did.
+    tries: usize,
+    next: Vec<(State, String)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Pull {
+    #[serde(with = "super::stick::saved")]
     state: State,
     trail: String,
 }
 
-/// Recovers the stick `pull` left and syncs it again. Gives what was wrong, and the states a pull during the recovery leaves.
-fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> (Vec<String>, Vec<(State, String)>) {
-    let mut wrong = Vec::new();
+/// Recovers the stick `pull` left and syncs it again.
+fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> Found {
+    let mut found = Found::default();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &pull.state);
-    (stick.full, stick.watch, stick.intent) = (plan.full, watch, LATE + 1000);
+    (stick.room, stick.watch, stick.intent) = (plan.full.then_some(0), watch, LATE + 1000);
     let (mut said, mut stick) = on(stick, || {
         let mut said = Vec::new();
         for _ in 0..4 {
@@ -240,36 +281,54 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool) -> (Vec<String>, 
         }
         (false, said)
     });
-    let next = std::mem::take(&mut stick.states);
+    found.next = std::mem::take(&mut stick.states);
+    found.tries = said.1.len() + usize::from(said.0);
     stick.watch = false;
     if !said.0 {
         said.1.dedup();
-        wrong.push(format!("refuses for good: {}", said.1.join(" THEN ")));
-        return (wrong, next);
+        found.wrong.push(format!("refuses for good: {}", said.1.join(" THEN ")));
+        return found;
     }
     let left = stick.state();
     if let Err(mixed) = which(&left, plan) {
-        let named = said.1.iter().any(|said| said.starts_with("The previous library is back, without") && mixed.strip_prefix("not old: ").is_some_and(|mixed| mixed.split(", ").all(|file| said.contains(file.split(" is ").next().unwrap()))));
-        if !named { wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })); }
+        match named(&said.1, &left, plan) {
+            Some(lost) => found.named = Some(lost),
+            None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
+        }
     }
-    if left.keys().any(|path| path == Path::new(JOURNAL)) { wrong.push("the journal is still there".into()); }
-    let (synced, stick) = on(stick, || sync(&root, &plan.new, &[], plan.full, false));
+    if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
+    let (synced, stick) = on(stick, || sync(&root, plan, &[], false));
     match synced {
-        Err(error) => wrong.push(format!("the next sync fails: {error}")),
+        Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
             if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
-                wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
+                found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
             }
             for path in last.keys().filter(|path| path.components().count() == 1 && ours(path)) {
                 let name = path.to_string_lossy();
                 if !name.starts_with(".rbxport-damaged-") && !name.starts_with(".rbxport-write") && !last.iter().any(|(at, thing)| at.starts_with(path) && matches!(thing, Thing::Scrap(_))) {
-                    wrong.push(format!("the next sync leaves {name}"));
+                    found.wrong.push(format!("the next sync leaves {name}"));
                 }
             }
         }
     }
-    (wrong, next)
+    found
+}
+
+/// Why no writer can do better, for what a player may meet on a stick as it was pulled. Recovery heals both.
+fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
+    let replaced = trail.split_once(" rename to ").and_then(|(_, rest)| rest.split_once(" [")).map(|(path, _)| path);
+    if replaced.is_some_and(|path| why == format!("{path} is missing") || why.ends_with(&format!("lists cues that are gone: {path}"))) {
+        // Apple's drivers take the old entry out, then write the new one: `renameItem` in msdos_appex/FATVolume.m, and
+        // `msdosfs_vnop_rename`. Both changes are mostly in one block and so arrive together; FAT has no way to ask for it.
+        return Some("a rename on FAT that replaces a file is two changes to the folder");
+    }
+    if plan.full && why.contains(" (old ") && why.contains("lists Contents/A/before.mp3, which is None") {
+        // `fork_order::old_names` keeps the old name until the end whenever both copies fit.
+        return Some("a renamed song has one name at a time when the stick has no room for a second copy");
+    }
+    None
 }
 
 /// The states after a pull during the sync itself, and those where another program wrote to the stick since.
@@ -283,8 +342,8 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &state);
-    (stick.full, stick.watch, stick.watch_from) = (plan.full, false, Some(root.join(JOURNAL)));
-    let (synced, stick) = on(stick, || sync(&root, &plan.new, &plan.moves, plan.full, true));
+    (stick.room, stick.watch, stick.watch_from) = (plan.full.then_some(0), true, None);
+    let (synced, stick) = on(stick, || sync(&root, plan, &plan.moves, true));
     synced.unwrap();
     assert_eq!(which(&stick.state(), plan), Ok("new"));
     let mut pulls = Vec::new();
@@ -308,70 +367,104 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     pulls
 }
 
-#[test]
-fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
-    let all = std::env::var("PULLS").is_ok_and(|pulls| pulls == "all");
-    let only = std::env::var("PLAN").ok();
-    let mut report = String::new();
-    for plan in plans() {
-        if only.as_ref().is_some_and(|only| plan.name != only) { continue; }
-        let clock = std::time::Instant::now();
-        let mut first = pulled(&plan);
-        let part: Option<(usize, usize)> = std::env::var("PART").ok().and_then(|part| part.split_once('/').map(|(k, n)| (k.parse().unwrap(), n.parse().unwrap())));
-        let found = first.len();
-        if let Some((k, n)) = part { first = first.into_iter().enumerate().filter(|(at, _)| at % n == k).map(|(_, pull)| pull).collect(); }
-        let limit = std::time::Duration::from_secs(std::env::var("SECONDS").ok().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX));
-        eprintln!("{}: {found} states after {:?}", plan.name, clock.elapsed());
-        let mut wrong: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for pull in &first {
-            if let Err(why) = plays(&plan, |path| bytes_at(&pull.state, path)) {
-                wrong.entry(format!("as pulled: {why}")).or_default().push(pull.trail.clone());
-            }
+/// How far a plan has come, so that a long run can be made in parts.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Tally {
+    states: usize,
+    /// States met so far, by hash.
+    seen: HashSet<u64>,
+    left: Vec<Pull>,
+    wrong: BTreeMap<String, Vec<String>>,
+    limits: BTreeMap<String, usize>,
+    /// What recovery said was lost, and was.
+    named: BTreeMap<String, usize>,
+    /// How often it took so many tries to recover.
+    tries: BTreeMap<usize, usize>,
+}
+
+impl Tally {
+    fn start(plan: &Plan) -> Self {
+        let mut all = pulled(plan);
+        if let Some((k, n)) = std::env::var("PART").ok().and_then(|part| part.split_once('/').map(|(k, n)| (k.parse::<usize>().unwrap(), n.parse::<usize>().unwrap()))) {
+            all = all.into_iter().enumerate().filter(|(at, _)| at % n == k).map(|(_, pull)| pull).collect();
         }
         if let Ok(look) = std::env::var("LOOK") {
-            first.retain(|pull| pull.trail.contains(&look));
-            for pull in &first {
+            all.retain(|pull| pull.trail.contains(&look));
+            for pull in &all {
                 eprintln!("== {}", pull.trail);
                 for (path, thing) in &pull.state { eprintln!("   {} {}", path.display(), match thing { Thing::File { bytes, time } => format!("{:?} {time}", String::from_utf8_lossy(&bytes[..bytes.len().min(40)])), other => format!("{other:?}") }); }
             }
         }
-        let count = first.len();
-        let seen = Mutex::new(first.iter().map(|pull| pull.state.clone()).collect::<HashSet<_>>());
-        let (work, wrong, busy) = (Mutex::new(first), Mutex::new(wrong), std::sync::atomic::AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(4) {
-                scope.spawn(|| loop {
-                    use std::sync::atomic::Ordering::SeqCst;
-                    let pull = { let mut work = work.lock().unwrap(); let pull = work.pop(); if pull.is_some() { busy.fetch_add(1, SeqCst); } pull };
-                    if clock.elapsed() > limit { return; }
-                    let Some(pull) = pull else {
-                        if busy.load(SeqCst) == 0 { return; }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    };
-                    for refuse in [false, true] {
-                        let (found, next) = follow(&pull, &plan, refuse, all);
-                        let trail = format!("{}{}", pull.trail, if refuse { " (refused)" } else { "" });
-                        for why in found { wrong.lock().unwrap().entry(why).or_default().push(trail.clone()); }
-                        if !all { continue; }
-                        for (state, at) in next {
-                            if seen.lock().unwrap().insert(state.clone()) {
-                                work.lock().unwrap().push(Pull { state, trail: format!("{trail} > {at}") });
-                            }
-                        }
-                    }
-                    busy.fetch_sub(1, SeqCst);
-                });
+        let mut tally = Self { states: all.len(), seen: all.iter().map(|pull| mark(&pull.state)).collect(), ..Self::default() };
+        for pull in &all {
+            let Err(why) = plays(plan, |path| bytes_at(&pull.state, path)) else { continue };
+            match known(plan, &why, &pull.trail) {
+                Some(reason) => *tally.limits.entry(format!("{why}, for {reason}")).or_default() += 1,
+                None => tally.wrong.entry(format!("as pulled: {why}")).or_default().push(pull.trail.clone()),
             }
-        });
-        let wrong = wrong.into_inner().unwrap();
-        report += &format!("{} left undone after {:?}\n", work.into_inner().unwrap().len(), clock.elapsed());
-        report += &format!("{}: {count} states of the sync, {} in all, {} faults\n", plan.name, seen.into_inner().unwrap().len(), wrong.len());
-        for (why, mut trails) in wrong {
+        }
+        tally.left = all;
+        tally
+    }
+
+    fn report(&self, plan: &Plan) -> String {
+        let mut report = format!("{}: {} states of the sync, {} in all, {} left, {} faults\n", plan.name, self.states, self.seen.len(), self.left.len(), self.wrong.len());
+        report += &format!("  recovered after so many tries: {:?}\n", self.tries);
+        for (lost, count) in &self.named { report += &format!("  named as lost, {count} times: {lost}\n"); }
+        for (why, count) in &self.limits { report += &format!("  known limit, {count} states: {why}\n"); }
+        for (why, trails) in &self.wrong {
+            let mut trails = trails.clone();
             trails.sort_by_key(String::len);
             report += &format!("  {} x {why}\n      {}\n", trails.len(), trails.iter().take(3).cloned().collect::<Vec<_>>().join("\n      "));
         }
+        report
     }
-    std::fs::write(std::env::var("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
-    assert!(!report.contains(" x "), "{report}");
+}
+
+fn mark(state: &State) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    state.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[test]
+fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
+    let env = |name: &str| std::env::var(name).ok();
+    let all = env("PULLS").is_some_and(|pulls| pulls == "all");
+    let limit = env("SECONDS").map_or(std::time::Duration::MAX, |n| std::time::Duration::from_secs(n.parse().unwrap()));
+    let clock = std::time::Instant::now();
+    let (mut report, mut failed) = (String::new(), false);
+    for plan in plans() {
+        if env("PLAN").is_some_and(|only| plan.name != only) { continue; }
+        let save = env("SAVE").map(|save| PathBuf::from(format!("{save}-{}.json", plan.name.replace(' ', "-"))));
+        let saved = save.as_ref().and_then(|save| std::fs::read(save).ok()).map(|bytes| serde_json::from_slice(&bytes).unwrap());
+        // Each thread takes a state, and is counted in `.1` while it is at it.
+        let work = Mutex::new((saved.unwrap_or_else(|| Tally::start(&plan)), 0));
+        std::thread::scope(|scope| {
+            for _ in 0..env("RUST_TEST_THREADS").and_then(|n| n.parse().ok()).unwrap_or(4) {
+                scope.spawn(|| while clock.elapsed() < limit {
+                    let pull = { let mut work = work.lock().unwrap(); let pull = work.0.left.pop(); if pull.is_some() { work.1 += 1; } else if work.1 == 0 { return; } pull };
+                    let Some(pull) = pull else { std::thread::sleep(std::time::Duration::from_millis(1)); continue };
+                    let found = [false, true].map(|refuse| (format!("{}{}", pull.trail, if refuse { " (refused)" } else { "" }), follow(&pull, &plan, refuse, all)));
+                    let mut work = work.lock().unwrap();
+                    for (trail, found) in found {
+                        for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
+                        if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
+                        *work.0.tries.entry(found.tries).or_default() += 1;
+                        for (state, at) in found.next {
+                            if work.0.seen.insert(mark(&state)) { work.0.left.push(Pull { state, trail: format!("{trail} > {at}") }); }
+                        }
+                    }
+                    work.1 -= 1;
+                });
+            }
+        });
+        let tally = work.into_inner().unwrap().0;
+        failed |= !tally.wrong.is_empty();
+        report += &tally.report(&plan);
+        if let Some(save) = save { std::fs::write(save, serde_json::to_vec(&tally).unwrap()).unwrap(); }
+    }
+    std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
+    assert!(!failed, "{report}");
 }

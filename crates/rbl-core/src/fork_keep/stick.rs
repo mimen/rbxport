@@ -50,6 +50,38 @@ pub enum Thing {
 /// All that is on a stick, by path. Parents sort before what they hold.
 pub type State = BTreeMap<PathBuf, Thing>;
 
+/// A [`State`] in a file, for a long run made in parts. All that is ever written in one is text.
+pub mod saved {
+    use super::{Arc, PathBuf, State, Thing};
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    type Row = (PathBuf, char, String, u64);
+
+    pub fn serialize<S: Serializer>(state: &State, to: S) -> Result<S::Ok, S::Error> {
+        let row = |(path, thing): (&PathBuf, &Thing)| -> Row {
+            let (kind, text, time) = match thing {
+                Thing::Folder => ('d', String::new(), 0),
+                Thing::SameFolder(real) => ('D', real.to_str().unwrap().to_owned(), 0),
+                Thing::File { bytes, time } => ('f', String::from_utf8(bytes.to_vec()).unwrap(), *time),
+                Thing::SameFile(real) => ('F', real.to_str().unwrap().to_owned(), 0),
+                Thing::Scrap(folder) => ('s', String::new(), u64::from(*folder)),
+            };
+            (path.clone(), kind, text, time)
+        };
+        state.iter().map(row).collect::<Vec<_>>().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<State, D::Error> {
+        Ok(Vec::<Row>::deserialize(from)?.into_iter().map(|(path, kind, text, time)| (path, match kind {
+            'd' => Thing::Folder,
+            'D' => Thing::SameFolder(text.into()),
+            'f' => Thing::File { bytes: Arc::new(text.into_bytes()), time },
+            'F' => Thing::SameFile(text.into()),
+            _ => Thing::Scrap(time == 1),
+        })).collect())
+    }
+}
+
 /// One change of one name in one folder. Files and folders go by inode.
 #[derive(Clone, Debug)]
 struct Change {
@@ -82,8 +114,8 @@ pub struct Stick {
     files: BTreeMap<u64, (Arc<Vec<u8>>, u64)>,
     whole: BTreeSet<u64>,
     freed: BTreeSet<u64>,
-    /// No room for a kept copy.
-    pub full: bool,
+    /// What still fits of kept copies, as [`weight`] counts; `None` for plenty.
+    pub room: Option<usize>,
     /// The time a rewritten record gets.
     pub intent: u64,
     pub watch: bool,
@@ -141,7 +173,7 @@ impl Stick {
         }
         let mut stick = Self {
             root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), flushed: BTreeMap::new(),
-            pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), full: false, intent: INTENT,
+            pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: None, intent: INTENT,
             watch: true, watch_from: None, seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
         };
         for (twin, real) in &stick.twins {
@@ -236,6 +268,21 @@ impl Stick {
         Some(meta.ino())
     }
 
+    /// A file that goes leaves its room, once.
+    fn gives_room(&mut self, path: &Path) {
+        if let (Some(room), Ok(bytes)) = (&mut self.room, std::fs::read(path)) {
+            if bytes != FREED { *room += weight(&bytes); }
+        }
+    }
+
+    /// The file at `path` is about to be written over: it is not whole until it is flushed again.
+    fn emptied(&mut self, path: &Path) {
+        if let Some(id) = self.real(path).filter(|path| path.is_file()).and_then(|path| self.id(&path)) {
+            self.whole.remove(&id);
+            self.files.insert(id, (Arc::default(), LATE));
+        }
+    }
+
     fn told(&mut self, what: &str, path: &Path) {
         self.ops += 1;
         self.last = format!("{} {what} {}", self.ops, path.strip_prefix(&self.root).unwrap_or(path).display());
@@ -248,6 +295,7 @@ impl Stick {
         if !from.is_dir() { self.made(&from); }
         let mut frees = None;
         if to.symlink_metadata().is_ok() {
+            self.gives_room(&to);
             frees = self.free(&to);
             if self.id(&to) == Some(id) {
                 std::fs::remove_file(&to).unwrap();
@@ -271,9 +319,9 @@ impl Stick {
         let Some(path) = self.real_name(path) else { return Err(EINVAL) };
         if path.symlink_metadata().is_err() { return Err(ENOENT); }
         if !path.is_dir() { self.made(&path); }
+        self.gives_room(&path);
         let frees = self.free(&path);
         std::fs::remove_file(&path).map_err(code)?;
-        self.full = false;
         let slot = self.slot(&path);
         self.change(slot, None, frees);
         self.told("remove", &path);
@@ -463,10 +511,15 @@ impl Stick {
     fn again(&self) -> Self {
         Self {
             root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(),
-            flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), full: self.full, intent: self.intent,
+            flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: self.room, intent: self.intent,
             watch: false, watch_from: None, seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
         }
     }
+}
+
+/// How much room `bytes` take: a song is far bigger than anything else.
+fn weight(bytes: &[u8]) -> usize {
+    if bytes.starts_with(b"song") { 1000 } else { bytes.len() }
 }
 
 fn node(path: &Path) -> Option<u64> {
@@ -601,6 +654,8 @@ unsafe extern "C" fn opendir(at: *const c_char) -> *mut c_void {
 // `open` and `fcntl` take a last argument that arm64 Macs pass on the stack, after the eight registers.
 #[no_mangle]
 unsafe extern "C" fn open(at: *const c_char, flags: c_int, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, mode: c_int) -> c_int {
+    const O_TRUNC: c_int = 0x400;
+    if flags & O_TRUNC != 0 { ask(|stick| stick.emptied(path(at))); }
     by_path!(at, -1, |real| system!("open", unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int)(real, flags, mode))
 }
 
@@ -627,8 +682,16 @@ unsafe extern "C" fn fsync(file: c_int) -> c_int {
 
 #[no_mangle]
 unsafe extern "C" fn write(file: c_int, bytes: *const c_void, count: usize) -> isize {
+    // The record is small, and the exporter keeps room for it.
     let kept = |path: &Path| path.iter().any(|part| part == ".previous" || part == ".rejected" || part == ".outgoing") && !path.ends_with("manifest.json");
-    if ask(|stick| stick.full && kept(&path_of(file))) == Some(true) {
+    let fits = ask(|stick| {
+        let Some(room) = stick.room else { return true };
+        let needs = weight(unsafe { std::slice::from_raw_parts(bytes.cast(), count) });
+        if !kept(&path_of(file)) { return true; }
+        stick.room = room.checked_sub(needs).or(stick.room);
+        needs <= room
+    });
+    if fits == Some(false) {
         return fail(ENOSPC) as isize;
     }
     unsafe { system!("write", unsafe extern "C" fn(c_int, *const c_void, usize) -> isize)(file, bytes, count) }
