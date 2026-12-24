@@ -31,7 +31,7 @@ use tower_http::services::ServeFile;
 
 use crate::state::AppState;
 
-use super::compat;
+use super::{compat, once};
 
 /// The header a client names its build in; the WebSocket, which cannot set
 /// headers, sends it as `?v=`.
@@ -58,6 +58,7 @@ impl<R: Runtime> Clone for Ctx<R> {
 pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
     let versioned = Router::new()
         .route("/invoke/{command}", post(invoke::<R>))
+        .route("/answer/{name}", get(once::answer))
         .route("/events", get(events::<R>))
         .route("/rows/{view}", get(rows::<R>))
         .route("/usb/file", get(super::usb::file))
@@ -158,10 +159,10 @@ async fn compatible<R: Runtime>(
 }
 
 async fn version<R: Runtime>(State(ctx): State<Ctx<R>>) -> Response {
-    Json(json!({ "version": &*ctx.version, "compat": compat::COMPAT })).into_response()
+    Json(json!({ "version": &*ctx.version, "compat": compat::COMPAT, "run": &*once::RUN })).into_response()
 }
 
-async fn invoke<R: Runtime>(State(ctx): State<Ctx<R>>, Path(command): Path<String>, body: Bytes) -> Response {
+async fn invoke<R: Runtime>(State(ctx): State<Ctx<R>>, Path(command): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     if !super::commands::exists(&command) {
         return refuse(StatusCode::NOT_FOUND, "notFound", format!("The host has no command {command}."));
     }
@@ -173,12 +174,19 @@ async fn invoke<R: Runtime>(State(ctx): State<Ctx<R>>, Path(command): Path<Strin
             Err(e) => return refuse(StatusCode::BAD_REQUEST, "badRequest", e.to_string()),
         }
     };
-    match dispatch(&ctx.app, command, args).await {
-        Ok(InvokeResponseBody::Json(json)) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
-        Ok(InvokeResponseBody::Raw(bytes)) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-        // The command's own rejection: 422 keeps it apart from the transport's.
-        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, Json(error)).into_response(),
-    }
+    let work = async move {
+        let (status, kind, body) = match dispatch(&ctx.app, command, args).await {
+            Ok(InvokeResponseBody::Json(json)) => (StatusCode::OK, "application/json", json.into()),
+            Ok(InvokeResponseBody::Raw(bytes)) => (StatusCode::OK, "application/octet-stream", bytes.into()),
+            // The command's own rejection: 422 keeps it apart from the transport's.
+            Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, "application/json", error.to_string().into()),
+        };
+        once::Said { status, kind, body }
+    };
+    match headers.get(once::HEADER).and_then(|name| name.to_str().ok()) {
+        Some(name) => once::make(name, work).await,
+        None => work.await,
+    }.into_response()
 }
 
 /// Runs one command as the main webview would have, and waits for its answer.
@@ -483,6 +491,35 @@ mod tests {
         assert_eq!(send(&router, post("/invoke/playlist_tree", LOOPBACK, &[])).await.0, StatusCode::OK, "local tools");
         let query = format!("/invoke/playlist_tree?token={TOKEN}&v={VERSION}");
         assert_eq!(send(&router, post(&query, TAILNET, &[])).await.0, StatusCode::OK, "token in the query");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_is_made_once_and_its_answer_can_be_asked_for_again() {
+        let (app, seen) = echo_app();
+        let router = router(ctx(&app));
+        let get = |path: String| {
+            let mut request = Request::builder().uri(path).header("authorization", "Bearer secret-token").header(VERSION_HEADER, VERSION).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(TAILNET));
+            request
+        };
+        let run = send(&router, get("/version".into())).await.1["run"].as_str().unwrap_or_default().to_owned();
+        let edit = |id: &str| post("/invoke/create_playlist", TAILNET, &[("authorization", "Bearer secret-token"), (VERSION_HEADER, VERSION), ("x-rbxport-once", id)]);
+        let id = format!("{run}.{}", uuid::Uuid::new_v4());
+        let first = send(&router, edit(&id)).await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(send(&router, get(format!("/answer/{id}"))).await, first, "the same answer again");
+        assert_eq!(send(&router, edit(&id)).await, first, "delivered twice");
+        assert_eq!(seen.lock().unwrap().len(), 1, "and made once");
+
+        // Asked about before it came: it was never made, and never will be.
+        let lost = format!("{run}.{}", uuid::Uuid::new_v4());
+        let (status, body) = send(&router, get(format!("/answer/{lost}"))).await;
+        assert_eq!((status, body["kind"].as_str()), (StatusCode::NOT_FOUND, Some("neverArrived")));
+        assert_eq!(send(&router, edit(&lost)).await.0, StatusCode::GONE);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // One sent to the app before it restarted may have been made.
+        let (status, body) = send(&router, get("/answer/another-run.1".into())).await;
+        assert_eq!((status, body["kind"].as_str()), (StatusCode::NOT_FOUND, Some("unknown")));
     }
 
     #[tokio::test(flavor = "multi_thread")]

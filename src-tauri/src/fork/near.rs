@@ -486,7 +486,7 @@ async fn cors(request: Request, next: axum::middleware::Next) -> Response {
     for (name, value) in [
         (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, HEAD, OPTIONS"),
-        (header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type, range, x-rbxport-version, x-rbxport-compat"),
+        (header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type, range, x-rbxport-version, x-rbxport-compat, x-rbxport-once"),
         (header::ACCESS_CONTROL_MAX_AGE, "600"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
@@ -523,10 +523,67 @@ async fn pass(State(near): State<Arc<Near>>, request: Request) -> Response {
         headers.remove(name);
     }
     let path = parts.uri.path_and_query().map_or("/", axum::http::uri::PathAndQuery::as_str);
-    match client.request(parts.method, format!("{}{path}", near.base)).headers(headers).body(body).send().await {
-        Ok(response) => relay(response),
-        Err(_) => unreachable(),
+    let edit = headers.get(super::once::HEADER).and_then(|name| name.to_str().ok()).map(str::to_owned);
+    let sent = client.request(parts.method, format!("{}{path}", near.base)).headers(headers.clone()).body(body).send().await;
+    match (sent, edit) {
+        (Ok(response), None) => relay(response),
+        (Err(_), None) => unreachable(),
+        // It never left this Mac.
+        (Err(e), Some(_)) if e.is_connect() => unreachable(),
+        (sent, Some(edit)) => match whole(sent).await {
+            Some(answer) => answer,
+            None => what_became_of(client, &near.base, &edit, headers).await,
+        },
     }
+}
+
+/// An answer that arrived to its end, or nothing.
+async fn whole(sent: reqwest::Result<reqwest::Response>) -> Option<Response> {
+    let response = sent.ok()?;
+    let (status, mut headers) = (response.status(), response.headers().clone());
+    let bytes = response.bytes().await.ok()?;
+    for name in headers.keys().filter(|name| for_one_hop(name)).cloned().collect::<Vec<_>>() {
+        headers.remove(name);
+    }
+    let mut response = bytes.into_response();
+    *response.status_mut() = status;
+    response.headers_mut().extend(headers);
+    Some(response)
+}
+
+/// How long an edit's lost answer is asked for while the host is away.
+const ASKING: Duration = Duration::from_secs(20);
+
+/// The answer to an edit that was sent and whose connection then broke, asked
+/// for again (`once.rs`). When the host cannot say, neither can this.
+async fn what_became_of(client: &reqwest::Client, base: &str, edit: &str, mut headers: HeaderMap) -> Response {
+    headers.remove(super::once::HEADER);
+    headers.remove(header::CONTENT_TYPE);
+    let since = Instant::now();
+    let said = loop {
+        let sent = client.get(format!("{base}/answer/{edit}")).headers(headers.clone()).send().await;
+        if let Some(said) = whole(sent).await {
+            break Some(said);
+        }
+        if since.elapsed() > ASKING {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let mut never = false;
+    if let Some(said) = said {
+        // What a command answers. Anything else is about the question.
+        if said.status().is_success() || said.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            return said;
+        }
+        let body = axum::body::to_bytes(said.into_body(), 64 * 1024).await.unwrap_or_default();
+        never = serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|body| body["kind"] == "neverArrived");
+    }
+    super::server::refuse(StatusCode::BAD_GATEWAY, "remote", if never {
+        "The connection to the library's Mac broke before this reached it. Nothing was changed. Try again."
+    } else {
+        "The connection to the library's Mac broke before it answered. The change may have been made, so look before you make it again."
+    })
 }
 
 #[cfg(test)]
@@ -684,6 +741,46 @@ mod tests {
         assert!(ended.is_ok(), "still asking, {} times so far", asked.load(Ordering::SeqCst));
         assert_eq!(ended.unwrap().unwrap(), vec![1_u8; 300_000]);
         assert!(asked.load(Ordering::SeqCst) <= 2, "the rest in one go");
+    }
+
+    /// A host that makes each edit and then breaks the connection instead of answering.
+    fn dropping(answer: &'static str) -> (String, Arc<AtomicU64>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let made = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&made);
+        std::thread::spawn(move || for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut head = [0_u8; 4096];
+            let read = socket.read(&mut head).unwrap_or(0);
+            if head[..read].starts_with(b"POST /invoke/") {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 20\r\n\r\n{\"id\"");
+            } else {
+                let _ = socket.write_all(answer.as_bytes());
+            }
+        });
+        (target, made)
+    }
+
+    async fn edit(target: &str) -> (StatusCode, String) {
+        let base = near(target).await;
+        let response = reqwest::Client::new().post(format!("{base}/invoke/create_playlist")).header("x-rbxport-once", "run.1").body("{}").send().await.unwrap();
+        (response.status(), response.text().await.unwrap_or_default())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_whose_answer_was_lost_is_not_called_failed_nor_made_twice() {
+        let (target, made) = dropping("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{\"id\":7}");
+        assert_eq!(edit(&target).await, (StatusCode::OK, r#"{"id":7}"#.into()));
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        let (target, _) = dropping("HTTP/1.1 404 Not Found\r\ncontent-length: 23\r\nconnection: close\r\n\r\n{\"kind\":\"neverArrived\"}");
+        let (status, said) = edit(&target).await;
+        assert!(status == StatusCode::BAD_GATEWAY && said.contains("Nothing was changed"), "{status} {said}");
+        // A host from before this, or one that restarted, cannot tell.
+        let (target, _) = dropping("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let (status, said) = edit(&target).await;
+        assert!(status == StatusCode::BAD_GATEWAY && said.contains("may have been made"), "{status} {said}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

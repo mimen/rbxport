@@ -1,4 +1,6 @@
 /** What a client may believe about its host: that it answered, that an edit was made, that nothing changed. */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { attemptUrl } from "../artwork";
 import { COMPAT } from "./compat";
@@ -21,6 +23,7 @@ class Socket {
 type Answer = (url: string, init?: RequestInit) => Promise<Response>;
 let host: Answer;
 let reached: unknown = null;
+let run = "first";
 const invoked: string[] = [];
 
 /** A window that has just loaded: `remote.ts` keeps its link, rows and watched values for its whole life. */
@@ -44,11 +47,12 @@ beforeEach(() => {
   Socket.all.length = 0;
   invoked.length = 0;
   reached = null;
+  run = "first";
   host = () => Promise.resolve(Response.json(null));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
     if (url.endsWith("/forward")) return Promise.resolve(Response.json({ port: 50123 }));
     if (url.endsWith("/reach")) return Promise.resolve(Response.json(reached));
-    if (url.endsWith("/version")) return Promise.resolve(Response.json({ version: "x", compat: COMPAT }));
+    if (url.endsWith("/version")) return Promise.resolve(Response.json({ version: "x", compat: COMPAT, run }));
     if (url.endsWith("/up") || url.endsWith("/gone")) return url.endsWith("/up") && reached === null ? Promise.resolve(Response.json(true)) : new Promise(() => {});
     if (url.includes("/invoke/")) invoked.push(url.split("/invoke/")[1] ?? "");
     return host(url, init);
@@ -164,6 +168,42 @@ describe("a cover", () => {
     const again = new URL(attemptUrl(remoteArtworkUrl("7") ?? "", 1));
     expect(again.searchParams.get("token")).toBe("t0k");
     expect(again.href).not.toBe(remoteArtworkUrl("7"));
+  });
+});
+
+describe("an edit", () => {
+  it("carries a name of its own, so its answer can be asked for again", async () => {
+    const { watchHost, call } = await page();
+    watchHost(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const names: (string | undefined)[] = [];
+    host = (_url, init) => {
+      names.push((init?.headers as Record<string, string>)["x-rbxport-once"]);
+      return Promise.resolve(Response.json(null));
+    };
+    await call("create_playlist", { name: "x" });
+    await call("create_playlist", { name: "x" });
+    await call("playlist_tree");
+    expect(names[0]).toMatch(/^first\.[\w-]{20,}$/);
+    expect(names[1]).toMatch(/^first\./);
+    expect(names[1]).not.toBe(names[0]);
+    expect(names[2], "a read may simply be asked again").toBeUndefined();
+  });
+
+  it("asks for nothing the proxy on this Mac would not let a page send", async () => {
+    const { watchHost, call } = await page();
+    watchHost(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    let sent: string[] = [];
+    host = (_url, init) => {
+      sent = Object.keys(init?.headers as Record<string, string>);
+      return Promise.resolve(Response.json(null));
+    };
+    await call("create_playlist", { name: "x" });
+    const near = readFileSync(join(import.meta.dirname, "../../../src-tauri/src/fork/near.rs"), "utf8");
+    const allowed = /ACCESS_CONTROL_ALLOW_HEADERS, "([^"]+)"/.exec(near)?.[1]?.split(", ") ?? [];
+    expect(sent).toContain("x-rbxport-once");
+    expect(sent.filter((header) => !allowed.includes(header)), "WebKit blocks the request").toEqual([]);
   });
 });
 

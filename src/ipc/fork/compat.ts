@@ -8,6 +8,8 @@ export const COMPAT_HEADER = "x-rbxport-compat";
 export interface HostBuild {
   version: string;
   compat?: number;
+  /** Differs each time the host's app starts. */
+  run?: string;
 }
 
 /** Why this build cannot use that host, naming the Mac to update, or null when it can. */

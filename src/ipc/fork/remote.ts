@@ -25,6 +25,12 @@ const HOST_KEY = "rbxfork.remoteHost";
 /** Names this build to the host; `COMPAT_HEADER` decides whether they work together. Must match `server.rs`. */
 const VERSION_HEADER = "x-rbxport-version";
 
+/** Names one edit, so its answer can be asked for again when the connection breaks. Must match `HEADER` in `once.rs`. */
+const ONCE_HEADER = "x-rbxport-once";
+
+/** Which run of the host's app this window works with, as its `/version` says; a host from before that says none. */
+let hostRun = "";
+
 export const BUILD_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "dev";
 
 function parseHost(raw: unknown): RemoteHost | null {
@@ -252,7 +258,7 @@ export function reachHost(host: RemoteHost): Promise<string> {
 
 const unreached = (host: RemoteHost) => `Could not reach the library host ${hostName(host)}.`;
 
-async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {}): Promise<Response> {
+async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {}, once?: string): Promise<Response> {
   try {
     return await fetch(`${await reachHost(host)}${path}`, {
       ...init,
@@ -261,6 +267,7 @@ async function hostFetch(host: RemoteHost, path: string, init: RequestInit = {})
         "content-type": "application/json",
         [VERSION_HEADER]: BUILD_VERSION,
         [COMPAT_HEADER]: String(COMPAT),
+        ...(once === undefined ? {} : { [ONCE_HEADER]: once }),
       },
     });
   } catch (error) {
@@ -378,7 +385,8 @@ async function askHost<T>(host: RemoteHost, command: string, args?: InvokeArgs):
 }
 
 async function callHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
-  const response = await hostFetch(host, `/invoke/${command}`, { method: "POST", body: JSON.stringify(args ?? {}) })
+  const once = changesNothing(command) ? undefined : `${hostRun}.${crypto.randomUUID()}`;
+  const response = await hostFetch(host, `/invoke/${command}`, { method: "POST", body: JSON.stringify(args ?? {}) }, once)
     .catch((error: unknown) => {
       link?.failed();
       throw error;
@@ -587,11 +595,13 @@ export const remoteAudioUrl = (trackId: string) => {
 };
 
 /** Checks a host before it is saved: reachable, the token accepted, a build this one works with. */
-export async function probeHost(host: RemoteHost): Promise<void> {
+export async function probeHost(host: RemoteHost): Promise<HostBuild> {
   const response = await hostFetch(host, "/version");
   if (!response.ok) throw await refusal(response);
-  const why = mismatch((await response.json()) as HostBuild, BUILD_VERSION, hostName(host).split(".")[0] ?? "the library's Mac");
+  const build = (await response.json()) as HostBuild;
+  const why = mismatch(build, BUILD_VERSION, hostName(host).split(".")[0] ?? "the library's Mac");
   if (why !== null) throw new IpcError({ kind: "versionMismatch", message: why });
+  return build;
 }
 
 /** Resolves once the host takes connections (`up`) or its app goes away (`gone`), or in five minutes. */
@@ -621,7 +631,8 @@ export async function checkHost(host: RemoteHost): Promise<Outcome> {
   const unreachable = (await response.json()) as { reason: "refused" | "timedOut" | "other"; message: string } | null;
   if (unreachable) return { ok: false, ...unreachable };
   try {
-    await probeHost(host);
+    const { run } = await probeHost(host);
+    hostRun = run ?? "";
     return { ok: true };
   } catch (error) {
     const kind = error instanceof IpcError ? error.kind as string | undefined : undefined;
