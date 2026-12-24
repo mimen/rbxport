@@ -375,6 +375,7 @@ impl Drop for Hold {
         if held.is_empty() {
             *TAKEN.lock() = Taken::default();
             FILES.lock().clear();
+            UNREADABLE.lock().clear();
             rbl_export::fork_sources::clear();
         }
         HELD.1.notify_all();
@@ -429,6 +430,14 @@ fn make_room(local: &Path, need: u64) -> bool {
         }
     }
     missing() == 0
+}
+
+/// Local paths of files the host has and could not read.
+static UNREADABLE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Whether the host itself could not read this file.
+pub fn unreadable(local: &Path) -> bool {
+    UNREADABLE.lock().contains(local)
 }
 
 /// Local paths being downloaded now, so two sticks fetch each file once.
@@ -524,6 +533,7 @@ pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -
             placeholder(&path, file).map_err(|e| Stop::Failed(AppError::internal(format!("Could not prepare this Mac's copy of {}: {e}", file.path.display()))))?;
         }
         FILES.lock().insert(path.clone(), file.clone());
+        UNREADABLE.lock().remove(&path);
         rbl_export::fork_sources::register(path, file.path.clone(), revision(file), file.probe.clone(), Arc::clone(&fetch));
     }
     Ok(())
@@ -631,6 +641,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
                     // exporter would meet on the host, and it says so instead of leaving the song out.
                     let _ = std::fs::remove_file(&part);
                     FILES.lock().remove(local);
+                    UNREADABLE.lock().insert(local.to_path_buf());
                     return Ok(());
                 }
             }

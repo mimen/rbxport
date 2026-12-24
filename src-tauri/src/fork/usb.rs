@@ -509,6 +509,15 @@ fn unread(stick: &Path, tracks: &[rbl_export::SourceTrack], files: &[HostFile], 
         .map(|file| file.path.clone()).collect()
 }
 
+/// A song the exporter kept as it was on the stick, though the host has a
+/// newer one and never said that it cannot read it. `fetch_changed` in rbl-export leaves none.
+/// Should one slip by, the sync has failed, whatever else was written.
+fn kept_old<'a>(warnings: &'a [rbl_export::ExportWarning], tracks: &[rbl_export::SourceTrack], has: impl Fn(&Path) -> bool) -> Option<&'a str> {
+    warnings.iter().filter(|w| w.reason == "source-unavailable")
+        .find(|w| tracks.iter().any(|track| track.id == w.track_id && has(&track.source_path)))
+        .map(|w| w.title.as_str())
+}
+
 /// What the person looked at before asking for this. Nothing else is written.
 #[derive(Default)]
 struct Reviewed {
@@ -613,7 +622,13 @@ fn write_from_host<R: Runtime>(
             }),
         );
         fetch::keep(&replaced);
-        let written = fetch::exporting(&session, ahead, || write(&selection));
+        let written = fetch::exporting(&session, ahead, || {
+            let report = write(&selection)?;
+            match kept_old(&report.warnings, &selection.tracks, |path| revisions.contains_key(path) && !fetch::unreadable(path)) {
+                Some(title) => Err(AppError::new(ErrorKind::Conflict, format!("“{title}” has changed on the library's Mac, and the stick still has the old one. Sync again."))),
+                None => Ok(report),
+            }
+        });
         drop(held);
         match session.stopped() {
             // A stick that was written is written, and Cancel is the user's word.
@@ -993,6 +1008,17 @@ mod tests {
         let go = std::sync::atomic::AtomicBool::new(true);
         let _first = fetch::hold(vec![(cache_path(cache.path(), &files[0].path), "1".into())], &go).unwrap().unwrap();
         assert!(matches!(fetch::hold(vec![(cache_path(cache.path(), &files[1].path), "2".into())], &go), Err(fetch::Stop::Cancelled)), "they take turns");
+    }
+
+    #[test]
+    fn a_song_kept_as_it_was_is_no_success_unless_the_host_cannot_read_it() {
+        let track = |id, path: &str| rbl_export::SourceTrack { id, title: format!("Song {id}"), source_path: path.into(), ..Default::default() };
+        let tracks = [track(1, "/a.mp3"), track(2, "/b.mp3")];
+        let warned = |reason: &str| [rbl_export::ExportWarning { track_id: 2, title: "Song 2".into(), reason: reason.into(), detail: None }];
+        assert_eq!(kept_old(&warned("source-unavailable"), &tracks, |path| path == Path::new("/b.mp3")), Some("Song 2"));
+        assert_eq!(kept_old(&warned("source-unavailable"), &tracks, |path| path == Path::new("/a.mp3")), None, "gone there or unreadable, and named in the report");
+        // A damaged song that came and could not be converted. The report names it, there and here.
+        assert_eq!(kept_old(&warned("update-failed"), &tracks, |_| true), None);
     }
 
     #[test]
