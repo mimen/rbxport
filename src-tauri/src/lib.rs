@@ -541,7 +541,7 @@ pub fn run() {
             // seconds, focused or not; the panel refreshes itself on the event.
             {
                 let emitter = app.handle().clone();
-                let mounts = rbl_devices::MountWatcher::start(rbl_devices::mounts::INTERVAL, move || {
+                let mounts = rbl_devices::MountWatcher::start(std::time::Duration::from_millis(250) /* fork: notice sticks within 2 s */, move || {
                     let _ = tauri::Emitter::emit(&emitter, "devices:changed", ());
                 });
                 app.manage(mounts);

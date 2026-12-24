@@ -46,7 +46,7 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 
 | Path | Why |
 | ---- | --- |
-| `src-tauri/src/lib.rs` | Server mode: `mod fork;` and `.plugin(crate::fork::plugin())` |
+| `src-tauri/src/lib.rs` | Server mode: `mod fork;` and `.plugin(crate::fork::plugin())`; 250 ms `MountWatcher` interval so plugged/pulled sticks update well within 2 s |
 | `src-tauri/Cargo.toml` | Server mode: axum, tokio, tower, tower-http and if-addrs for the library server; reqwest and filetime for Remote USB's downloads |
 | `Cargo.lock` | The server's and Remote USB's dependencies |
 | `src-tauri/src/commands.rs` | Remote USB: `pub(crate)` on the selection builders (including `ExportSelection::for_stick_inspected`), `reserve_export`, `ExportReservation` and the fields and check it uses, `write_export_registered`, `set_export_stage`, `set_export_failure` |
