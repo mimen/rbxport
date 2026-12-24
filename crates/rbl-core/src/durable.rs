@@ -845,8 +845,8 @@ impl Publication {
         &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
-        // fork: fast-write. Covered by publication.json's full flush; flush_staged covers FAT and exFAT.
-        fork_fast::write_plain(&self.stage.path().join(".verification-required"), b"1")?;
+        // fork: fast-write. Flushed with the stage.
+        std::fs::write(self.stage.path().join(fork_fast::VERIFY), b"1")?;
         self.commit_with_staged_check(paths, expected_absent, |owner, images, dirs| {
             fork_fast::flush_staged(owner.stage.path(), images, dirs)?;
             Ok(true)
@@ -1174,7 +1174,7 @@ impl Publication {
         // The images recorded in intent are exactly those synchronized.
         let staged_synced = sync(self, &images, &directories)?;
         if !staged_synced {
-            // fork: fast-write. Batch per-file fsync + one drive barrier on exFAT or after fallback.
+            // fork: fast-write. Batch per-file fsync; `seal_stage` below issues the drive barrier.
             fork_fast::flush_staged(self.stage.path(), &images, &directories)?;
         }
         self.check_root()?;
@@ -1191,8 +1191,9 @@ impl Publication {
                 return Err(std::io::Error::other("Staged relocation changed before intent").into());
             }
         }
-        write(
-            &self.stage.path().join("publication.json"),
+        // fork: fast-write. In place, with one barrier for the whole stage.
+        fork_fast::seal_stage(
+            self.stage.path(),
             &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
         )?;
         check()?;

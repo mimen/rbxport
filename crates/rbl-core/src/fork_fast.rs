@@ -1,8 +1,8 @@
 //! Fast, pull-safe directory and staging barrier batching for USB exports.
 //!
-//! 1. `flush_staged`: flushes every staged file and directory with `fsync`
-//!    one after another, and issues a single drive-cache barrier at the end instead of calling `F_FULLFSYNC` on
-//!    every file.
+//! 1. `flush_staged` and `seal_stage`: flush every staged file and directory
+//!    with `fsync` one after another, and then issue a single drive-cache
+//!    barrier instead of calling `F_FULLFSYNC` on every file.
 //! 2. `DirBatch`: during `Publication::finish`, flushes each folder change
 //!    with a plain `fsync` before the next, and issues one drive-cache barrier
 //!    per run of `New` or `Removed` entries, before any catalog is touched.
@@ -80,30 +80,36 @@ fn plain_sync_dirs(dirs: &[impl AsRef<Path>]) -> io::Result<()> {
     }
 }
 
-/// Flushes every staged file and directory with a blocking `fsync`, then
-/// issues a single drive-cache barrier (`F_FULLFSYNC` via `durable::flush`)
-/// on the last staged file (or the stage directory when no files are staged).
+/// Says in the stage that what it brings must be verified before the previous
+/// files go. Written in place and flushed by [`flush_staged`]: until the stage
+/// becomes the journal nothing reads it, and a pull leaves a stage to delete.
+pub(crate) const VERIFY: &str = ".verification-required";
+
+/// Flushes every staged file and directory with a blocking `fsync`, one after
+/// another. The drive-cache barrier for all of them is [`seal_stage`]'s.
 ///
 /// Kept single-threaded to avoid macOS FSKit lock contention on FAT32/exFAT.
 /// Any real I/O error on a file fails immediately, naming that file, as the
 /// serial path does. Directory `ENOTSUP` is skipped, as in `sync_dirs`.
 pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[PathBuf]) -> io::Result<()> {
-    let dir_paths: Vec<PathBuf> = directories.iter().map(|d| stage.join(d)).collect();
-    let Some((last_image, earlier_images)) = images.split_last() else {
-        if let Some((last_dir, rest_dirs)) = dir_paths.split_last() {
-            plain_sync_dirs(rest_dirs)?;
-            sync_dir(last_dir)?;
-        }
-        return Ok(());
-    };
-    plain_sync_files(stage, earlier_images)?;
-    plain_sync_dirs(&dir_paths)?;
-    let last = stage.join(last_image);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&last)
-        .and_then(|file| flush(&file))
-        .map_err(at("flush", &last))
+    plain_sync_files(stage, images)?;
+    if stage.join(VERIFY).try_exists()? {
+        plain_sync_files(stage, &[VERIFY.into()])?;
+    }
+    let directories: Vec<PathBuf> = directories.iter().map(|dir| stage.join(dir)).collect();
+    plain_sync_dirs(&directories)
+}
+
+/// Writes the record of what the stage brings, and puts the whole stage on the
+/// stick for certain: the barrier follows the last `fsync` of anything in it.
+/// The stage gets the journal's name only after this.
+pub(crate) fn seal_stage(stage: &Path, record: &[u8]) -> io::Result<()> {
+    let path = stage.join("publication.json");
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(record)?;
+    plain_sync(&file).map_err(at("flush", &path))?;
+    plain_sync_dirs(&[stage])?;
+    flush(&file).map_err(at("flush", &path))
 }
 
 /// Puts each change of a folder on the stick before the next begins, and one
@@ -201,6 +207,8 @@ mod tests {
             &[PathBuf::from("a/b"), PathBuf::from("a"), PathBuf::new()],
         )
         .unwrap();
+        seal_stage(root.path(), b"[]").unwrap();
+        assert_eq!(std::fs::read(root.path().join("publication.json")).unwrap(), b"[]");
         let err = flush_staged(root.path(), &[PathBuf::from("missing")], &[PathBuf::new()]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("missing"), "{err}");
