@@ -143,6 +143,32 @@ async fn a_host_still_loading_its_library_is_waited_for() {
     world.as_the_host_would(&outcome, "loaded meanwhile").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_that_breaks_off_at_a_bad_spot_on_the_hosts_disk_is_said_and_the_rest_arrives() {
+    let world = World::new(|_, request| {
+        let path = wanted(request).filter(|path| path.to_string_lossy().contains("Träck 2") && request.method() == axum::http::Method::GET)?;
+        let bytes = std::fs::read(path).unwrap();
+        let from: usize = request.headers().get("range")?.to_str().ok()?.strip_prefix("bytes=")?.trim_end_matches('-').parse().ok()?;
+        let readable = Bytes::copy_from_slice(&bytes[from.min(100_000)..100_000]);
+        let length = bytes.len() - from;
+        let body = futures_util::stream::unfold(Some(readable), |left| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            match left {
+                Some(bytes) if !bytes.is_empty() => Some((Ok(bytes), Some(Bytes::new()))),
+                _ => Some((Err(std::io::Error::from_raw_os_error(libc::EIO)), None)),
+            }
+        });
+        Some((StatusCode::PARTIAL_CONTENT, [("content-length", length.to_string())], Body::from_stream(body)).into_response())
+    }).await;
+    let outcome = world.sync().await;
+    // The twin's host cannot read it at all.
+    use std::os::unix::fs::PermissionsExt as _;
+    let song = world.dir.path().join("music/Träck 2.wav");
+    std::fs::set_permissions(&song, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_ne!(said(&outcome), "skipped [], failed 0, warned [], verified true");
+    world.as_the_host_would(&outcome, "a bad spot").await;
+}
+
 /// One of the files of song 3 goes missing or cannot be read, before the
 /// sync or once it is under way. The stick and the report are the host's own.
 async fn a_file_that_fails(which: &'static str) {

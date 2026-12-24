@@ -38,6 +38,10 @@ const CONNECT: Duration = Duration::from_secs(3);
 const SILENT: Duration = Duration::from_secs(8);
 /// How long a sync waits for a host that went away before it gives up.
 const PATIENCE: Duration = Duration::from_secs(75);
+/// `SILENT` and `PATIENCE`, which tests shorten.
+#[derive(Clone, Copy)]
+pub struct Waits { silent: Duration, patience: Duration }
+
 /// Downloads at once for one stick, the exporter's own included.
 const AHEAD: usize = 4;
 /// What the cache may hold. The least recently used songs go first.
@@ -140,6 +144,10 @@ impl Host {
         AppError::new(ErrorKind::NotFound, format!("The library's Mac ({}) stopped answering. Check that it is awake and rbxport is open there, then sync again.", self.short()))
     }
 
+    fn withholds(&self, title: &str) -> AppError {
+        AppError::new(ErrorKind::NotFound, format!("The library's Mac ({}) answers, but “{title}” does not arrive. Check the disk it is on there, then sync again.", self.short()))
+    }
+
     /// Whether the host answers at all, for a request it is taking long over.
     async fn alive(&self) -> bool {
         let Ok(request) = self.request(reqwest::Method::GET, "/version") else { return false };
@@ -233,7 +241,9 @@ pub struct Session {
     /// Whether the stick is still the one this began with.
     pub stick: Box<dyn Fn() -> bool + Send + Sync>,
     pub tell: Box<dyn Fn(&Waiting<'_>) + Send + Sync>,
+    waits: Waits,
     stop: Mutex<Option<Stop>>,
+    /// When a file's bytes last came. That the host answers is not enough: its disk may not.
     heard: Mutex<Instant>,
     started: Instant,
     bytes: AtomicU64,
@@ -246,6 +256,7 @@ impl Session {
     pub fn new(host: Host, cancel: Arc<AtomicBool>, stick: Box<dyn Fn() -> bool + Send + Sync>, tell: Box<dyn Fn(&Waiting<'_>) + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             host, cancel, stick, tell,
+            waits: Waits { silent: SILENT, patience: PATIENCE },
             stop: Mutex::new(None), heard: Mutex::new(Instant::now()), started: Instant::now(),
             bytes: AtomicU64::new(0), expected: AtomicU64::new(0), over: AtomicBool::new(false),
         })
@@ -451,11 +462,13 @@ enum Try {
     Done,
     /// The connection failed; whatever arrived is kept.
     Dropped,
-    /// The host is there and has the file, and could not read it.
+    /// The host answered, and then sent nothing.
+    Silent,
+    /// The host is there and has the file, and could not read it, or no further than it got.
     Unreadable,
 }
 
-/// How often the host may fail to read a file before it counts as unreadable.
+/// How often in a row the host may fail to read a file before it counts as unreadable.
 const READS: usize = 3;
 
 async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool, since: Instant) -> Result<(), Stop> {
@@ -479,6 +492,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
         }
     };
     let mut unread = 0;
+    let mut silent;
     loop {
         if !(session.stick)() {
             return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
@@ -486,6 +500,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
         match attempt(session, file, &part, &here, &mut || say(&title, false)).await? {
             Try::Done => break,
             Try::Unreadable => {
+                silent = false;
                 unread += 1;
                 if unread == READS {
                     // The placeholder stays: a file that is there and cannot be opened is what the
@@ -495,11 +510,12 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
                     return Ok(());
                 }
             }
-            Try::Dropped => {}
+            Try::Dropped => (silent, unread) = (false, 0),
+            Try::Silent => (silent, unread) = (true, 0),
         }
         // From when this file was first wanted: the exporter may have asked for nothing for minutes.
-        if (*session.heard.lock()).max(since).elapsed() > PATIENCE {
-            return Err(Stop::Failed(session.host.gone()));
+        if (*session.heard.lock()).max(since).elapsed() > session.waits.patience {
+            return Err(Stop::Failed(if silent { session.host.withholds(&title) } else { session.host.gone() }));
         }
         say(&format!("Waiting for {} to answer", session.host.short()), true);
         unless_cancelled(&|| session.quit(), tokio::time::sleep(Duration::from_millis(500))).await?;
@@ -529,7 +545,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     if have < file.size || file.size == 0 {
         let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={have}-"));
         let asked = if file.size == 0 { ask(reqwest::Method::GET)? } else { asked };
-        let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, asked.send())).await? else { return Ok(Try::Dropped) };
+        let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, asked.send())).await? else { return Ok(Try::Dropped) };
         match response.status() {
             StatusCode::OK => {
                 have = 0;
@@ -544,16 +560,20 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
                 return Err(Stop::Failed(refusal(&serde_json::from_slice(&body).unwrap_or(Value::Null), &session.host.name)));
             }
         }
-        *session.heard.lock() = Instant::now();
+        let mut arriving = false;
         let file_out = std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).append(have > 0).open(part).map_err(|e| here(&e))?;
         let mut out = std::io::BufWriter::with_capacity(256 * 1024, file_out);
         let mut checked = Instant::now();
         loop {
-            let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, response.chunk())).await? {
+            let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, response.chunk())).await? {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
-                Ok(Err(_)) | Err(_) => return Ok(Try::Dropped),
+                Ok(Err(_)) | Err(_) if arriving => return Ok(Try::Dropped),
+                // It broke off where it did the last time: the host opened the file and could not read on.
+                Ok(Err(_)) => return Ok(Try::Unreadable),
+                Err(_) => return Ok(Try::Silent),
             };
+            arriving = true;
             out.write_all(&chunk).map_err(|e| here(&e))?;
             have += chunk.len() as u64;
             session.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -575,7 +595,7 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         }
     }
     // An edit in place while the bytes were on their way.
-    let Ok(Ok(still)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(SILENT, ask(reqwest::Method::HEAD)?.send())).await? else { return Ok(Try::Dropped) };
+    let Ok(Ok(still)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.waits.silent, ask(reqwest::Method::HEAD)?.send())).await? else { return Ok(Try::Dropped) };
     if still.status().is_success() {
         return Ok(Try::Done);
     }
@@ -664,18 +684,20 @@ mod tests {
     }
 
     /// `answer` gets the request head and the socket, once per connection.
-    fn fake(answer: impl Fn(&str, &mut std::net::TcpStream, usize) + Send + 'static) -> Fake {
+    fn fake(answer: impl Fn(&str, &mut std::net::TcpStream, usize) + Send + Sync + 'static) -> Fake {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&asked);
+        let (log, answer) = (Arc::clone(&asked), Arc::new(answer));
         std::thread::spawn(move || for (n, socket) in listener.incoming().enumerate() {
-            let mut socket = socket.unwrap();
-            let mut head = [0_u8; 4096];
-            let read = socket.read(&mut head).unwrap_or(0);
-            let head = String::from_utf8_lossy(&head[..read]).into_owned();
-            log.lock().push(head.clone());
-            answer(&head, &mut socket, n);
+            let (mut socket, log, answer) = (socket.unwrap(), Arc::clone(&log), Arc::clone(&answer));
+            std::thread::spawn(move || {
+                let mut head = [0_u8; 4096];
+                let read = socket.read(&mut head).unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..read]).into_owned();
+                log.lock().push(head.clone());
+                answer(&head, &mut socket, n);
+            });
         });
         Fake { base, asked }
     }
@@ -864,6 +886,28 @@ mod tests {
         assert_eq!(std::fs::metadata(&local).unwrap().ino(), node);
         register(&[HostFile { size: 11, revision: None, ..file }], |_| local.clone()).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
+    }
+
+    /// Whether `work` ends in time. It goes on by itself if it does not.
+    fn ends<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || say.send(work()));
+        said.recv_timeout(limit).ok()
+    }
+
+    #[test]
+    fn a_host_that_answers_and_then_sends_nothing_is_not_waited_for_forever() {
+        let host = fake(|_, socket, _| {
+            respond(socket, "206 Partial Content", 1000, &[]);
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (local, _) = song(dir.path(), 1000);
+        let mut session = session(&host.base);
+        Arc::get_mut(&mut session).unwrap().waits = Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1) };
+        let stop = ends(Duration::from_secs(10), move || get(&session, &local, true)).expect("it hangs").unwrap_err();
+        let said = stop.into_error().message;
+        assert!(said.contains("a.mp3") && said.contains("m5"), "{said}");
     }
 
     #[test]
