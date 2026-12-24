@@ -559,13 +559,6 @@ pub(crate) fn lock_file(root: &Path) -> PathBuf {
     if refused(&file) { root.join(".rbxport-write-2.lock") } else { file }
 }
 
-/// Gives a file the time it is now, on the stick for certain.
-pub(crate) fn touch(path: &Path) -> std::io::Result<()> {
-    let file = std::fs::File::options().write(true).open(path)?;
-    file.set_modified(std::time::SystemTime::now())?;
-    flush(&file)
-}
-
 // ---- Names and folders ----
 
 /// A name in `root` nothing has yet. The finished journal is renamed to it,

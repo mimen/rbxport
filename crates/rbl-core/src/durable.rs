@@ -1195,10 +1195,7 @@ impl Publication {
             &self.stage.path().join("publication.json"),
             &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
         )?;
-        let checked = std::time::Instant::now();
         check()?;
-        // fork: pulled sticks. The check may fold a database's log in. Recovery must not take that for another writer.
-        if checked.elapsed() > Duration::from_secs(1) { fork_keep::touch(&self.stage.path().join("publication.json"))?; }
         // fork: pulled sticks. After the check, which may still fold a database's log in.
         fork_keep::keep_libraries(&self.root, self.stage.path(), entries.iter().filter(|entry| entry.present && entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| entry.path.as_path()))?;
         self.check_root()?;
