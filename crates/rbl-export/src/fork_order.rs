@@ -55,6 +55,23 @@ pub(crate) fn sort(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path, m
     files.dedup();
 }
 
+/// Takes out of `files` the libraries the stick already holds byte for byte,
+/// and out of the stage with them. A changed cue is in `exportLibrary.db`
+/// alone, and each of the others would be copied aside, switched and flushed
+/// for the bytes it had. One that another program changed or that cannot be
+/// read is not equal, so it is written again.
+///
+/// The two databases always go: their logs leave in the same switch.
+pub(crate) fn leave_equal(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path) {
+    files.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let library = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "rekordbox")
+            && ["export.pdb", "exportExt.pdb", "playlists3.sync", "playlists3Plus.sync"].contains(&name);
+        let equal = library && crate::files_equal(&stage.join(path), &destination.join(path)).unwrap_or(false);
+        !(equal && std::fs::remove_file(stage.join(path)).is_ok())
+    });
+}
+
 /// The old names of songs that only change their name. Removing them in this
 /// publication makes upstream copy each song to its new name instead of
 /// renaming it, so the old libraries can still play it until they are

@@ -3045,6 +3045,7 @@ fn export_cancellable_inner(
     }
     let kept_names = fork_order::old_names(destination, publication.stage(), &files, &renamed_audio)?; // fork: pulled sticks
     files.extend(kept_names.iter().cloned()); // fork: pulled sticks
+    fork_order::leave_equal(&mut files, destination, publication.stage()); // fork: fast-write
     fork_order::sort(&mut files, destination, publication.stage(), &moved_audio.into_iter().collect()); // fork: pulled sticks
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {

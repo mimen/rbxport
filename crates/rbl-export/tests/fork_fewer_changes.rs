@@ -5,9 +5,12 @@
 
 use rbl_anlz::cues::ExportCue;
 use rbl_export::{export_with_options, ExportOptions, ExportReport, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 const SONGS: usize = 3;
+/// A library whose rows a changed cue does not touch.
+const SAME: [&str; 4] = ["export.pdb", "exportExt.pdb", "playlists3.sync", "playlists3Plus.sync"];
 
 fn library(folder: &Path) -> Vec<SourceTrack> {
     (0..SONGS).map(|number| {
@@ -38,6 +41,44 @@ fn sync(stick: &Path, tracks: &[SourceTrack], mut at: impl FnMut(&str, &Path)) -
         let stage = std::fs::read_dir(stick).unwrap().flatten().map(|entry| entry.path()).find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".rbxport-staging-"));
         if let Some(stage) = stage { at(progress.stage, &stage); }
     })
+}
+
+fn node(path: impl AsRef<Path>) -> u64 {
+    std::fs::metadata(path).unwrap().ino()
+}
+
+fn change_a_cue(tracks: &mut [SourceTrack], time_ms: u32) {
+    tracks[0].cues = Some(vec![ExportCue { kind: 1, time_ms, ..Default::default() }]);
+}
+
+#[test]
+fn a_library_file_with_the_same_bytes_is_left_alone_and_a_damaged_one_is_not() {
+    let (home, stick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut tracks = library(home.path());
+    sync(stick.path(), &tracks, |_, _| {}).unwrap();
+    let libraries = stick.path().join("PIONEER/rekordbox");
+    let nodes = || SAME.map(|name| node(libraries.join(name)));
+    let bytes = || SAME.map(|name| std::fs::read(libraries.join(name)).unwrap());
+    let (first, held, database) = (nodes(), bytes(), node(libraries.join("exportLibrary.db")));
+
+    change_a_cue(&mut tracks, 20_000);
+    assert!(!sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date);
+    assert_eq!((nodes(), bytes()), (first, held.clone()), "not one of them was written");
+    assert_ne!(node(libraries.join("exportLibrary.db")), database, "the one with the cue was");
+    assert!(rbl_export::verify(stick.path()).unwrap().is_ok());
+
+    // Another program, or a worn stick, changed one without its size or time.
+    let ext = libraries.join("exportExt.pdb");
+    let time = std::fs::metadata(&ext).unwrap().modified().unwrap();
+    let mut damaged = std::fs::read(&ext).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    std::fs::write(&ext, &damaged).unwrap();
+    std::fs::File::options().write(true).open(&ext).unwrap().set_modified(time).unwrap();
+    change_a_cue(&mut tracks, 30_000);
+    sync(stick.path(), &tracks, |_, _| {}).unwrap();
+    assert_eq!(bytes(), held, "the damaged one is whole again");
+    assert!(sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date);
 }
 
 fn everything_below(folder: &Path, found: &mut Vec<PathBuf>) {
