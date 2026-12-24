@@ -30,6 +30,21 @@ struct World {
     host: Host,
 }
 
+/// `contents`, with each cover under the song it is of: the number a cover gets depends on what the stick held before.
+fn held(stick: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut held = contents(stick);
+    for track in rbl_export::Manifest::load(stick).iter().flat_map(|record| &record.tracks) {
+        let Some((folder, name)) = track.artwork.trim_start_matches('/').rsplit_once('/') else { continue };
+        let number: String = name.chars().filter(char::is_ascii_digit).collect();
+        for (letter, size) in [("a", ""), ("a", "_m"), ("b", ""), ("b", "_m")] {
+            if let Some(cover) = held.remove(&format!("{folder}/{letter}{number}{size}.jpg")) {
+                held.insert(format!("cover {letter}{size} of {}", track.library_id), cover);
+            }
+        }
+    }
+    held
+}
+
 /// What the person is told, without the paths, which differ between the Macs.
 fn said(outcome: &AppResult<ExportReportDto>) -> String {
     match outcome {
@@ -121,7 +136,9 @@ impl World {
     async fn as_the_host_would(&self, outcome: &AppResult<ExportReportDto>, case: &str) {
         let (there, twin) = self.twin().await;
         assert_eq!(said(outcome), said(&there), "{case}: {outcome:?}");
-        assert_eq!(contents(self.stick.path()), contents(twin.path()), "{case}");
+        let (here, there) = (held(self.stick.path()), held(twin.path()));
+        let differ: Vec<_> = here.iter().filter(|(k, v)| there.get(*k) != Some(v)).chain(there.iter().filter(|(k, _)| !here.contains_key(*k))).map(|(k, _)| k).collect();
+        assert!(differ.is_empty(), "{case}: not the host's: {differ:?}");
     }
 }
 
@@ -214,7 +231,12 @@ async fn a_file_that_fails(which: &'static str) {
         let path = place(world.dir.path());
         assert!(path.exists(), "{}", path.display());
         if !midway { harm(&path, gone) }
-        let outcome = world.sync().await;
+        let mut outcome = world.sync().await;
+        if which == "cover" && gone && midway {
+            // Its smaller sizes are still there, so the stick gets the cover it was promised. The next sync takes it away.
+            assert_eq!(said(&outcome), "skipped [], failed 0, warned [], verified true", "{case}");
+            outcome = world.sync().await;
+        }
         world.as_the_host_would(&outcome, &case).await;
     }
 }
