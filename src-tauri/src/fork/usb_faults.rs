@@ -15,6 +15,11 @@ use super::*;
 /// What happens to a request instead of its answer, if anything. It gets the library's folder.
 type Fault = dyn Fn(&Path, &Request) -> Option<Response> + Send + Sync;
 
+/// Says that the host takes the request and never answers, as one that has gone to sleep.
+const ASLEEP: StatusCode = StatusCode::IM_A_TEAPOT;
+/// Says that the answer takes a second to come.
+const SLOW: StatusCode = StatusCode::TOO_EARLY;
+
 struct World {
     dir: tempfile::TempDir,
     stick: tempfile::TempDir,
@@ -51,7 +56,17 @@ impl World {
         let (fault, root): (Arc<Fault>, _) = (Arc::new(fault), dir.path().to_path_buf());
         let router = super::super::server::router(ctx).layer(axum::middleware::from_fn(move |request: Request, next: axum::middleware::Next| {
             let instead = fault(&root, &request);
-            async move { match instead { Some(response) => response, None => next.run(request).await } }
+            async move {
+                match instead {
+                    Some(response) if response.status() == ASLEEP => std::future::pending().await,
+                    Some(response) if response.status() == SLOW => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        next.run(request).await
+                    }
+                    Some(response) => response,
+                    None => next.run(request).await,
+                }
+            }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -339,4 +354,26 @@ async fn a_network_that_cuts_every_answer_short_for_a_while_loses_no_song() {
     assert!(cut.load(Ordering::SeqCst) > 9, "every file asked for more than three times over");
     assert!(said(&outcome).starts_with("skipped [], failed 0, warned []"), "{outcome:?}");
     world.as_the_host_would(&outcome, "the network is back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_replaced_since_the_last_sync_arrive_over_a_slow_line() {
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let line = Arc::clone(&slow);
+    let world = World::new(move |_, request| (line.load(Ordering::SeqCst) && wanted(request).is_some()).then(|| SLOW.into_response())).await;
+    world.sync().await.unwrap();
+    let song = |i: usize| world.dir.path().join(format!("music/Träck {i}.wav"));
+    for i in 0..N { wav(&song(i), 101 + 2 * i as u8) }
+    load(&world.state, &world.location);
+    let missing = || {
+        let held: HashSet<String> = contents(world.stick.path()).into_values().collect();
+        (0..N).filter(|i| !held.contains(&blake3::hash(&std::fs::read(song(*i)).unwrap()).to_string())).collect::<Vec<_>>()
+    };
+    slow.store(true, Ordering::SeqCst);
+    let first = world.sync().await;
+    let lacking = missing();
+    slow.store(false, Ordering::SeqCst);
+    let second = world.sync().await;
+    assert!(lacking.is_empty(), "new recordings missing: {lacking:?}, though it said {}. After another sync, over a fast line: {:?}, {}", said(&first), missing(), said(&second));
+    assert!(!said(&first).contains("source-unavailable"), "{}", said(&first));
 }

@@ -475,6 +475,18 @@ fn ahead(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<P
         .filter(|path| revisions.contains_key(path) && seen.insert(path.clone())).collect()
 }
 
+/// The songs the stick holds as they were before they changed on the host.
+/// The exporter opens the file of each to see whether it is there, before it
+/// asks for any, and keeps the stick's old one when it cannot (`identify_tracks`
+/// in rbl-export's reconcile.rs). So these come first.
+fn replaced(stick: &Path, tracks: &[rbl_export::SourceTrack], revisions: &HashMap<PathBuf, FileRevision>) -> Vec<PathBuf> {
+    let record = rbl_export::Manifest::load(stick);
+    let Some(then) = record.as_ref().and_then(|m| m.generation.as_ref()).map(|g| &g.inputs) else { return Vec::new() };
+    tracks.iter().map(|track| &track.source_path)
+        .filter(|path| revisions.get(*path).is_some_and(|now| then.get(&*path.to_string_lossy()).is_some_and(|then| then.as_ref() != Some(now))))
+        .cloned().collect()
+}
+
 /// What the person looked at before asking for this. Nothing else is written.
 #[derive(Default)]
 struct Reviewed {
@@ -509,6 +521,8 @@ fn write_from_host<R: Runtime>(
     converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
+    // The exporter's own begins later, and a Mac that sleeps while songs are still coming stops the sync.
+    let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is filling {}", stick.display()));
     let cache = rbl_backup::state_dir().join("cache/fork-remote").join(&host.name);
     let mut tries = 0;
     let result = loop {
@@ -540,7 +554,9 @@ fn write_from_host<R: Runtime>(
             localize(track, &places);
         }
         let selection: ExportSelection = selection.into();
-        let ahead = ahead(stick, &selection.tracks, &revisions);
+        let replaced = replaced(stick, &selection.tracks, &revisions);
+        let mut ahead = ahead(stick, &selection.tracks, &revisions);
+        ahead.sort_by_key(|path| !replaced.contains(path));
         let volume = reservation.volume.as_ref().map(|_| rbl_core::durable::VolumeIdentity::capture(stick)).transpose().map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
         let (watched, path, handle) = (stick.to_path_buf(), stick.to_string_lossy().into_owned(), app.clone());
         let session = fetch::Session::new(
@@ -565,7 +581,12 @@ fn write_from_host<R: Runtime>(
                 });
             }),
         );
-        let written = fetch::exporting(&session, ahead, || write(&selection));
+        let written = fetch::exporting(&session, ahead, || {
+            for song in &replaced {
+                fetch::get(&session, song, true).map_err(fetch::Stop::into_error)?;
+            }
+            write(&selection)
+        });
         drop(held);
         match session.stopped() {
             // A stick that was written is written, and Cancel is the user's word.

@@ -444,7 +444,7 @@ pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -
 /// Makes `local` the host's file, downloading what is missing of it.
 /// `needed` is the exporter's own wait: it shows on the screen, and a file
 /// that cannot come ends the sync. One fetched ahead just is not here yet.
-fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
+pub fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
     let Some(file) = FILES.lock().get(local).cloned() else { return Ok(()) };
     if fresh(local, &file) {
         return Ok(());
