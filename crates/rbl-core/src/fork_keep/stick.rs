@@ -455,7 +455,7 @@ impl Stick {
         // Names that hold a number or chance are numbered in their order.
         for (name, id) in names.get(&folder).into_iter().flatten() {
             let text = name.to_string_lossy();
-            let name = [".tmp", ".rbxport-staging-", ".rbxport-retired-", ".rbxport-damaged-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
+            let name = [".tmp", ".rbxport-staging-", ".rbxport-retired-", ".rbxport-damaged-", ".parting-", ".theirs-", ".folder-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
                 (1..).map(|n| OsString::from(format!("{start}{n}"))).find(|name| !plain.contains_key(name)).unwrap()
             });
             plain.insert(name, *id);
@@ -693,7 +693,7 @@ unsafe extern "C" fn fsync(file: c_int) -> c_int {
 #[no_mangle]
 unsafe extern "C" fn write(file: c_int, bytes: *const c_void, count: usize) -> isize {
     // The record is small, and the exporter keeps room for it.
-    let kept = |path: &Path| path.iter().any(|part| part == ".previous" || part == ".rejected" || part == ".outgoing") && !path.ends_with("manifest.json");
+    let kept = |path: &Path| path.iter().any(|part| part == ".previous" || part == ".rejected" || [".outgoing-", ".spare-"].iter().any(|start| part.to_string_lossy().starts_with(start))) && path.extension().is_none_or(|kind| kind != "json");
     let fits = ask(|stick| {
         let Some(room) = stick.room else { return true };
         let needs = weight(unsafe { std::slice::from_raw_parts(bytes.cast(), count) });

@@ -227,7 +227,7 @@ fn name_forms(path: &Path) -> Vec<PathBuf> {
 /// Runs `operation` on `path`, and when the name is not found although
 /// something answers to it, on the other Unicode forms of its last
 /// component; see [`name_forms`].
-fn in_stored_form(path: &Path, operation: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) /* fork: pulled sticks */ fn in_stored_form(path: &Path, operation: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     let mut error = match operation(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => error,
         other => return other,
@@ -881,7 +881,7 @@ impl Publication {
     /// Restore the complete previous generation, with replayable rollback intent.
     pub fn rollback(&self) -> std::io::Result<()> {
         self.check_root()?;
-        write(&self.journal.join(".rollback"), b"1")?;
+        fork_keep::note(&self.journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
         Self::rollback_at(&self.root, &self.journal)
     }
 
@@ -894,7 +894,7 @@ impl Publication {
     pub fn rollback_pending_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
         let _lock = lock_bound(root, bound)?;
         let journal = root.join(name);
-        write(&journal.join(".rollback"), b"1")?;
+        fork_keep::note(&journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
         Self::rollback_at(root, &journal)
     }
 
@@ -919,21 +919,15 @@ impl Publication {
         check: &mut impl FnMut(&Path, RecoveryPoint) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let root_handle = same_file::Handle::from_path(root)?;
-        let entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
+        let mut entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         validate_paths(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())?;
+        let notes = fork_keep::Notes::of(journal)?; // fork: pulled sticks
+        entries.retain(|entry| notes.due(&publish_as(journal, entry)));
         let rollback_journals = rollback_journal_guards(journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
         // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
         let moves = Self::moves(journal)?;
-        if retire {
-            fork_keep::settle_outgoing(root, journal, entries.iter().map(|entry| entry.path.as_path()))?;
-            fork_keep::settle_moves(root, journal, &moves)?;
-            for entry in entries.iter().filter(|entry| entry.present && !moves.contains_key(&entry.path) && !is_appledouble(&entry.path)) {
-                // Without the previous file nothing was replaced yet, and what is there is the only copy.
-                if entry.had_target != Some(false) && !journal.join(".previous").join(&entry.path).try_exists()? { continue; }
-                fork_keep::undouble(root, &journal.join(&entry.path), &root.join(&entry.path))?;
-            }
-        }
+        if retire { fork_keep::settle(root, journal, &steps(&entries, &moves), &moves, true)?; }
         let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<bool> {
             check(from, RecoveryPoint::Before)?;
             check(to, RecoveryPoint::Before)?;
@@ -943,7 +937,7 @@ impl Publication {
                 if let Some(parent) = source.parent() { create_dir_all(parent)?; }
                 rename(&moved, &source)?;
                 sync_dir(source.parent().unwrap_or(root))?;
-                if !retire { sync_dir(moved.parent().unwrap_or(root))?; }
+                sync_dir(moved.parent().unwrap_or(root))?; // fork: pulled sticks. In a rollback too.
                 check(from, RecoveryPoint::After)?;
             } else if retire && !moved.try_exists()? && !source.try_exists()? {
                 return Ok(false); // fork: pulled sticks. The stick kept neither name.
@@ -967,15 +961,16 @@ impl Publication {
             }
             check(&path, RecoveryPoint::Before)?;
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
+            // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps those below.
+            if retire {
+                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? { gone.push(path.display().to_string()); }
+                check(&path, RecoveryPoint::After)?;
+                continue;
+            }
             let old = journal.join(".previous").join(&path);
             let target = root.join(&path);
             let rejected = journal.join(".rejected").join(&path);
             if old.try_exists()? {
-                // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps them.
-                if retire && (fork_keep::put_copy(root, journal, &old, &path)? || fork_keep::part_and_put(root, journal, &old, &path)?) {
-                    check(&path, RecoveryPoint::After)?;
-                    continue;
-                }
                 if target.try_exists()? && !rejected.try_exists()? {
                     if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                     rename(&target, &rejected)?;
@@ -995,12 +990,9 @@ impl Publication {
                 if !retire { sync_dir(rejected.parent().unwrap_or(journal))?; }
                 check(&path, RecoveryPoint::After)?;
             } else if entry.had_target == Some(true) && !target.try_exists()? {
-                // fork: pulled sticks. The stick kept neither name, so there is nothing to wait for. The next sync writes the file again.
-                if retire { gone.push(path.display().to_string()); continue; }
                 return Err(std::io::Error::other(format!("Previous generation is unavailable for {}; recovery data retained", path.display())));
             }
         }
-        gone.extend(entries.iter().filter(|entry| retire && fork_keep::was_lost(journal, &entry.path).unwrap_or(false)).map(|entry| entry.path.display().to_string()));
         if retire { Self::retire(root, journal)?; }
         if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(format!("The previous library is back, without {}. Sync again to write what is missing", gone.join(", ")))) }
     }
@@ -1167,7 +1159,7 @@ impl Publication {
         }
         // fork: pulled sticks. The folders for the previous files and the sealed record are made, and flushed below, before anything changes.
         let kept = entries.iter().filter(|entry| entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| (".previous", &entry.path));
-        let sealed = entries.iter().filter(|entry| fork_fast::is_manifest(&entry.path)).flat_map(|entry| [(".sealed", &entry.path), (fork_keep::OUTGOING, &entry.path)]);
+        let sealed = entries.iter().filter(|entry| fork_fast::is_manifest(&entry.path)).map(|entry| (".sealed", &entry.path));
         for (under, path) in kept.chain(sealed) {
             let kept = Path::new(under).join(path.parent().unwrap_or(Path::new("")));
             std::fs::create_dir_all(self.stage.path().join(&kept)).map_err(at("create the folder", &kept))?;
@@ -1316,10 +1308,12 @@ impl Publication {
         }
         let record = journal.join("publication.json");
         let bytes = std::fs::read(&record).map_err(at("read the interrupted publication record", &record))?;
+        let notes = fork_keep::Notes::of(&journal)?; // fork: pulled sticks
         let entries: Vec<PublicationEntry> = serde_json::from_slice::<Vec<PublicationEntry>>(&bytes)?
             .into_iter()
             .filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| PublicationEntry { path: publish_as(&journal, &entry), exact: true, ..entry })
+            .filter(|entry| notes.due(&entry.path)) // fork: pulled sticks
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
@@ -1356,7 +1350,7 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // The device's earlier version of what stays theirs is kept.
         for path in &kept_paths {
-            let previous = journal.join(".previous").join(path);
+            let previous = fork_keep::previous(&journal, path)?; // fork: pulled sticks
             if previous.try_exists()? {
                 let to = keep.join("previous").join(path);
                 if let Some(parent) = to.parent() {
@@ -1377,8 +1371,8 @@ impl Publication {
             .filter(|(_, theirs)| !**theirs)
             .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
             .collect();
-        write(&record, &serde_json::to_vec(&rest)?)?;
-        // fork: pulled sticks. What the pull left halfway is settled first, and going back is a rollback like any other.
+        // fork: pulled sticks. The record stays as it is. What the pull left halfway is settled first, and going back is a rollback like any other.
+        fork_keep::note_theirs(&journal, &kept_paths, !forward)?;
         if forward && !Self::half_done(root, &journal, &rest, &moves)? {
             // Finish the rest as a run's own publication would.
             Self::finish(root, &journal, FinishMode::Publish)?;
@@ -1388,13 +1382,13 @@ impl Publication {
             // it against: its earlier versions are kept with the rest and the
             // journal retired, or the device could never be written again.
             if journal.try_exists()? {
-                write(&record, b"[]")?; // fork: pulled sticks. All is in place, so a pull from here on finds nothing left to do.
+                fork_keep::note(&journal, fork_keep::SETTLED)?; // fork: pulled sticks. A pull from here on finds nothing left to do.
                 move_into(&journal.join(".previous"), &keep.join("previous"))?;
                 check_rollback_journal_guards(root, &rollback_journals)?;
                 Self::retire(root, &journal)?;
             }
         } else {
-            write(&journal.join(".rollback"), b"1")?;
+            fork_keep::note(&journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
             Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
@@ -1403,7 +1397,8 @@ impl Publication {
 
     #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
     fn finish(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
-        if journal.join(".rollback").try_exists()? { return Self::rollback_at(root, journal); }
+        let notes = fork_keep::Notes::of(journal)?; // fork: pulled sticks
+        if notes.back { return Self::rollback_at(root, journal); }
         let record = journal.join("publication.json");
         let entries: Vec<PublicationEntry> = serde_json::from_slice(
             &std::fs::read(&record).map_err(at("read the interrupted publication record", &record))?,
@@ -1417,6 +1412,7 @@ impl Publication {
         let entries: Vec<PublicationEntry> = entries
             .into_iter()
             .map(|entry| PublicationEntry { path: publish_as(journal, &entry), exact: true, ..entry })
+            .filter(|entry| notes.due(&entry.path)) // fork: pulled sticks
             .collect();
         let rollback_journals = rollback_journal_guards(journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
@@ -1433,10 +1429,11 @@ impl Publication {
             check_external_changes(root, journal, &entries)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             if Self::half_done(root, journal, &entries, &moves)? {
-                write(&journal.join(".rollback"), b"1")?;
+                fork_keep::note(journal, fork_keep::ROLLBACK)?;
                 return Self::rollback_at(root, journal);
             }
         }
+        let notes = fork_keep::Notes::of(journal)?; // fork: pulled sticks. As settling left them.
         let root_handle = same_file::Handle::from_path(root)?;
         // The previous generation stays inside the journal until every new
         // image is in place. All moves are within one filesystem, so a large
@@ -1471,7 +1468,7 @@ impl Publication {
                 }
                 return Ok(());
             }
-            let previous = journal.join(".previous").join(&entry.path);
+            let previous = notes.previous(journal, &entry.path)?; // fork: pulled sticks
             if is_appledouble(&entry.path) {
                 // Older journals included these transient files. Preserve an
                 // existing target; if it was moved aside before a crash,
@@ -1566,7 +1563,7 @@ impl Publication {
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
                 } else if !target.try_exists()?
-                    || (entry.had_target == Some(true) && !previous.try_exists()? && !fork_keep::was_lost(journal, &entry.path)?)
+                    || (entry.had_target == Some(true) && !previous.try_exists()? && !notes.lost(&entry.path))
                 {
                     // A lost new image must never silently become a deletion.
                     // Mark this journal before restoring the old file, so a
@@ -1633,19 +1630,15 @@ impl Publication {
 
     /// fork: pulled sticks. Settles what a pull left under two names, and says whether the publication can only go back.
     fn half_done(root: &Path, journal: &Path, entries: &[PublicationEntry], moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<bool> {
-        let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
-            .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
-        fork_keep::finish_removals(root, journal, &steps)?;
-        fork_keep::settle_moves(root, journal, moves)?;
-        if fork_keep::lost(root, journal, &steps)? { return Ok(true); }
-        fork_keep::part_previous(root, journal, &steps)?;
-        Ok(false)
+        let steps = steps(entries, moves);
+        fork_keep::settle(root, journal, &steps, moves, false)?;
+        fork_keep::lost(root, journal, &steps)
     }
 
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
         // Remove the commit intent atomically BEFORE deleting its images.
         // A crash during cleanup must never replay a missing image as deletion.
-        let discarded = fork_keep::free_name(root, RETIRED_PREFIX); // fork: pulled sticks
+        let discarded = fork_keep::free_name(root, RETIRED_PREFIX)?; // fork: pulled sticks
         std::fs::rename(journal, &discarded)
             .map_err(at("finish publishing to", root))?;
         // Until retirement is durable, a crash may resurrect the journal, so
@@ -1655,6 +1648,12 @@ impl Publication {
         fork_keep::discard(root, &discarded);
         Ok(())
     }
+}
+
+/// fork: pulled sticks. What settling a journal needs to know of its entries.
+fn steps<'a>(entries: &'a [PublicationEntry], moves: &'a std::collections::BTreeMap<PathBuf, PathBuf>) -> Vec<fork_keep::Step<'a>> {
+    entries.iter().filter(|entry| !is_appledouble(&entry.path))
+        .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect()
 }
 
 /// Moves every file under `from` to the same place under `to`, merging into
@@ -1788,7 +1787,7 @@ fn check_external_changes(
         }
         let image = journal.join(&entry.path);
         let sealed = journal.join(".sealed").join(&entry.path);
-        let previous = journal.join(".previous").join(&entry.path);
+        let previous = fork_keep::previous(journal, &entry.path)?; // fork: pulled sticks
         let expected = if fork_keep::readable(&sealed)? {
             Some(sealed.as_path())
         } else if entry.present && image.try_exists()? {
