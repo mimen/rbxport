@@ -13,6 +13,8 @@
 //! - A folder can stand under two names, and is then the same folder.
 //! - What was being made can stay as a name that answers EINVAL to all.
 #![allow(unsafe_code, unused_unsafe)]
+// `open` and `fcntl` below spell out where arm64 passes a variable argument. Newer Rust checks for the C form.
+#![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
