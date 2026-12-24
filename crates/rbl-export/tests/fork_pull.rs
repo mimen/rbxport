@@ -147,8 +147,15 @@ fn a_stick_pulled_at_any_moment_still_plays() {
     let pulls = std::env::var("PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(24);
     for format in ["MS-DOS FAT32", "ExFAT"] {
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("stick.dmg");
-        assert!(hdiutil(&["create", "-quiet", "-size", "200m", "-fs", format, "-volname", "PULL", "-o", image.to_str().unwrap()]));
+        // Laid out like a real stick, whose blocks are 32 KB. `hdiutil` gives a small FAT32 image blocks of 512 bytes, and
+        // a folder then outgrows its block every few songs; macOS 15 can leave one that is growing unreadable.
+        let image = dir.path().join("stick.sparseimage");
+        let mut create = vec!["create", "-quiet", "-size", "4g", "-type", "SPARSE", "-layout", "MBRSPUD", "-fs", format, "-volname", "PULL"];
+        if format == "MS-DOS FAT32" {
+            create.extend(["-fsargs", "-F 32 -c 64"]);
+        }
+        create.extend(["-o", image.to_str().unwrap()]);
+        assert!(hdiutil(&create));
         let stick = Mounted::new(&image, dir.path().join("mnt")).unwrap();
         let source = dir.path().join("src");
         std::fs::create_dir_all(&source).unwrap();
@@ -169,7 +176,7 @@ fn a_stick_pulled_at_any_moment_still_plays() {
             let taker = scope.spawn(|| {
                 let mut taken = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    let (to, stage) = (dir.path().join(format!("moment{:05}.dmg", taken.len())), *now.lock().unwrap());
+                    let (to, stage) = (dir.path().join(format!("moment{:05}.sparseimage", taken.len())), *now.lock().unwrap());
                     std::fs::copy(&image, &to).unwrap();
                     taken.push((to, stage));
                     std::thread::sleep(Duration::from_millis(3));
@@ -191,7 +198,7 @@ fn a_stick_pulled_at_any_moment_still_plays() {
             for _ in 0..4 {
                 scope.spawn(|| loop {
                     let Some((k, (moment, stage))) = work.lock().unwrap().pop() else { return };
-                    let as_pulled = std::env::var_os("KEEP_BROKEN").map(|folder| (dir.path().join(format!("kept{k}.dmg")), PathBuf::from(folder)));
+                    let as_pulled = std::env::var_os("KEEP_BROKEN").map(|folder| (dir.path().join(format!("kept{k}.sparseimage")), PathBuf::from(folder)));
                     if let Some((copy, _)) = &as_pulled {
                         std::fs::copy(&moment, copy).unwrap();
                     }
@@ -206,9 +213,14 @@ fn a_stick_pulled_at_any_moment_still_plays() {
                             };
                             match (raw, healed) {
                                 (Ok(raw), Ok([legacy, one])) if legacy == one => {
-                                    settle(&pulled.0);
-                                    let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&pulled.0, &tracks[12..], &mut |_| {})));
-                                    let after = next.map_err(|why| why.downcast_ref::<String>().cloned().unwrap_or_default()).and_then(|()| as_a_player(&pulled.0, &generations));
+                                    let next = || {
+                                        settle(&pulled.0);
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&pulled.0, &tracks[12..], &mut |_| {})))
+                                            .map_err(|why| why.downcast_ref::<String>().cloned().unwrap_or_default())
+                                    };
+                                    // The one message that means "try again" (see `settle`).
+                                    let done = next().or_else(|why| if why.contains("Exported media changed during sync") { next() } else { Err(why) });
+                                    let after = done.and_then(|()| as_a_player(&pulled.0, &generations));
                                     if after == Ok(["new", "new"]) { format!("{raw:?}, then {legacy}") } else { format!("broken for the next sync, at {stage}: {after:?}") }
                                 }
                                 (raw, healed) => format!("broken at {stage}: {raw:?}, then {healed:?}"),
@@ -217,7 +229,7 @@ fn a_stick_pulled_at_any_moment_still_plays() {
                     };
                     if let Some((copy, folder)) = as_pulled {
                         if found.starts_with("broken") {
-                            std::fs::copy(&copy, folder.join(format!("{}-{k}.dmg", format.replace(' ', "-")))).unwrap();
+                            std::fs::copy(&copy, folder.join(format!("{}-{k}.sparseimage", format.replace(' ', "-")))).unwrap();
                         }
                         let _ = std::fs::remove_file(copy);
                     }
@@ -239,7 +251,7 @@ fn a_stick_pulled_at_any_moment_still_plays() {
 fn kept_sticks_recover() {
     for entry in std::fs::read_dir(std::env::var("HEAL").unwrap()).unwrap().flatten() {
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("stick.dmg");
+        let image = dir.path().join(entry.file_name());
         std::fs::copy(entry.path(), &image).unwrap();
         let titles = |range: std::ops::Range<usize>| range.map(|i| format!("T {i:02}")).collect::<BTreeSet<_>>();
         let generations = [titles(0..24), titles(12..36)];
