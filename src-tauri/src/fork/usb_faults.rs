@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rbl_db::fixture;
 use tauri::test::MockRuntime;
 
-use super::tests::whole::{contents, library, load, wav, N};
+use super::tests::whole::{contents, fill, library, load, wav, N};
 use super::*;
 
 /// What happens to a request instead of its answer, if anything. It gets the library's folder.
@@ -94,15 +94,11 @@ impl World {
         rbl_backup::state_dir().join("cache/fork-remote").join(&self.host.name)
     }
 
-    fn op() -> Op {
-        Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }
-    }
-
     /// Fills the stick from the client. One that takes over a minute hangs.
     async fn sync(&self) -> AppResult<ExportReportDto> {
         let (app, host, stick) = (self.client.handle().clone(), self.host.clone(), self.stick.path().to_str().unwrap().to_owned());
         let path = stick.clone();
-        let mut running = tokio::task::spawn_blocking(move || export_to(&app, &host, &stick, Self::op(), false, None, None, false));
+        let mut running = tokio::task::spawn_blocking(move || fill(&app, &host, Path::new(&stick)));
         if let Ok(done) = tokio::time::timeout(Duration::from_secs(60), &mut running).await {
             return done.unwrap();
         }
@@ -581,4 +577,29 @@ async fn the_host_stays_awake_while_a_stick_is_filled_from_it() {
     world.sync().await.unwrap();
     let held = held.lock().clone();
     assert!(held.contains("USB stick on another Mac"), "{held}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_reviewed_on_another_stick_is_not_written() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let world = World::new(move |_, _| { count.fetch_add(1, Ordering::SeqCst); None }).await;
+    let stick = world.stick.path();
+    let (id, catalog) = (rbl_devices::volume_id(stick), rbl_export::device_library::catalog_revision(stick).unwrap());
+    let export = |what: Value, volume: &str, catalog: &str, library: &str| {
+        let mut args = serde_json::json!({ "destination": stick, "binding": { "volumeId": volume, "catalogRevision": catalog, "libraryContext": library } });
+        args.as_object_mut().unwrap().extend(what.as_object().unwrap().clone());
+        let (app, host, args) = (world.client.handle().clone(), world.host.clone(), serde_json::from_value::<ExportArgs>(args).unwrap());
+        tokio::task::spawn_blocking(move || export_one(&app, &host, args))
+    };
+    let library = world.state.playlist_tree_snapshot().unwrap().1.unwrap();
+    for what in [serde_json::json!({ "playlist": fixture::playlist_id(0) }), serde_json::json!({ "tracks": [fixture::track_id(1)] })] {
+        assert!(export(what.clone(), "dev:0", &catalog, &library).await.unwrap().unwrap_err().message.contains("Select it again"), "another stick");
+        assert!(export(what.clone(), &id, "another", &library).await.unwrap().is_err(), "its playlists changed since");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(export(what, &id, &catalog, "another").await.unwrap().unwrap_err().message.contains("library changed"), "so did the library");
+        asked.store(0, Ordering::SeqCst);
+    }
+    assert!(contents(stick).is_empty());
+    export(serde_json::json!({ "playlist": fixture::playlist_id(0) }), &id, &catalog, &library).await.unwrap().unwrap();
 }

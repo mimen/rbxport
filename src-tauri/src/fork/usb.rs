@@ -619,25 +619,27 @@ struct SyncArgs {
     migration: Option<crate::commands::SyncMigrationBinding>,
 }
 
+/// Export Playlist's arguments, or Export Track's.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PlaylistArgs {
-    playlist: String,
+struct ExportArgs {
+    playlist: Option<String>,
+    tracks: Option<Vec<String>>,
     destination: String,
     defaults: Option<StickDefaultsDto>,
     delete_unlisted_music: Option<bool>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
     xdj_r1_support: Option<bool>,
+    binding: Option<Binding>,
 }
 
+/// Upstream's `DirectExportBinding`, whose fields are its own.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TracksArgs {
-    tracks: Vec<String>,
-    destination: String,
-    defaults: Option<StickDefaultsDto>,
-    compatibility_format: Option<rbl_export::CompatibilityFormat>,
-    xdj_r1_support: Option<bool>,
+struct Binding {
+    volume_id: String,
+    library_context: String,
+    catalog_revision: String,
 }
 
 #[derive(Deserialize)]
@@ -772,13 +774,20 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_to<R: Runtime>(app: &AppHandle<R>, host: &Host, destination: &str, op: Op, delete: bool, defaults: Option<&StickDefaultsDto>, format: Option<rbl_export::CompatibilityFormat>, xdj_r1: bool) -> AppResult<ExportReportDto> {
-    let stick = Path::new(destination);
-    let mut reservation = reserve_export(app, stick, None)?;
-    reservation.xdj_r1_support = xdj_r1;
-    write_from_host(app, host, stick, &op, delete, &reservation, None, format.is_some(), |selection| {
-        write_export_registered(app, stick, selection, defaults, format, &reservation)
+/// Upstream's `export_playlist` and `export_tracks_to_device` with the selection from the host.
+fn export_one<R: Runtime>(app: &AppHandle<R>, host: &Host, a: ExportArgs) -> AppResult<ExportReportDto> {
+    let stick = Path::new(&a.destination);
+    let (reviewed, library_context) = a.binding.map_or_else(Default::default, |b| {
+        (Reviewed { volume_id: Some(b.volume_id), catalog_revision: Some(b.catalog_revision) }, Some(b.library_context))
+    });
+    let mut reservation = reserve_reviewed(app, stick, reviewed)?;
+    reservation.xdj_r1_support = a.xdj_r1_support.unwrap_or(false);
+    let op = match (a.playlist, a.tracks) {
+        (Some(playlist), _) => Op::Playlist { playlist },
+        (None, tracks) => Op::Tracks { tracks: tracks.unwrap_or_default() },
+    };
+    write_from_host(app, host, stick, &op, a.delete_unlisted_music.unwrap_or(false), &reservation, library_context.as_deref(), a.compatibility_format.is_some(), |selection| {
+        write_export_registered(app, stick, selection, a.defaults.as_ref(), a.compatibility_format, &reservation)
     })
 }
 
@@ -799,15 +808,9 @@ async fn run<R: Runtime>(app: &AppHandle<R>, command: &str, body: &[u8]) -> AppR
             to_value(crate::commands::blocking("sync_devices", move || sync_devices(&app, &host, &args)).await?)
         }
         "export_playlist" | "export_tracks_to_device" => {
-            let (host, op, destination, delete, defaults, format, xdj_r1) = if command == "export_playlist" {
-                let (host, a) = parse_call::<PlaylistArgs, R>(&app, body)?;
-                (host, Op::Playlist { playlist: a.playlist }, a.destination, a.delete_unlisted_music.unwrap_or(false), a.defaults, a.compatibility_format, a.xdj_r1_support.unwrap_or(false))
-            } else {
-                let (host, a) = parse_call::<TracksArgs, R>(&app, body)?;
-                (host, Op::Tracks { tracks: a.tracks }, a.destination, false, a.defaults, a.compatibility_format, a.xdj_r1_support.unwrap_or(false))
-            };
+            let (host, args) = parse_call::<ExportArgs, R>(&app, body)?;
             let worker = app.clone();
-            let report = crate::commands::blocking("remote usb export", move || export_to(&worker, &host, &destination, op, delete, defaults.as_ref(), format, xdj_r1)).await?;
+            let report = crate::commands::blocking("remote usb export", move || export_one(&worker, &host, args)).await?;
             let _ = app.emit("export:done", &report);
             to_value(report)
         }
@@ -1052,6 +1055,13 @@ mod tests {
 
         pub const N: usize = 5;
 
+        /// Syncs the fixture's playlist to `stick` from `host`.
+        pub fn fill<R: Runtime>(app: &AppHandle<R>, host: &Host, stick: &Path) -> AppResult<ExportReportDto> {
+            let reservation = reserve_export(app, stick, None)?;
+            let op = Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false };
+            write_from_host(app, host, stick, &op, false, &reservation, None, false, |selection| write_export_registered(app, stick, selection, None, None, &reservation))
+        }
+
         /// `N` songs with a grid and a cover each in one playlist, and the app that will serve them once `load` has run.
         pub fn library(dir: &Path) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
             let location = fixture::build(dir, Shape { tracks: N, playlists: 1, tracks_per_playlist: N, history_sessions: 0, start_usn: 1000 }).unwrap();
@@ -1118,7 +1128,7 @@ mod tests {
                 let remote = || {
                     let (app, mount) = (client.handle().clone(), stick.mount.clone());
                     let host = Host { base: base.clone(), name: name.clone(), token: "t".into(), version: "v".into(), waits: fetch::Waits::default() };
-                    tokio::task::spawn_blocking(move || export_to(&app, &host, mount.to_str().unwrap(), Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, false, None, None, false))
+                    tokio::task::spawn_blocking(move || fill(&app, &host, &mount))
                 };
                 let local = || {
                     let (app, state, mount) = (host_app.handle().clone(), Arc::clone(&state), twin.mount.clone());
