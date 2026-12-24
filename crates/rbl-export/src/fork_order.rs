@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::{incremental, Manifest, ManifestTrack, SourceTrack};
+use crate::{fork_sources, incremental, Manifest, ManifestTrack, SourceTrack};
 
 /// The player libraries, in the order they switch over. Each one's `-wal` and
 /// `-shm` leave just before it: `SQLite` would replay an old log into a new
@@ -188,6 +188,51 @@ fn replaced(tracks: &[SourceTrack], previous: Option<&Manifest>, unchanged: &BTr
         };
         (!same).then_some(key)
     }).collect()
+}
+
+/// The numbers the stick's covers have before a sync. The old libraries show
+/// them until they are replaced, so a number goes on with its own picture, or
+/// with the new one of the only songs that had it, and to no other cover in
+/// the same sync.
+pub(crate) struct Covers<'a> {
+    /// The songs that show each number.
+    songs: BTreeMap<u32, Vec<String>>,
+    now: BTreeMap<String, &'a Path>,
+    recipes: Option<&'a BTreeMap<String, String>>,
+    root_name: &'a str,
+}
+
+impl<'a> Covers<'a> {
+    pub(crate) fn new(tracks: &'a [SourceTrack], previous: Option<&'a Manifest>, root_name: &'a str) -> Self {
+        let mut songs = BTreeMap::<u32, Vec<String>>::new();
+        for old in previous.into_iter().flat_map(|manifest| &manifest.tracks) {
+            songs.entry(crate::artwork_id_from_path(&old.artwork)).or_default().push(old.key());
+        }
+        songs.remove(&0);
+        let now = tracks.iter().filter_map(|track| Some((crate::track_key(track.id, &track.source_path.to_string_lossy()), track.artwork.as_deref()?))).collect();
+        let recipes = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.artwork_recipes);
+        Self { songs, now, recipes, root_name }
+    }
+
+    /// Whether `image` may go under `number`, which one of its songs had.
+    pub(crate) fn may_keep(&self, image: &Path, number: u32) -> bool {
+        let alone = self.songs.get(&number).is_none_or(|songs| songs.iter().all(|song| self.now.get(song) == Some(&image)));
+        alone || self.recipes.and_then(|recipes| recipes.get(&format!("{}/Artwork/{number}", self.root_name)))
+            .is_some_and(|then| recipe(image, number).is_ok_and(|now| now == *then))
+    }
+
+    /// Keeps every number still free from the covers new to the stick.
+    pub(crate) fn hold(&self, numbers: &mut crate::Intern) {
+        for number in self.songs.keys() {
+            numbers.names.entry(*number).or_default();
+        }
+    }
+}
+
+/// What the export records of a cover's four files.
+fn recipe(image: &Path, number: u32) -> crate::Result<String> {
+    let sources = crate::artwork_names(number).map(|(_, medium)| crate::artwork_source(image, medium));
+    incremental::digest(&sources.iter().map(|source| Ok((fork_sources::name(source), incremental::revision(source)?))).collect::<std::io::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

@@ -2074,16 +2074,19 @@ fn export_cancellable_inner(
     // A cover keeps the id it had on the stick. Numbered afresh, one new
     // cover early in the selection moved every later one to another file,
     // and a sync of a few tracks rewrote the whole library's artwork (#626).
+    let covers = fork_order::Covers::new(tracks, previous.as_ref(), root_name); // fork: pulled sticks
     for track in tracks {
         let key = track_key(track.id, &track.source_path.to_string_lossy());
         // Only an image the loop below will write, or its id stays held by a
         // cover the stick no longer gets.
         if let (Some(image), Some(entry)) = (track.artwork.as_deref().filter(|p| p.is_file()), stale.get(&key)) {
-            if !shared_artwork.contains_key(image) && !carried_artwork.contains_key(image) {
+            if !shared_artwork.contains_key(image) && !carried_artwork.contains_key(image)
+                && covers.may_keep(image, artwork_id_from_path(&entry.artwork)) { // fork: pulled sticks
                 artwork.keep(&fork_sources::name(image).to_string_lossy() /* fork: remote-usb */, artwork_id_from_path(&entry.artwork));
             }
         }
     }
+    covers.hold(&mut artwork); // fork: pulled sticks
 
     let mut track_rows: Vec<Vec<u8>> = Vec::with_capacity(tracks.len());
     let mut one_library_tracks: Vec<OneLibraryTrack> = Vec::with_capacity(tracks.len());
