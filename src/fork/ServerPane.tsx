@@ -132,7 +132,7 @@ function StickWriterSection() {
     <Section title="Stick writer">
       <p className={layout.help}>
         This version writes USB sticks in a new way. To prepare a gig with the last proven version, go back to
-        {" "}{STEADY_VERSION}. That version works only with a Mac on the same version, so go back on both. It stays there until you turn automatic updates on again in Preferences › About.
+        {" "}{STEADY_VERSION}. It stays there until you turn automatic updates on again in Preferences › About.
       </p>
       <Button onClick={back} disabled={state.busy}>{state.busy ? "Going back…" : "Go back to the proven version"}</Button>
       {state.failed && <Note failed>{state.failed}</Note>}
