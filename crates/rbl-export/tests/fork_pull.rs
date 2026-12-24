@@ -107,6 +107,25 @@ fn sync(stick: &Path, tracks: &[SourceTrack], stage: &mut dyn FnMut(&'static str
     }
 }
 
+/// Waits until the songs' times hold still. The FAT32 driver of macOS 15 goes
+/// on writing folder entries for some ten seconds after a sync, and gives
+/// each song a later time; a sync begun meanwhile sees "Exported media
+/// changed" and asks to retry. macOS 26 and exFAT do not do it.
+fn settle(stick: &Path) {
+    let look = || (0..24).map(|i| std::fs::metadata(stick.join(format!("Contents/A/B/t{i:02}.mp3"))).and_then(|meta| meta.modified()).ok()).collect::<Vec<_>>();
+    let (mut last, mut still) = (look(), 0);
+    for _ in 0..80 {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = look();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+        if still == 8 {
+            return;
+        }
+    }
+    panic!("the stick's times never held still");
+}
+
 /// `count` of `all`, evenly spread.
 fn spread<T: Clone>(all: &[T], count: usize) -> Vec<T> {
     let count = count.min(all.len());
@@ -128,6 +147,8 @@ fn a_stick_pulled_at_any_moment_still_plays() {
         let generations = [titles(&tracks[..24]), titles(&tracks[12..])];
         sync(&stick.0, &tracks[..24], &mut |_| {});
         assert_eq!(as_a_player(&stick.0, &generations), Ok(["old", "old"]), "{format}");
+
+        settle(&stick.0);
 
         // Twelve songs leave and twelve arrive. Of those that stay, one
         // moves to another artist's folder and one is another recording now.

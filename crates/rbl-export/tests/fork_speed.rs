@@ -214,6 +214,11 @@ fn c17_one_cue_500_songs() {
         ExportCue { kind: 2, time_ms: 42_000, comment: "drop".into(), ..Default::default() },
     ]);
 
+    // `fseventsd` scans a stick for 30 to 45 s after it is attached, and every write waits for it.
+    // Unset, this times a stick plugged in a moment ago; with 60, the sync itself.
+    if let Some(seconds) = std::env::var("SPEED_SETTLE").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
     arm(true);
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
