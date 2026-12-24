@@ -62,7 +62,7 @@ pub(crate) fn sort(files: &mut Vec<PathBuf>, destination: &Path, stage: &Path, m
 pub(crate) fn old_names(destination: &Path, moves: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     const SPARE: u64 = 64 * 1024 * 1024;
     let size: u64 = moves.iter().filter_map(|(from, _)| std::fs::metadata(destination.join(from)).ok()).map(|meta| meta.len()).sum();
-    if fs2::available_space(destination).is_ok_and(|free| free < size.saturating_mul(2).saturating_add(SPARE)) {
+    if fs2::available_space(destination).is_ok_and(|free| free < size.saturating_add(SPARE)) {
         return Vec::new();
     }
     // One file under two spellings has only one name to keep.

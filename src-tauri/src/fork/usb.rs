@@ -225,7 +225,7 @@ struct Answer {
 fn input_paths(track: &rbl_export::SourceTrack) -> Vec<PathBuf> {
     let mut paths = vec![track.source_path.clone()];
     if let Some(base) = &track.analysis_source {
-        paths.extend(["DAT", "EXT", "2EX"].map(|e| base.with_extension(e)));
+        paths.extend([base.clone(), base.with_extension("EXT"), base.with_extension("2EX")]);
     }
     if let Some(image) = &track.artwork {
         paths.extend([image.clone(), image.with_file_name("artwork_s.jpg"), image.with_file_name("artwork_m.jpg")]);
