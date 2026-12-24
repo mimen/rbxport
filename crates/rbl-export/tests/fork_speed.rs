@@ -59,6 +59,14 @@ impl Drop for Mounted {
     }
 }
 
+/// `fseventsd` scans a stick for 30 to 45 s after it is attached, and every write waits for it.
+/// Unset, a run times a stick plugged in a moment ago; with `SPEED_SETTLE=60`, the sync itself.
+fn settle() {
+    if let Some(seconds) = std::env::var("SPEED_SETTLE").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
+}
+
 fn arm(on: bool) {
     if let Ok(path) = std::env::var("SLOWSTICK_ARM") {
         if on {
@@ -267,11 +275,7 @@ fn c17_one_cue_500_songs() {
 
     change_one_cue(&mut tracks);
 
-    // `fseventsd` scans a stick for 30 to 45 s after it is attached, and every write waits for it.
-    // Unset, this times a stick plugged in a moment ago; with 60, the sync itself.
-    if let Some(seconds) = std::env::var("SPEED_SETTLE").ok().and_then(|v| v.parse().ok()) {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
-    }
+    settle();
     arm(true);
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
@@ -314,6 +318,7 @@ fn c18_first_sync() {
     let stick = Mounted::new(&image, stick_folder(dir.path()));
     let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
 
+    settle();
     arm(true);
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
@@ -346,6 +351,7 @@ fn c18_plain_copy() {
     let stick = Mounted::new(&image, stick_folder(dir.path()));
     let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
 
+    settle();
     arm(true);
     let start = Instant::now();
     let dst = stick.0.join("Contents");
