@@ -631,7 +631,8 @@ pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &Ar
         missing.push(folder);
     }
     for folder in missing.into_iter().rev() {
-        if all_new(journal, folder, &arrivals.new)? && (!arrivals.has_library(folder) || arrivals.only_left(journal, folder)?) {
+        let library = arrivals.has_library(folder);
+        if all_new(journal, folder, &arrivals.new, !library)? && (!library || arrivals.only_left(journal, folder)?) {
             return Ok(Some(folder.to_path_buf()));
         }
     }
@@ -686,7 +687,10 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
     Ok(())
 }
 
-fn all_new(journal: &Path, folder: &Path, arrivals: &BTreeSet<&Path>) -> std::io::Result<bool> {
+/// Whether each file staged in `folder` is one the stick did not have. A `._`
+/// file is macOS's own and goes where its file goes, so with `companions` it
+/// does not count. Beside a library it does: a publication brings none there.
+fn all_new(journal: &Path, folder: &Path, arrivals: &BTreeSet<&Path>, companions: bool) -> std::io::Result<bool> {
     let mut inside = vec![folder.to_path_buf()];
     while let Some(dir) = inside.pop() {
         for entry in std::fs::read_dir(journal.join(&dir))? {
@@ -694,7 +698,7 @@ fn all_new(journal: &Path, folder: &Path, arrivals: &BTreeSet<&Path>) -> std::io
             let path = nfc_path(&dir.join(entry.file_name()));
             if entry.file_type()?.is_dir() {
                 inside.push(path);
-            } else if !arrivals.contains(path.as_path()) {
+            } else if !arrivals.contains(path.as_path()) && !(companions && entry.file_name().as_encoded_bytes().starts_with(b"._")) {
                 return Ok(false);
             }
         }
@@ -1102,6 +1106,27 @@ mod tests {
             let empty = Some(Vec::new());
             assert_eq!((read(root.path(), SONG), read(root.path(), LOG)), if back { (None, empty) } else { (empty, None) });
         }
+    }
+
+    /// On FAT32 and exFAT macOS puts a `._` file beside each file and folder an app writes.
+    #[test]
+    fn the_companions_macos_writes_do_not_split_a_new_folder() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("Contents")).unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        let songs = ["Contents/New/Album/a.mp3", "Contents/New/Album/b.mp3"];
+        let companions = ["Contents/._New", "Contents/New/._Album", "Contents/New/Album/._a.mp3", "Contents/New/Album/._b.mp3"];
+        for path in songs.iter().chain(&companions) { put(publication.stage(), path, path.as_bytes()); }
+        use std::os::unix::fs::MetadataExt as _;
+        let node = |root: &Path| std::fs::metadata(root.join("Contents/New")).unwrap().ino();
+        let staged = node(publication.stage());
+        // The exporter lists all it finds in the stage, companions too.
+        let mut paths: Vec<PathBuf> = songs.iter().chain(&companions).map(PathBuf::from).collect();
+        paths.sort();
+        publication.commit(&paths).unwrap();
+        for path in songs { assert_eq!(read(root.path(), path).as_deref(), Some(path.as_bytes()), "{path}"); }
+        assert_eq!(node(root.path()), staged, "the staged folder itself");
+        assert!(!root.path().join(".journal").exists());
     }
 
     #[test]
