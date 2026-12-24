@@ -9,6 +9,7 @@
 import type { InvokeArgs } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { IpcError } from "../invoke";
+import type { ViewHandle } from "../types";
 import { COMPAT, COMPAT_HEADER, mismatch, type HostBuild } from "./compat";
 import { argument, changesNothing, createRowStore, createWarmer } from "./near";
 import { createLink, type Link, type Outcome, type Reason } from "./link";
@@ -293,12 +294,49 @@ const forgetWatched = () => {
   watched.clear();
 };
 
+interface OpenList { args: InvokeArgs | undefined; len: number; gen: number; now: Promise<number> }
+/**
+ * The lists this window opened, by the id it knows them by. The host keeps
+ * sixteen for every Mac together, so one can be dropped while it is on screen
+ * here. It is opened again under another id, `now`.
+ */
+const lists = new Map<number, OpenList>();
+const LISTS_KNOWN = 32;
+
 /** The rows of the open lists, and the songs on screen. */
 const held = createRowStore(async (path) => {
   const host = remoteHost();
   if (host === null) throw new Error("no host");
-  return hostFetch(host, path);
+  const view = Number(/^\/rows\/(\d+)/.exec(path)?.[1]);
+  const now = await (lists.get(view)?.now ?? view);
+  return hostFetch(host, path.replace(/^\/rows\/\d+/, `/rows/${now}`));
 });
+
+/** A command about an open list, opening it again if the host dropped it and it is still the same one. */
+async function onList<T>(host: RemoteHost, command: string, args: InvokeArgs | undefined): Promise<T> {
+  const view = argument(args, "viewId") as number;
+  const list = lists.get(view);
+  if (!list) return callHost<T>(host, command, args);
+  const asked = list.now;
+  const ask = async (now: Promise<number>) => callHost<T>(host, command, { ...(args as Record<string, unknown>), viewId: await now });
+  try {
+    return await ask(asked);
+  } catch (error) {
+    if (!(error instanceof IpcError) || error.kind !== "notFound") throw error;
+    // Several pages can miss at once. The first opens it again for them all.
+    if (list.now === asked) {
+      list.now = callHost<ViewOpened>(host, "open_view", list.args).then(({ viewId, len, gen }) => {
+        if (len !== list.len || gen !== list.gen) throw error;
+        held.opened(view, len);
+        return viewId;
+      });
+      list.now.catch(() => lists.delete(view));
+    }
+    return ask(list.now);
+  }
+}
+/** What this needs of upstream's `ViewHandle`. */
+type ViewOpened = Pick<ViewHandle, "viewId" | "len" | "gen">;
 const warm = createWarmer((tracks) => {
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
@@ -313,11 +351,14 @@ async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs)
   // A row asks for its waveform once it stays on screen, so its song may be next.
   if (command === "track_waveform") warm(argument(args, "trackId"));
   if (!changesNothing(command)) held.forget();
-  const answer = await callHost<T>(host, command, args);
+  const answer = await (argument(args, "viewId") === undefined ? callHost<T>(host, command, args) : onList<T>(host, command, args));
   if (!changesNothing(command)) held.forget();
   if (command === "open_view") {
-    const { viewId, len } = answer as { viewId: number; len: number };
+    const { viewId, len, gen } = answer as ViewOpened;
     held.opened(viewId, len);
+    lists.set(viewId, { args, len, gen, now: Promise.resolve(viewId) });
+    const oldest = lists.keys().next().value;
+    if (lists.size > LISTS_KNOWN && oldest !== undefined) lists.delete(oldest);
   }
   return answer;
 }

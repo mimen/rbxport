@@ -121,6 +121,40 @@ describe("news missed while the events socket was down", () => {
   });
 });
 
+describe("a list the host dropped", () => {
+  it("is opened again, since every Mac shares the host's sixteen", async () => {
+    const { call } = await page();
+    let next = 1;
+    const open = new Map<number, string>();
+    host = (url, init) => {
+      const { spec, viewId } = JSON.parse((init?.body as string | undefined) ?? "{}") as { spec?: string; viewId?: number };
+      if (url.endsWith("open_view")) {
+        open.set(next, spec ?? "");
+        return Promise.resolve(Response.json({ viewId: next++, len: 9000, gen: 4 }));
+      }
+      if (url.includes("/rows/")) return Promise.resolve(Response.json(null, { status: 422 }));
+      if (url.endsWith("view_ids_in_range") && open.has(viewId ?? 0)) return Promise.resolve(Response.json(["7"]));
+      return Promise.resolve(open.has(viewId ?? 0) ? Response.json([{ title: open.get(viewId ?? 0) }]) : Response.json({ kind: "notFound", message: "That list is no longer open. Reselect it to continue." }, { status: 422 }));
+    };
+    const mine = await call<{ viewId: number }>("open_view", { spec: "mine" });
+    const rows = () => call("fetch_rows", { viewId: mine.viewId, offset: 8000, len: 64 });
+    await expect(rows()).resolves.toEqual([{ title: "mine" }]);
+    open.clear(); // Another Mac typed a search.
+    await expect(Promise.all([rows(), rows()])).resolves.toEqual([[{ title: "mine" }], [{ title: "mine" }]]);
+    await expect(rows()).resolves.toEqual([{ title: "mine" }]);
+    expect(invoked.filter((command) => command === "open_view"), "opened again once").toHaveLength(2);
+    // Select All asks for the songs' ids, not their rows.
+    open.clear();
+    await expect(call("view_ids_in_range", { viewId: mine.viewId, from: 0, to: 8999 })).resolves.toEqual(["7"]);
+    // One that is another list by now is not passed off as the old one.
+    open.clear();
+    next = 50;
+    const before = host;
+    host = (url, init) => url.endsWith("open_view") ? Promise.resolve(Response.json({ viewId: 50, len: 9000, gen: 5 })) : before(url, init);
+    await expect(rows(), "the library changed").rejects.toMatchObject({ kind: "notFound" });
+  });
+});
+
 describe("a watched value", () => {
   it("is never replaced by an older answer that comes late", async () => {
     const { remoteSubscribe, call } = await page();
