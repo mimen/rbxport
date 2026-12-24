@@ -28,9 +28,14 @@ fn folder() -> bool {
     std::env::var("SPEED_FS").as_deref() == Ok("folder")
 }
 
-/// Where a run's stick goes: `CALLS_ROOT` when a call counter watches that path.
+/// Whether a call counter watches the stick. It is then at `CALLS_ROOT`, on any `SPEED_FS`.
+fn counted() -> Option<PathBuf> {
+    std::env::var_os("CALLS_ROOT").map(PathBuf::from)
+}
+
+/// Where a run's stick goes.
 fn stick_folder(temp: &Path) -> PathBuf {
-    std::env::var_os("CALLS_ROOT").map_or_else(|| temp.join("stick"), PathBuf::from)
+    counted().unwrap_or_else(|| temp.join("stick"))
 }
 
 struct Mounted(PathBuf);
@@ -164,7 +169,7 @@ fn run_sync(stick: &Path, tracks: &[SourceTrack]) -> (u128, BTreeMap<&'static st
     let mut last_at = start;
     let report = export_with_options(stick, tracks, &[list], &[], &options, &mut |p| {
         if p.stage != last_stage {
-            if folder() {
+            if counted().is_some() {
                 // The call counter reads the stage from this name.
                 let _ = std::fs::metadata(format!("/.stage/{}", p.stage));
             }
@@ -180,6 +185,12 @@ fn run_sync(stick: &Path, tracks: &[SourceTrack]) -> (u128, BTreeMap<&'static st
     assert!(report.verified);
     assert_eq!(report.tracks, tracks.len());
     (start.elapsed().as_millis(), stage_ms)
+}
+
+/// The `._` files macOS keeps on a FAT stick beside what an app writes. A plain folder has none.
+fn companions(stick: &Path) -> usize {
+    let found = Command::new("find").arg(stick).args(["-name", "._*"]).output().unwrap();
+    String::from_utf8_lossy(&found.stdout).lines().count()
 }
 
 fn change_one_cue(tracks: &mut [SourceTrack]) {
@@ -239,14 +250,14 @@ fn c17_one_cue_500_songs() {
             drop(setup);
         }
         assert!(Command::new("cp").args(["-c", fimg.to_str().unwrap(), image.to_str().unwrap()]).status().unwrap().success());
-        let stick = Mounted::new(&image, dir.path().join("mnt"));
+        let stick = Mounted::new(&image, stick_folder(dir.path()));
         (tracks, stick)
     } else {
         assert!(hdiutil(&[
             "create", "-quiet", "-size", "250m", "-fs", &format, "-volname", "SPEED17", "-o",
             image.to_str().unwrap()
         ]));
-        let stick = Mounted::new(&image, dir.path().join("mnt"));
+        let stick = Mounted::new(&image, stick_folder(dir.path()));
         let tracks = make_tracks(&dir.path().join("src"), count, 32 * 1024, true);
         arm(false);
         let (init_ms, stages) = run_sync(&stick.0, &tracks);
@@ -265,6 +276,7 @@ fn c17_one_cue_500_songs() {
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
     println!("C17 format={format} tracks={count} total_ms={ms} stages={stages:?}");
+    if counted().is_some() { println!("companions={}", companions(&stick.0)); }
     println!("{ms}");
 }
 
@@ -299,13 +311,14 @@ fn c18_first_sync() {
         "-o",
         image.to_str().unwrap()
     ]));
-    let stick = Mounted::new(&image, dir.path().join("mnt"));
+    let stick = Mounted::new(&image, stick_folder(dir.path()));
     let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
 
     arm(true);
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
     println!("C18_SYNC format={format} tracks={count} audio_kb={audio_kb} total_ms={ms} stages={stages:?}");
+    if counted().is_some() { println!("companions={}", companions(&stick.0)); }
     println!("{ms}");
 }
 
@@ -330,7 +343,7 @@ fn c18_plain_copy() {
         "-o",
         image.to_str().unwrap()
     ]));
-    let stick = Mounted::new(&image, dir.path().join("mnt"));
+    let stick = Mounted::new(&image, stick_folder(dir.path()));
     let tracks = make_tracks(&dir.path().join("src"), count, audio_kb * 1024, true);
 
     arm(true);
