@@ -1999,7 +1999,7 @@ fn sync_source_for_stick<'a>(
 /// The playlist names in a stick's `export.pdb`, in tree order, folders
 /// left out. Empty when there is no export or it does not parse: a stick
 /// that cannot be read holds nothing the window can name.
-fn playlists_on_device(mount: &std::path::Path) -> Vec<String> {
+pub(crate) fn playlists_on_device(mount: &std::path::Path) -> Vec<String> { // fork: remote-usb
     let pdb = rbl_devices::settings::export_root(mount).join("rekordbox/export.pdb");
     let Ok(bytes) = std::fs::read(&pdb) else { return Vec::new() };
     let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return Vec::new() };

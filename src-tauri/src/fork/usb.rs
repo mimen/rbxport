@@ -30,7 +30,7 @@ use crate::commands::{
     reserve_export, set_export_failure, set_export_stage, write_export_registered, ExportReservation, ExportSelection,
 };
 use crate::device_settings::StickDefaultsDto;
-use crate::dto::{ExportProgressDto, ExportReportDto, SyncDeviceReportDto, SyncProgressDto};
+use crate::dto::{DeviceSyncStateDto, ExportProgressDto, ExportReportDto, SyncDeviceReportDto, SyncProgressDto};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::AppState;
 
@@ -812,23 +812,47 @@ async fn run<R: Runtime>(app: &AppHandle<R>, command: &str, body: &[u8]) -> AppR
         }
         "device_sync_state" => {
             let (host, args) = parse_call::<SyncStateArgs, R>(&app, body)?;
-            // The stick's own side (what it holds, recovery, the lease) here.
-            let mut state = to_value(crate::commands::device_sync_state(app.state::<Arc<AppState>>(), args.path.clone()).await?)?;
-            let stick = PathBuf::from(&args.path);
-            let theirs: Value = crate::commands::blocking("remote usb sync state", move || {
-                // The screen waits for this one, so a host that is away is said at once.
-                host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(&stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)
-            })
-            .await?;
-            for key in ["selected", "automatic"] {
-                if let (Some(ours), Some(value)) = (state.get_mut(key), theirs.get(key)) {
-                    ours.clone_from(value);
-                }
-            }
-            Ok(state)
+            state_of_stick(host, args.path).await
         }
         _ => Err(AppError::new(ErrorKind::NotFound, format!("No remote USB command {command}."))),
     }
+}
+
+/// Upstream's `device_sync_state`: what the stick holds is read here, and what
+/// of it is the library's is asked of the host. Upstream's own would ask the
+/// library on this Mac, which may have none.
+async fn state_of_stick(host: Host, path: String) -> AppResult<Value> {
+    crate::commands::blocking("remote usb sync state", move || {
+        let stick = Path::new(&path);
+        let mut state = {
+            let _lease = rbl_core::durable::read_lease(stick).map_err(|e| AppError::internal(e.to_string()))?;
+            if rbl_export::recovery_pending(stick) {
+                return Err(AppError::internal("This USB needs recovery. Sync it before browsing or ejecting it."));
+            }
+            if !stick.is_dir() {
+                return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
+            }
+            let libraries = crate::usb_import::library_trees(stick)?;
+            let catalog = rbl_export::catalogs::inspect(stick);
+            to_value(DeviceSyncStateDto {
+                selected: Vec::new(),
+                on_device: crate::commands::playlists_on_device(stick),
+                libraries,
+                catalog_state: catalog.state,
+                catalog_differences: catalog.differences,
+                automatic: false,
+            })?
+        };
+        // The screen waits for this one, so a host that is away is said at once.
+        let theirs: Value = host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)?;
+        for key in ["selected", "automatic"] {
+            if let (Some(ours), Some(value)) = (state.get_mut(key), theirs.get(key)) {
+                ours.clone_from(value);
+            }
+        }
+        Ok(state)
+    })
+    .await
 }
 
 /// Client: `rbxfork://localhost/usb/<command>`, body `{ host, args }`, args

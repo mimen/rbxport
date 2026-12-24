@@ -517,3 +517,12 @@ async fn a_stick_that_syncs_by_itself_goes_on_doing_so() {
         assert!(rbl_export::sync_record::read(world.stick.path()).unwrap().automatic, "after {more}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mac_without_a_library_of_its_own_shows_what_a_stick_holds() {
+    let world = World::new(|_, _| None).await;
+    world.sync().await.unwrap();
+    let state = state_of_stick(world.host.clone(), world.stick.path().to_str().unwrap().to_owned()).await.unwrap();
+    assert_eq!(state["selected"][0]["libraryId"], fixture::playlist_id(0), "{state}");
+    assert_eq!(state["onDevice"].as_array().unwrap().len(), 1, "{state}");
+}
