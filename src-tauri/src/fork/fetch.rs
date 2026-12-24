@@ -158,6 +158,8 @@ impl Host {
         let body = serde_json::to_vec(body).map_err(|e| failed(AppError::internal(e.to_string())))?;
         tauri::async_runtime::block_on(async {
             let mut answered = Instant::now();
+            // An app that has just started answers before it has a library.
+            let mut loading: Option<Instant> = None;
             loop {
                 let asked = self.request(reqwest::Method::POST, path).map_err(failed)?
                     .header("content-type", "application/json").body(body.clone());
@@ -181,11 +183,15 @@ impl Host {
                     Some(Ok((status, bytes))) if status.is_success() => {
                         return serde_json::from_slice(&bytes).map_err(|e| failed(AppError::internal(format!("The library host's answer did not read: {e}"))));
                     }
-                    Some(Ok((_, bytes))) => return Err(failed(refusal(&serde_json::from_slice(&bytes).unwrap_or(Value::Null), &self.name))),
+                    Some(Ok((status, bytes))) => {
+                        let since = *loading.get_or_insert_with(Instant::now);
+                        if status != StatusCode::SERVICE_UNAVAILABLE || since.elapsed() >= patience {
+                            return Err(failed(refusal(&serde_json::from_slice(&bytes).unwrap_or(Value::Null), &self.name)));
+                        }
+                        answered = Instant::now();
+                    }
+                    Some(Err(_)) | None if answered.elapsed() > patience => return Err(failed(self.gone())),
                     Some(Err(_)) | None => {}
-                }
-                if answered.elapsed() > patience {
-                    return Err(failed(self.gone()));
                 }
                 unless_cancelled(&cancelled, tokio::time::sleep(Duration::from_secs(1))).await?;
             }
@@ -858,6 +864,20 @@ mod tests {
         assert_eq!(std::fs::metadata(&local).unwrap().ino(), node);
         register(&[HostFile { size: 11, revision: None, ..file }], |_| local.clone()).unwrap();
         assert_eq!(std::fs::metadata(&local).unwrap().len(), 11);
+    }
+
+    #[test]
+    fn a_library_still_loading_is_asked_again() {
+        let host = fake(|_, socket, n| if n < 2 {
+            let body = br#"{"kind":"notFound","message":"The library has not finished loading yet."}"#;
+            respond(socket, "503 Service Unavailable", body.len(), body);
+        } else { respond(socket, "200 OK", 1, b"7") });
+        let host = session(&host.base).host.clone();
+        assert_eq!(host.post::<u32>("/x", &(), &AtomicBool::new(false)).unwrap(), 7);
+        let host = fake(|_, socket, _| respond(socket, "503 Service Unavailable", 25, br#"{"message":"Not yet, m5"}"#));
+        let host = session(&host.base).host.clone();
+        let stop = host.post_within::<u32>(Duration::ZERO, "/x", &(), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(stop.into_error().message, "Not yet, m5", "what it said, not that it is away");
     }
 
     #[test]

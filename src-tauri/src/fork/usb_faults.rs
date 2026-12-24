@@ -131,6 +131,18 @@ async fn a_host_that_restarts_midway_loses_no_song() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_still_loading_its_library_is_waited_for() {
+    let world = World::asleep(|_, _| None).await;
+    let (state, location) = (Arc::clone(&world.state), world.location.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        load(&state, &location);
+    });
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "loaded meanwhile").await;
+}
+
 /// One of the files of song 3 goes missing or cannot be read, before the
 /// sync or once it is under way. The stick and the report are the host's own.
 async fn a_file_that_fails(which: &'static str) {

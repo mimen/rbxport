@@ -301,6 +301,10 @@ pub async fn selection<R: Runtime>(State(ctx): State<Ctx<R>>, body: Bytes) -> Re
         Err(e) => return refuse(StatusCode::BAD_REQUEST, "badRequest", e.to_string()),
     };
     let state = Arc::clone(ctx.app.state::<Arc<AppState>>().inner());
+    if let Err(error) = state.library() {
+        // Worth asking again, which a client does.
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    }
     answer(crate::commands::blocking("remote usb selection", move || build(&state, &request)).await)
 }
 
