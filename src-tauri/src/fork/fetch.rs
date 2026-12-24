@@ -443,7 +443,6 @@ fn partial(local: &Path, file: &HostFile) -> PathBuf {
 /// What one try at a file came to.
 enum Try {
     Done,
-    Missing,
     /// The connection failed; whatever arrived is kept.
     Dropped,
     /// The host is there and has the file, and could not read it.
@@ -480,14 +479,6 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
         }
         match attempt(session, file, &part, &here, &mut || say(&title, false)).await? {
             Try::Done => break,
-            Try::Missing => {
-                // Gone since it was listed: missing here too, as it is there.
-                let _ = std::fs::remove_file(local);
-                let _ = std::fs::remove_file(&part);
-                rbl_export::fork_sources::missing(local.to_path_buf(), file.path.clone());
-                FILES.lock().remove(local);
-                return Ok(());
-            }
             Try::Unreadable => {
                 unread += 1;
                 if unread == READS {
@@ -523,8 +514,8 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
     let changed = || Stop::Changed(file.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     // Any answer that is not the file.
     let other = |status: StatusCode| match status {
-        StatusCode::NOT_FOUND => Ok(Some(Try::Missing)),
-        StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => Err(changed()),
+        // 404: gone since it was listed, or listed by an app that has restarted since. A new selection tells.
+        StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => Err(changed()),
         status if status.is_server_error() => Ok(Some(Try::Unreadable)),
         _ => Ok(None),
     };
@@ -784,12 +775,19 @@ mod tests {
     }
 
     #[test]
-    fn a_song_the_host_lost_is_missing_here_too() {
-        let host = fake(|_, socket, _| respond(socket, "404 Not Found", 0, b""));
-        let dir = tempfile::tempdir().unwrap();
-        let (local, _) = song(dir.path(), 10);
-        get(&session(&host.base), &local, true).unwrap();
-        assert!(!local.exists());
+    fn a_song_the_host_no_longer_serves_needs_another_selection() {
+        // Deleted since it was listed, or listed to an app that has restarted: only the host knows which.
+        for on_get in [true, false] {
+            let host = fake(move |head, socket, _| if on_get || head.starts_with("HEAD") {
+                respond(socket, "404 Not Found", 0, b"");
+            } else {
+                respond(socket, "206 Partial Content", 10, &[1; 10]);
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let (local, _) = song(dir.path(), 10);
+            assert!(matches!(get(&session(&host.base), &local, true), Err(Stop::Changed(_))), "not that the song is gone");
+            assert!(local.exists());
+        }
     }
 
     #[test]

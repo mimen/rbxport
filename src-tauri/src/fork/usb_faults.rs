@@ -113,6 +113,24 @@ fn wanted(request: &Request) -> Option<PathBuf> {
     (request.uri().path() == "/usb/file").then(|| query_value(request.uri(), "path").map(PathBuf::from)).flatten()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_restarts_midway_loses_no_song() {
+    for at in [0, 3, 9] {
+        let seen = AtomicUsize::new(0);
+        // A restarted app has listed no file yet.
+        let world = World::new(move |dir, request| {
+            if wanted(request).is_some() && seen.fetch_add(1, Ordering::SeqCst) == at {
+                let library = dir.file_name().unwrap().to_string_lossy().into_owned();
+                SERVED.lock().retain(|path| !path.to_string_lossy().contains(&library));
+            }
+            None
+        }).await;
+        let outcome = world.sync().await;
+        assert!(said(&outcome).starts_with("skipped [], failed 0, warned []"), "restarted at file {at}: {outcome:?}");
+        world.as_the_host_would(&outcome, &format!("restarted at file {at}")).await;
+    }
+}
+
 /// One of the files of song 3 goes missing or cannot be read, before the
 /// sync or once it is under way. The stick and the report are the host's own.
 async fn a_file_that_fails(which: &'static str) {
