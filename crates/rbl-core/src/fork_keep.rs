@@ -9,6 +9,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::Path;
 
 use crate::durable::{plain_sync, same_file_contents, unsupported};
+use crate::fork_fast::{is_catalog_or_record, is_manifest};
 
 /// Copies `from` to `to` whole, with its time, under a temporary name first,
 /// so a `to` that exists is complete. `false` when the stick has no room, and
@@ -47,22 +48,70 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Whether a stick was pulled halfway through putting `path` in place. A
-/// rename changes two folders, and a stick can keep the change to one: the
-/// new image has left the journal and its name is still missing, or still has
-/// the previous file. Upstream marked such a journal, and refused every later
-/// sync of that stick.
+/// One file of a publication, in its order.
+pub(crate) struct Step<'a> {
+    pub path: &'a Path,
+    pub present: bool,
+    pub had_target: Option<bool>,
+    /// The name its bytes come from, for a song that only moves.
+    pub from: Option<&'a Path>,
+}
+
+impl Step<'_> {
+    /// Flushed by itself, after everything before it (`finish`).
+    fn alone(&self) -> bool {
+        self.from.is_some() || is_catalog_or_record(self.path)
+    }
+
+    fn begun(&self, root: &Path, journal: &Path) -> std::io::Result<bool> {
+        if let Some(from) = self.from {
+            return Ok(root.join(self.path).try_exists()? && !root.join(from).try_exists()?);
+        }
+        if self.present {
+            return Ok(!journal.join(self.path).try_exists()?);
+        }
+        Ok(!root.join(self.path).try_exists()? && (self.had_target == Some(true) || journal.join(".previous").join(self.path).try_exists()?))
+    }
+
+    /// The new image has left the journal, and its name is missing or still has the previous file.
+    fn halfway(&self, root: &Path, journal: &Path) -> std::io::Result<bool> {
+        if !self.present || self.from.is_some() || !self.begun(root, journal)? {
+            return Ok(false);
+        }
+        let (target, previous) = (root.join(self.path), journal.join(".previous").join(self.path));
+        if !target.try_exists()? {
+            // The record is the one file set aside by a rename. A lost database stops here, as upstream has it.
+            return Ok(self.had_target == Some(false) || is_manifest(self.path) && previous.try_exists()?);
+        }
+        Ok(self.had_target == Some(true) && previous.try_exists()? && same_file_contents(&target, &previous)?)
+    }
+}
+
+/// Whether a stick was pulled halfway through putting a file in place. A
+/// rename changes two folders, and a stick can keep the change to one.
+/// Upstream marked such a journal, and refused every later sync of that stick.
 ///
-/// Once the receipt is sealed, everything before it was flushed.
-pub(crate) fn lost(root: &Path, journal: &Path, path: &Path, had_target: Option<bool>) -> std::io::Result<bool> {
-    if journal.join(path).try_exists()? || journal.join(".sealed").try_exists()? {
-        return Ok(false);
+/// Only what was on its way at the end can be halfway: a step after a flush
+/// says that everything before the flush is on the stick. Without that rule a
+/// file published with the bytes it had before looks halfway for good.
+pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
+    let mut last = None;
+    for (at, step) in steps.iter().enumerate().rev() {
+        if step.begun(root, journal)? {
+            last = Some(at);
+            break;
+        }
     }
-    let (target, previous) = (root.join(path), journal.join(".previous").join(path));
-    if !target.try_exists()? {
-        return Ok(had_target == Some(false));
+    let Some(last) = last else { return Ok(false) };
+    if steps[last].alone() {
+        return steps[last].halfway(root, journal);
     }
-    Ok(had_target == Some(true) && previous.try_exists()? && same_file_contents(&target, &previous)?)
+    for step in steps[..=last].iter().rev().take_while(|step| !step.alone()) {
+        if step.halfway(root, journal)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -73,51 +122,83 @@ mod tests {
 
     const SONG: &str = "Contents/a/new.mp3";
     const CUES: &str = "PIONEER/USBANLZ/P1/ANLZ0000.DAT";
+    const SAME: &str = "PIONEER/Artwork/00001/a1.jpg";
     const LIBRARY: &str = "PIONEER/rekordbox/export.pdb";
+    const RECORD: &str = "PIONEER/rbxport/manifest.json";
+    const GONE: &str = "Contents/a/old.mp3";
 
     fn put(root: &Path, path: &str, bytes: &[u8]) {
         std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
         std::fs::write(root.join(path), bytes).unwrap();
     }
 
-    /// A stick pulled with all three published and none verified, on which
-    /// `undo` then takes back half of a rename.
-    fn pulled(undo: impl FnOnce(&Path, &Path)) -> tempfile::TempDir {
+    fn read(root: &Path, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(root.join(path)).ok()
+    }
+
+    /// A stick on which `done` steps of a publication were taken and none
+    /// verified, and `undo` then takes back half of the last.
+    fn pulled(done: usize, undo: impl FnOnce(&Path, &Path)) -> tempfile::TempDir {
+        const STEPS: [(&str, Option<&[u8]>); 6] = [(SONG, Some(b"song")), (CUES, Some(b"new cues")), (SAME, Some(b"cover")), (LIBRARY, Some(b"new library")), (RECORD, Some(b"new record")), (GONE, None)];
         let root = tempfile::tempdir().unwrap();
-        put(root.path(), CUES, b"old cues");
-        put(root.path(), LIBRARY, b"old library");
-        let publication = Publication::new(root.path(), ".journal").unwrap();
-        for (path, bytes) in [(SONG, &b"song"[..]), (CUES, b"new cues"), (LIBRARY, b"new library")] {
-            put(publication.stage(), path, bytes);
+        for (path, bytes) in [(CUES, &b"old cues"[..]), (SAME, b"cover"), (LIBRARY, b"old library"), (RECORD, b"old record"), (GONE, b"old song")] {
+            put(root.path(), path, bytes);
         }
-        publication.commit_retained(&[SONG, CUES, LIBRARY].map(PathBuf::from)).unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for (path, bytes) in STEPS {
+            if let Some(bytes) = bytes { put(publication.stage(), path, bytes); }
+        }
+        publication.commit_retained(&STEPS.map(|(path, _)| PathBuf::from(path))).unwrap();
         drop(publication);
-        undo(root.path(), &root.path().join(".journal"));
+        let journal = root.path().join(".journal");
+        for (path, bytes) in STEPS.iter().skip(done).rev() {
+            let (target, previous) = (root.path().join(path), journal.join(".previous").join(path));
+            if bytes.is_some() {
+                std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                std::fs::rename(&target, journal.join(path)).unwrap();
+            }
+            if previous.exists() { std::fs::rename(&previous, &target).unwrap(); }
+        }
+        undo(root.path(), &journal);
         root
     }
 
     #[test]
     fn half_a_rename_brings_the_old_set_back_and_the_stick_syncs_again() {
-        let lost_song = |root: &Path, _: &Path| std::fs::remove_file(root.join(SONG)).unwrap();
-        let old_cues = |root: &Path, journal: &Path| { std::fs::copy(journal.join(".previous").join(CUES), root.join(CUES)).unwrap(); };
-        for undo in [&lost_song as &dyn Fn(&Path, &Path), &old_cues] {
-            let root = pulled(undo);
+        let no = |path: &'static str| move |root: &Path, _: &Path| std::fs::remove_file(root.join(path)).unwrap();
+        let old = |path: &'static str| move |root: &Path, journal: &Path| { std::fs::copy(journal.join(".previous").join(path), root.join(path)).unwrap(); };
+        let cases: [(usize, Box<dyn Fn(&Path, &Path)>); 6] = [(1, Box::new(no(SONG))), (3, Box::new(no(SONG))), (3, Box::new(old(CUES))), (4, Box::new(old(LIBRARY))), (5, Box::new(no(RECORD))), (5, Box::new(old(RECORD)))];
+        for (case, (done, undo)) in cases.into_iter().enumerate() {
+            let root = pulled(done, undo);
             Publication::recover(root.path(), ".journal").unwrap();
-            let read = |path: &str| std::fs::read(root.path().join(path)).ok();
-            assert_eq!((read(CUES).as_deref(), read(LIBRARY).as_deref(), read(SONG)), (Some(&b"old cues"[..]), Some(&b"old library"[..]), None));
+            for (path, want) in [(SONG, None), (CUES, Some(&b"old cues"[..])), (LIBRARY, Some(b"old library")), (RECORD, Some(b"old record")), (GONE, Some(b"old song"))] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "case {case}: {path}");
+            }
             assert!(!root.path().join(".journal").exists(), "nothing is left to stop the next sync");
             let next = Publication::new(root.path(), ".journal").unwrap();
             put(next.stage(), SONG, b"song");
             next.commit(&[PathBuf::from(SONG)]).unwrap();
-            assert_eq!(read(SONG).as_deref(), Some(&b"song"[..]));
+            assert_eq!(read(root.path(), SONG).as_deref(), Some(&b"song"[..]));
         }
     }
 
     #[test]
-    fn a_whole_publication_is_not_taken_back() {
-        let root = pulled(|_, _| {});
+    fn a_publication_with_nothing_halfway_goes_on() {
+        // A cover published with the bytes it had looks the same before and after.
+        for done in [1, 2, 4, 5, 6] {
+            let root = pulled(done, |_, _| {});
+            Publication::recover(root.path(), ".journal").unwrap();
+            for (path, want) in [(SONG, Some(&b"song"[..])), (CUES, Some(b"new cues")), (LIBRARY, Some(b"new library")), (RECORD, Some(b"new record")), (GONE, None)] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "after {done}: {path}");
+            }
+            assert!(Publication::validation_pending(root.path(), ".journal"));
+        }
+    }
+
+    #[test]
+    fn a_song_half_removed_after_the_switch_does_not_undo_it() {
+        let root = pulled(6, |_, journal| std::fs::remove_file(journal.join(".previous").join(GONE)).unwrap());
         Publication::recover(root.path(), ".journal").unwrap();
-        assert_eq!(std::fs::read(root.path().join(LIBRARY)).unwrap(), b"new library");
-        assert!(Publication::validation_pending(root.path(), ".journal"));
+        assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
     }
 }

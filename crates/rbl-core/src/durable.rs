@@ -1420,11 +1420,11 @@ impl Publication {
         if mode == FinishMode::Replay {
             check_external_changes(root, journal, &entries)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
-            for entry in entries.iter().filter(|entry| entry.present && !moves.contains_key(&entry.path) && !is_appledouble(&entry.path)) {
-                if fork_keep::lost(root, journal, &entry.path, entry.had_target)? {
-                    write(&journal.join(".rollback"), b"1")?;
-                    return Self::rollback_at(root, journal);
-                }
+            let steps: Vec<_> = entries.iter().filter(|entry| !is_appledouble(&entry.path))
+                .map(|entry| fork_keep::Step { path: &entry.path, present: entry.present, had_target: entry.had_target, from: moves.get(&entry.path).map(PathBuf::as_path) }).collect();
+            if fork_keep::lost(root, journal, &steps)? {
+                write(&journal.join(".rollback"), b"1")?;
+                return Self::rollback_at(root, journal);
             }
         }
         let root_handle = same_file::Handle::from_path(root)?;
