@@ -530,7 +530,7 @@ impl Stick {
 }
 
 /// How much room `bytes` take: a song is far bigger than anything else.
-fn weight(bytes: &[u8]) -> usize {
+pub fn weight(bytes: &[u8]) -> usize {
     if bytes.starts_with(b"song") { 1000 } else { bytes.len() }
 }
 

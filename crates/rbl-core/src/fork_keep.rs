@@ -34,6 +34,22 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Copies the libraries a publication replaces into its stage, before anything on the stick changes.
+///
+/// Without room for a copy a file moves aside instead, and for a moment its
+/// name is gone. A player that gets the stick then has no library at all, so
+/// for want of these few megabytes the sync does not start.
+pub(crate) fn keep_libraries<'a>(root: &Path, stage: &Path, replaced: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
+    for path in replaced.filter(|path| is_catalog_or_record(path) && !is_manifest(path)) {
+        if !copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? {
+            return Err(std::io::Error::new(ErrorKind::StorageFull, format!(
+                "The stick has no room to keep {} until the new one is in place. Nothing on it was changed. Free some space on it and sync again", path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The name [`copy`] gives a file until it is whole. Always the same for one
 /// file, so that recovery finds it.
 fn unfinished(to: &Path) -> std::io::Result<PathBuf> {
@@ -415,6 +431,8 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
         }
         return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)?);
     }
+    // The new file never left the journal, so the previous one still has its name.
+    if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? { return Ok(true); }
     if present || is_spare(journal, path)? {
         // The library is never without the file, and the journal keeps it until all of the previous set is back.
         if put_copy(root, journal, &old, path)? { return Ok(true); }
@@ -481,11 +499,21 @@ impl Digests {
         note(journal, &format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()))
     }
 
+    /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
+    /// A library that is still to be replaced has its copy to tell: a player's clock is often wrong.
+    pub(crate) fn theirs(&self, root: &Path, journal: &Path, path: &Path, present: bool, late: bool) -> std::io::Result<bool> {
+        if present && is_catalog_or_record(path) && !is_manifest(path) && readable(&journal.join(path))? {
+            let (target, kept) = (root.join(path), previous(journal, path)?);
+            if readable(&kept)? && target.try_exists()? { return Ok(!same_file_contents(&target, &kept)?); }
+        }
+        Ok(late && !self.ours(root, journal, path, present)?)
+    }
+
     /// Whether the file at `path`, though its time is late, is this
     /// publication's own, or one that finishing it leaves as it is. A library
     /// is known by what it reads as, which would take too long for all the
     /// others: those are another program's when they are later than macOS makes them.
-    pub(crate) fn ours(&self, root: &Path, journal: &Path, path: &Path, present: bool) -> std::io::Result<bool> {
+    fn ours(&self, root: &Path, journal: &Path, path: &Path, present: bool) -> std::io::Result<bool> {
         if !present || journal.join(path).try_exists()? { return Ok(false); }
         if is_catalog_or_record(path) {
             return Ok(self.libraries.get(path).is_some_and(|known| digest(&root.join(path)).is_ok_and(|now| now == *known)));
@@ -812,7 +840,12 @@ mod tests {
                 std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
                 std::fs::rename(&target, journal.join(path)).unwrap();
             }
-            if previous.exists() { std::fs::rename(&previous, &target).unwrap(); }
+            if *path == LIBRARY {
+                // Its copy is made before the first step.
+                let time = previous.metadata().unwrap().modified().unwrap();
+                std::fs::copy(&previous, &target).unwrap();
+                std::fs::File::options().write(true).open(&target).unwrap().set_modified(time).unwrap();
+            } else if previous.exists() { std::fs::rename(&previous, &target).unwrap(); }
         }
         undo(root.path(), &journal);
         root
@@ -951,6 +984,18 @@ mod tests {
             }
             assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"theirs"[..]), "libraries too: {libraries_too}");
         }
+    }
+
+    #[test]
+    fn a_library_changed_by_a_player_with_a_wrong_clock_stays() {
+        let root = pulled(3, |_, _| {});
+        put(root.path(), LIBRARY, b"theirs");
+        std::fs::File::options().write(true).open(root.path().join(LIBRARY)).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"old cues".to_vec()), None]);
+        assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
     }
 
     #[test]

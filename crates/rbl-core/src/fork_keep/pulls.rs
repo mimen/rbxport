@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::stick::{on, set_time, State, Stick, Thing, FREED, LATE, OLD, STAGED};
+use super::stick::{on, set_time, weight, State, Stick, Thing, FREED, LATE, OLD, STAGED};
 use crate::durable::{is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
@@ -38,7 +38,7 @@ struct Plan {
     old: Files,
     new: Files,
     moves: Vec<(&'static str, &'static str)>,
-    /// The stick has no room for a second copy of anything.
+    /// The stick has room for a second copy of the libraries, and of nothing else.
     full: bool,
     /// An edit of the stick itself: no record, and nothing to verify.
     edit: bool,
@@ -278,7 +278,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &pull.state);
-    (stick.room, stick.watch, stick.intent) = (plan.full.then_some(0), watch, LATE + 1000);
+    (stick.room, stick.watch, stick.intent) = (room(plan, &pull.state), watch, LATE + 1000);
     let (mut said, mut stick) = on(stick, || {
         let mut said = Vec::new();
         for _ in 0..4 {
@@ -335,6 +335,10 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
         // `msdosfs_vnop_rename`. Both changes are mostly in one block and so arrive together; FAT has no way to ask for it.
         return Some("a rename on FAT that replaces a file is two changes to the folder");
     }
+    if plan.full && replaced.and_then(|path| path.strip_prefix(".rbxport-publication/.previous/")).is_some_and(|path| path.starts_with("PIONEER/USBANLZ") && why.ends_with(&format!("lists cues that are gone: {path}"))) {
+        // Refusing the sync for this could refuse the one that makes room. The libraries are copied before it starts.
+        return Some("cues move aside when the stick has no room for a copy of them, as upstream has it for every file");
+    }
     if plan.full && why.contains(" (old ") && why.contains("lists Contents/A/before.mp3, which is None") {
         // `fork_order::old_names` keeps the old name until the end whenever both copies fit.
         return Some("a renamed song has one name at a time when the stick has no room for a second copy");
@@ -342,18 +346,24 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
     None
 }
 
-/// The states after a pull during the sync itself, and those where another program wrote to the stick since.
-fn pulled(plan: &Plan) -> Vec<Pull> {
+/// The stick before the sync.
+fn before(plan: &Plan) -> State {
     let mut state = State::new();
     for (path, bytes) in &plan.old {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { state.insert(folder.to_owned(), Thing::Folder); }
         state.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
     state.insert("PIONEER".into(), Thing::Folder);
+    state
+}
+
+/// The states after a pull during the sync itself, and those where another program wrote to the stick since.
+fn pulled(plan: &Plan) -> Vec<Pull> {
+    let state = before(plan);
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &state);
-    (stick.room, stick.watch, stick.watch_from) = (plan.full.then_some(0), true, None);
+    (stick.room, stick.watch, stick.watch_from) = (room(plan, &state), true, None);
     let (synced, stick) = on(stick, || sync(&root, plan, &plan.moves, true));
     synced.unwrap();
     assert_eq!(which(&stick.state(), plan), Ok("new"));
@@ -441,6 +451,29 @@ impl Tally {
 fn forget_scraps(state: &mut State) {
     let aside = |path: &Path| path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"));
     if !state.values().any(|thing| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real))) { state.retain(|path, _| !aside(path)); }
+}
+
+/// What is free on a stick without room, by what a publication already keeps on it.
+fn room(plan: &Plan, state: &State) -> Option<usize> {
+    let kept = |path: &Path| path.iter().any(|part| part == ".previous" || [".spare-", ".outgoing-"].iter().any(|start| part.to_string_lossy().starts_with(start)));
+    let taken: usize = state.iter().map(|(path, thing)| if let (true, Thing::File { bytes, .. }) = (kept(path) && !path.ends_with("manifest.json"), thing) { weight(bytes) } else { 0 }).sum();
+    let libraries: usize = LIBRARIES.iter().filter_map(|library| plan.old.get(Path::new(library))).map(|bytes| weight(bytes)).sum();
+    plan.full.then(|| libraries.saturating_sub(taken))
+}
+
+#[test]
+fn a_stick_without_room_for_its_libraries_is_refused_as_it_was() {
+    let plan = plans().into_iter().find(|plan| plan.full).unwrap();
+    let (folder, state) = (tempfile::tempdir().unwrap(), before(&plan));
+    let root = folder.path().canonicalize().unwrap();
+    let mut stick = Stick::lay_out(&root, &state);
+    (stick.room, stick.watch) = (room(&plan, &state).map(|room| room - 1), false);
+    let (synced, stick) = on(stick, || sync(&root, &plan, &plan.moves, true));
+    let error = synced.unwrap_err();
+    assert!(error.kind() == std::io::ErrorKind::StorageFull && error.to_string().contains("Nothing on it was changed"), "{error}");
+    let mut after = stick.state();
+    after.retain(|path, _| !path.starts_with(".rbxport-write.lock"));
+    assert_eq!(after, state);
 }
 
 fn mark(state: &State) -> u64 {

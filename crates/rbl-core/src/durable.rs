@@ -1199,6 +1199,8 @@ impl Publication {
         check()?;
         // fork: pulled sticks. The check may fold a database's log in. Recovery must not take that for another writer.
         if checked.elapsed() > Duration::from_secs(1) { fork_keep::touch(&self.stage.path().join("publication.json"))?; }
+        // fork: pulled sticks. After the check, which may still fold a database's log in.
+        fork_keep::keep_libraries(&self.root, self.stage.path(), entries.iter().filter(|entry| entry.present && entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| entry.path.as_path()))?;
         self.check_root()?;
         // The barriers and input check take time. Recheck reserved absences
         // just before the journal becomes visible to recovery.
@@ -1329,7 +1331,7 @@ impl Publication {
         let since = published_at(&journal)?;
         let changed: Vec<bool> = entries
             .iter()
-            .map(|entry| Ok(written_since(&root.join(&entry.path), since)? && !digests.ours(root, &journal, &entry.path, entry.present)?))
+            .map(|entry| digests.theirs(root, &journal, &entry.path, entry.present, written_since(&root.join(&entry.path), since)?)) // fork: pulled sticks
             .collect::<std::io::Result<_>>()?;
         let base_of = |entry: &PublicationEntry| sqlite_companion_of(&entry.path).and_then(|base| entries.iter().position(|e| e.path == base));
         let published = |entry: &PublicationEntry| !journal.join(&entry.path).try_exists().unwrap_or(true);
@@ -1795,7 +1797,7 @@ fn check_external_changes(
             continue;
         }
         let target = root.join(&entry.path);
-        if !written_since(&target, since)? || digests.ours(root, journal, &entry.path, entry.present)? {
+        if !digests.theirs(root, journal, &entry.path, entry.present, written_since(&target, since)?)? { // fork: pulled sticks
             continue;
         }
         let image = journal.join(&entry.path);
