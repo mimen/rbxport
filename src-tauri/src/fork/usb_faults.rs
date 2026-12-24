@@ -1,0 +1,219 @@
+//! A sync from another Mac with something going wrong in the middle of it:
+//! the real server, exporter and downloads, onto a plain folder as the stick.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
+
+use rbl_db::fixture;
+use tauri::test::MockRuntime;
+
+use super::tests::whole::{contents, library, load, wav, N};
+use super::*;
+
+/// What happens to a request instead of its answer, if anything. It gets the library's folder.
+type Fault = dyn Fn(&Path, &Request) -> Option<Response> + Send + Sync;
+
+struct World {
+    dir: tempfile::TempDir,
+    stick: tempfile::TempDir,
+    location: rbl_db::LibraryLocation,
+    state: Arc<AppState>,
+    app: tauri::App<MockRuntime>,
+    client: tauri::App<MockRuntime>,
+    host: Host,
+}
+
+/// What the person is told, without the paths, which differ between the Macs.
+fn said(outcome: &AppResult<ExportReportDto>) -> String {
+    match outcome {
+        Ok(r) => format!("skipped {:?}, failed {:?}, warned {:?}, verified {}", r.skipped, r.failed.len(),
+            r.warnings.iter().map(|w| (w.title.as_str(), w.reason.as_str())).collect::<Vec<_>>(), r.verified),
+        Err(e) => format!("refused {:?}", e.kind),
+    }
+}
+
+impl World {
+    async fn new(fault: impl Fn(&Path, &Request) -> Option<Response> + Send + Sync + 'static) -> Self {
+        let world = Self::asleep(fault).await;
+        load(&world.state, &world.location);
+        world
+    }
+
+    /// One whose library has not finished loading.
+    async fn asleep(fault: impl Fn(&Path, &Request) -> Option<Response> + Send + Sync + 'static) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (location, state, app) = library(dir.path());
+        let (stop, stopped) = tokio::sync::watch::channel(());
+        std::mem::forget(stop);
+        let ctx = Ctx { app: app.handle().clone(), token: "t".into(), version: "v".into(), stop: stopped };
+        let (fault, root): (Arc<Fault>, _) = (Arc::new(fault), dir.path().to_path_buf());
+        let router = super::super::server::router(ctx).layer(axum::middleware::from_fn(move |request: Request, next: axum::middleware::Next| {
+            let instead = fault(&root, &request);
+            async move { match instead { Some(response) => response, None => next.run(request).await } }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
+        let host = Host { base, name: format!("faults-{}.ts.net", uuid::Uuid::new_v4()), token: "t".into(), version: "v".into() };
+        Self { dir, stick: tempfile::tempdir().unwrap(), location, state, app, client: tauri::test::mock_app(), host }
+    }
+
+    fn cache(&self) -> PathBuf {
+        rbl_backup::state_dir().join("cache/fork-remote").join(&self.host.name)
+    }
+
+    fn op() -> Op {
+        Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }
+    }
+
+    /// Fills the stick from the client. One that takes over a minute hangs.
+    async fn sync(&self) -> AppResult<ExportReportDto> {
+        let (app, host, stick) = (self.client.handle().clone(), self.host.clone(), self.stick.path().to_str().unwrap().to_owned());
+        let path = stick.clone();
+        let mut running = tokio::task::spawn_blocking(move || export_to(&app, &host, &stick, Self::op(), false, None, None, false));
+        if let Ok(done) = tokio::time::timeout(Duration::from_secs(60), &mut running).await {
+            return done.unwrap();
+        }
+        crate::commands::cancel_export(&path);
+        let _ = running.await;
+        panic!("the sync hung");
+    }
+
+    /// Fills another stick at the host, as upstream does.
+    async fn twin(&self) -> (AppResult<ExportReportDto>, tempfile::TempDir) {
+        let (app, state, twin) = (self.app.handle().clone(), Arc::clone(&self.state), tempfile::tempdir().unwrap());
+        let stick = twin.path().to_path_buf();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let library = state.library().unwrap();
+            let chosen = ExportSelection::from_playlists(&state, &library, &state.share_root(), &[fixture::playlist_id(0)], false).unwrap();
+            let reservation = reserve_export(&app, &stick, None).unwrap();
+            write_export_registered(&app, &stick, &chosen, None, None, &reservation)
+        }).await.unwrap();
+        (outcome, twin)
+    }
+
+    /// The stick and what is said of it are what the host would have made of the library as it is now.
+    async fn as_the_host_would(&self, outcome: &AppResult<ExportReportDto>, case: &str) {
+        let (there, twin) = self.twin().await;
+        assert_eq!(said(outcome), said(&there), "{case}: {outcome:?}");
+        assert_eq!(contents(self.stick.path()), contents(twin.path()), "{case}");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.cache());
+    }
+}
+
+/// The host file a request is for.
+fn wanted(request: &Request) -> Option<PathBuf> {
+    (request.uri().path() == "/usb/file").then(|| query_value(request.uri(), "path").map(PathBuf::from)).flatten()
+}
+
+/// One of the files of song 3 goes missing or cannot be read, before the
+/// sync or once it is under way. The stick and the report are the host's own.
+async fn a_file_that_fails(which: &'static str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = move |dir: &Path| match which {
+        "song" => dir.join("music/Träck 3.wav"),
+        "grid" => dir.join("share/PIONEER/USBANLZ/003/00000003/ANLZ0000.DAT"),
+        "colours" => dir.join("share/PIONEER/USBANLZ/003/00000003/ANLZ0000.EXT"),
+        _ => dir.join("share/PIONEER/Artwork/003/00000003/artwork.jpg"),
+    };
+    let harm = |path: &Path, gone: bool| if gone { std::fs::remove_file(path).unwrap() } else { std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap() };
+    for (gone, midway) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("{which} {} {}", if gone { "gone" } else { "unreadable" }, if midway { "midway" } else { "before" });
+        let done = std::sync::atomic::AtomicBool::new(!midway);
+        let world = World::new(move |dir, request| {
+            // The first file asked for: everything has been listed by then.
+            if wanted(request).is_some() && !done.swap(true, Ordering::SeqCst) { harm(&place(dir), gone) }
+            None
+        }).await;
+        let path = place(world.dir.path());
+        assert!(path.exists(), "{}", path.display());
+        if !midway { harm(&path, gone) }
+        let outcome = world.sync().await;
+        world.as_the_host_would(&outcome, &case).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_that_fails_is_said_as_the_host_says_it() { a_file_that_fails("song").await }
+#[tokio::test(flavor = "multi_thread")]
+async fn a_beat_grid_that_fails_is_said_as_the_host_says_it() { a_file_that_fails("grid").await }
+#[tokio::test(flavor = "multi_thread")]
+async fn coloured_waveforms_that_fail_are_said_as_the_host_says_it() { a_file_that_fails("colours").await }
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cover_that_fails_is_said_as_the_host_says_it() { a_file_that_fails("cover").await }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_works_at_every_step_and_leaves_no_library() {
+    let (at, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (stall, count) = (Arc::clone(&at), Arc::clone(&seen));
+    // Request number `at` is answered with a promise that is never kept.
+    let world = World::new(move |_, _| (count.fetch_add(1, Ordering::SeqCst) == stall.load(Ordering::SeqCst))
+        .then(|| ([("content-length", "1000")], Body::from_stream(futures_util::stream::pending::<std::io::Result<Bytes>>())).into_response())).await;
+    for step in [0, 1, 2, 5, 9, 20] {
+        at.store(step, Ordering::SeqCst);
+        seen.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(world.cache());
+        let path = world.stick.path().to_str().unwrap().to_owned();
+        let pressed = Arc::new(parking_lot::Mutex::new(None));
+        let (press, count) = (Arc::clone(&pressed), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            while count.load(Ordering::SeqCst) <= step { std::thread::sleep(Duration::from_millis(5)) }
+            std::thread::sleep(Duration::from_millis(300));
+            *press.lock() = Some(Instant::now());
+            crate::commands::cancel_export(&path);
+        });
+        let outcome = world.sync().await;
+        let took = pressed.lock().unwrap().elapsed();
+        assert!(matches!(&outcome, Err(e) if matches!(e.kind, ErrorKind::Cancelled)), "stalled at request {step}: {outcome:?}");
+        assert!(took < Duration::from_secs(2), "stalled at request {step}: {took:?}");
+        assert!(!world.stick.path().join("PIONEER/rekordbox/export.pdb").exists(), "stalled at request {step}");
+    }
+    at.store(usize::MAX, Ordering::SeqCst);
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "after every cancel").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_replaced_midway_arrives_as_the_new_recording() {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let world = World::new(move |dir, request| {
+        if wanted(request).is_some() && !done.swap(true, Ordering::SeqCst) {
+            for i in 0..N { wav(&dir.join(format!("music/Träck {i}.wav")), 201 + 2 * i as u8) }
+        }
+        None
+    }).await;
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "every song replaced").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sticks_at_once_are_both_the_hosts_and_each_song_comes_once() {
+    let songs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&songs);
+    let mut world = World::new(move |_, request| {
+        if request.method() == axum::http::Method::GET && wanted(request).is_some_and(|path| path.extension().is_some_and(|ext| ext == "wav")) { count.fetch_add(1, Ordering::SeqCst); }
+        None
+    }).await;
+    let other = tempfile::tempdir().unwrap();
+    let sticks = [world.stick.path().to_str().unwrap().to_owned(), other.path().to_str().unwrap().to_owned()];
+    let (app, host) = (world.client.handle().clone(), world.host.clone());
+    let args: SyncArgs = serde_json::from_value(serde_json::json!({ "playlists": [fixture::playlist_id(0)], "destinations": sticks })).unwrap();
+    let reports = tokio::task::spawn_blocking(move || sync_devices(&app, &host, &args)).await.unwrap().unwrap();
+    assert_eq!(songs.load(Ordering::SeqCst), N);
+    for report in reports {
+        world.as_the_host_would(&Ok(report.report.unwrap()), &report.path).await;
+        world.stick = tempfile::Builder::new().tempdir().unwrap();
+        for (from, _) in contents(other.path()) {
+            let to = world.stick.path().join(&from);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(other.path().join(&from), to).unwrap();
+        }
+    }
+}

@@ -745,6 +745,10 @@ pub async fn handle<R: Runtime>(app: &AppHandle<R>, request: &tauri::http::Reque
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "usb_faults.rs"]
+mod faults;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -826,7 +830,7 @@ mod tests {
     /// A whole remote sync in one process: a generated library served by the
     /// real server, and this client writing real mounted disk images.
     #[cfg(target_os = "macos")]
-    mod whole {
+    pub mod whole {
         use super::*;
         use rbl_db::fixture::{self, Shape};
         use std::collections::BTreeMap;
@@ -853,31 +857,34 @@ mod tests {
                 Self { _dir: dir, mount }
             }
 
-            /// Every file but the ones that hold a random id or this run's times.
-            fn contents(&self) -> BTreeMap<String, String> {
-                fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
-                    for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
-                        if name.starts_with('.') || ["exportLibrary.db", "export.pdb", "manifest.json"].contains(&&*name) || name.starts_with("playlists3") {
-                            continue;
-                        }
-                        if path.is_dir() { walk(root, &path, out) } else {
-                            out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), blake3::hash(&std::fs::read(&path).unwrap()).to_string());
-                        }
+            fn contents(&self) -> BTreeMap<String, String> { contents(&self.mount) }
+        }
+
+        /// Every file on a stick but the ones that hold a random id or this run's times.
+        pub fn contents(stick: &Path) -> BTreeMap<String, String> {
+            fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                    if name.starts_with('.') || ["exportLibrary.db", "export.pdb", "manifest.json"].contains(&&*name) || name.starts_with("playlists3") {
+                        continue;
+                    }
+                    if path.is_dir() { walk(root, &path, out) } else {
+                        out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), blake3::hash(&std::fs::read(&path).unwrap()).to_string());
                     }
                 }
-                let mut out = BTreeMap::new();
-                walk(&self.mount, &self.mount, &mut out);
-                out
             }
+            let mut out = BTreeMap::new();
+            walk(stick, stick, &mut out);
+            out
         }
+
         impl Drop for Stick {
             fn drop(&mut self) {
                 let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
             }
         }
 
-        fn wav(path: &Path, seed: u8) {
+        pub fn wav(path: &Path, seed: u8) {
             let data: Vec<u8> = (0..352_800_u32).map(|n| (n as u8).wrapping_mul(seed) ^ (n >> 9) as u8).collect();
             let mut out = b"RIFF".to_vec();
             out.extend((36 + data.len() as u32).to_le_bytes());
@@ -890,20 +897,19 @@ mod tests {
             std::fs::write(path, out).unwrap();
         }
 
-        fn load(state: &AppState, location: &rbl_db::LibraryLocation) {
+        pub fn load(state: &AppState, location: &rbl_db::LibraryLocation) {
             let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
             let (library, _) = rbl_index::load(&db).unwrap();
             state.set_library_from_db(library, false, 0, &db).unwrap();
         }
 
-        const N: usize = 5;
+        pub const N: usize = 5;
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_stick_filled_here_is_the_stick_the_host_would_fill() {
-            let dir = tempfile::tempdir().unwrap();
-            let location = fixture::build(dir.path(), Shape { tracks: N, playlists: 1, tracks_per_playlist: N, history_sessions: 0, start_usn: 1000 }).unwrap();
+        /// `N` songs with a grid and a cover each in one playlist, and the app that will serve them once `load` has run.
+        pub fn library(dir: &Path) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
+            let location = fixture::build(dir, Shape { tracks: N, playlists: 1, tracks_per_playlist: N, history_sessions: 0, start_usn: 1000 }).unwrap();
             for i in 0..N {
-                let path = dir.path().join(format!("music/Träck {i}.wav"));
+                let path = dir.join(format!("music/Träck {i}.wav"));
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 wav(&path, 3 + 2 * i as u8);
                 fixture::point_at_audio(&location, i, path.to_str().unwrap(), 2).unwrap();
@@ -925,9 +931,16 @@ mod tests {
                 fixture::set_image_path(&location, i, &cover).unwrap();
             }
             let host_app = tauri::test::mock_app();
-            let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
-            load(&state, &location);
+            let state = Arc::new(AppState::with_backups(dir.join("backups")));
             host_app.manage(Arc::clone(&state));
+            (location, state, host_app)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_stick_filled_here_is_the_stick_the_host_would_fill() {
+            let dir = tempfile::tempdir().unwrap();
+            let (location, state, host_app) = library(dir.path());
+            load(&state, &location);
             let sent = Arc::new(Sent::default());
             let (_stop, stop) = tokio::sync::watch::channel(());
             let ctx = Ctx { app: host_app.handle().clone(), token: "t".into(), version: "v".into(), stop };
