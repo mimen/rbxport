@@ -562,9 +562,7 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
         settle_outgoing(root, journal, step.path)?;
         // The previous file was lost on its way out. The new one is still here, so the way forward does not miss it.
         if !back && step.present && step.had_target == Some(true) && readable(&image)? && !target.try_exists()? && !readable(&previous(journal, step.path)?)? { note_lost(journal, step.path)?; }
-        // Where the previous one is gone it can only be named then, and the place of the new one must not go with the journal.
-        // Only a Mac shows for certain that the two are one.
-        if back && step.present && (step.replaced(journal)? && twins(&target, &image)? || cfg!(target_os = "macos") && doubled(&target, &image)?) { part(root, journal, [&target, &image])?; }
+        if back && step.present && step.replaced(journal)? && twins(&target, &image)? { part(root, journal, [&target, &image])?; }
         // What is removed is only moved, and what is replaced was copied.
         if !(if step.present { doubled(&target, &kept)? } else { twins(&target, &kept)? }) {
             let old = previous(journal, step.path)?;
@@ -962,26 +960,16 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     let (old, target) = (previous(journal, path)?, root.join(path));
     if !readable(&old)? {
         if had_target == Some(false) && notes.stays(path, true) { return Ok(true); }
-        // A sealed record is in place for certain, though a pull can keep its image in the journal as well.
-        let arrived = present && target.try_exists()? && (!readable(&journal.join(path))? || is_sealed(root, journal, path)?);
+        let arrived = present && !readable(&journal.join(path))? && target.try_exists()?;
         if arrived && had_target == Some(false) && !journal.join(".rejected").join(path).try_exists()? {
             remove(&target)?;
             sync_dir(target.parent().unwrap_or(root))?;
         }
-        if arrived && had_target == Some(true) {
-            let new = is_new(root, journal, path)?;
-            // Beside the old set the new library would be a mix, which every later sync refuses. The next one writes it again.
-            if new == Some(true) && is_catalog_or_record(path) {
-                remove(&target)?;
-                sync_dir(target.parent().unwrap_or(root))?;
-            }
-            // Cues or a song that nothing tells are named as well. The next sync compares them with the library's.
-            if new != Some(false) { return Ok(false); }
-        }
-        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)?);
+        // Whether that cover is the previous one can't be told: see `is_cover`.
+        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)? && !(arrived && is_cover(path)));
     }
-    // The new file never left the journal, so the previous one still has its name, unless a pull kept only the new name.
-    if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? && same_file_contents(&target, &old)? { return Ok(true); }
+    // The new file never left the journal, so the previous one still has its name.
+    if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? { return Ok(true); }
     if present || is_spare(journal, path)? {
         // The library is never without the file, and the journal keeps it until all of the previous set is back.
         if put_copy(root, journal, &old, path)? { return Ok(true); }
@@ -995,25 +983,6 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     // Songs are long, and a sync can remove hundreds: they only get their names back.
     rename_back(root, journal, &old, path)?;
     Ok(true)
-}
-
-/// Whether the file at `path` is the one that was staged, not the one it replaces. `None` when that can't be told: a journal
-/// of an older version says nothing of either. Of cues or a song ours says no more than how long they are.
-fn is_new(root: &Path, journal: &Path, path: &Path) -> std::io::Result<Option<bool>> {
-    if is_sealed(root, journal, path)? { return Ok(Some(true)); }
-    let (target, digests) = (root.join(path), Digests::of(journal)?);
-    if is_catalog_or_record(path) {
-        let Some(known) = digests.libraries.get(path) else { return Ok(None) };
-        return Ok(Some(digest(&target)? == *known));
-    }
-    let Some(size) = digests.staged.0.get(&unspelled(path)).copied().flatten() else { return Ok(None) };
-    Ok(Some(target.metadata()?.len() == size))
-}
-
-/// Whether the record is in its place as the sync sealed it, after every other step.
-fn is_sealed(root: &Path, journal: &Path, path: &Path) -> std::io::Result<bool> {
-    let sealed = journal.join(".sealed").join(path);
-    Ok(is_manifest(path) && readable(&sealed)? && readable(&root.join(path))? && same_file_contents(&root.join(path), &sealed)?)
 }
 
 /// Whether the set can go back though an older version gave up on it. That version left the name of a new file which the
