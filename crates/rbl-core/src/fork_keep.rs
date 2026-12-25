@@ -1438,6 +1438,21 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
     make_all(root, journal, &[path])
 }
 
+/// Whether `root` has the folder `dir`, which a sync needs. A file under its name is an error that says so: a repair of a
+/// pulled stick can make an empty one of a half-made folder, and no sync could go on until it is gone.
+fn has_folder(root: &Path, dir: &Path) -> std::io::Result<bool> {
+    let path = root.join(dir);
+    if is_folder(&path)? { return Ok(true); }
+    let Some(file) = std::fs::symlink_metadata(&path).ok().filter(std::fs::Metadata::is_file) else { return Ok(false) };
+    let (kind, then) = if file.len() == 0 { ("an empty file", "Delete that file") } else { ("a file", "Move it somewhere else") };
+    Err(std::io::Error::new(ErrorKind::NotADirectory, format!("“{}” on the USB is {kind} where a folder has to go. {then} and sync again.", dir.display())))
+}
+
+/// Takes an empty file off that has a stage's name. A repair of a pulled stick makes it of a half-made stage.
+pub(crate) fn no_stage(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.len() == 0) { let _ = std::fs::remove_file(path); }
+}
+
 /// Makes folders in `root` with those above them. Each is made in the journal
 /// and moved into place, so a half-made one is never on the stick. The drive
 /// has them all before the first one moves: it could keep a move and not the
@@ -1446,7 +1461,7 @@ fn make_all(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()>
     let mut missing = BTreeSet::new();
     for path in paths {
         for dir in path.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
-            if is_folder(&root.join(dir))? { break; }
+            if has_folder(root, dir)? { break; }
             missing.insert(dir);
         }
     }

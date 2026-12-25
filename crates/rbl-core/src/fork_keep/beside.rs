@@ -25,9 +25,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
-use super::{barrier_in, finish_partings, free_name, inside, list, macos_own, part_from, place, refused, rename};
+use super::{barrier_in, finish_partings, free_name, has_folder, inside, list, macos_own, part_from, place, refused, rename};
 use crate::durable::{plain_sync, Publication};
-use crate::fork_fast::{is_folder, left};
+use crate::fork_fast::left;
 
 /// A folder that waits for its real name, in the folder it is for. A number follows.
 const HERE: &str = ".rbxport-new-";
@@ -103,7 +103,7 @@ fn lead<'a>(root: &Path, stage: &Path, folders: impl IntoIterator<Item = &'a Pat
 fn highest_new<'a>(root: &Path, folder: &'a Path) -> std::io::Result<Option<&'a Path>> {
     let mut new = None;
     for dir in folder.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
-        if is_folder(&root.join(dir))? { break; }
+        if has_folder(root, dir)? { break; }
         new = Some(dir);
     }
     Ok(new)
@@ -137,10 +137,9 @@ impl Publication {
     /// [`Self::stage_folders`], which ends in an error when it is `cancelled`. The stage then goes with all that was made.
     pub fn stage_folders_unless(&self, folders: impl IntoIterator<Item = PathBuf>, cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
         let (root, stage) = (self.stage().parent().unwrap_or(Path::new(".")), self.stage());
-        if !needed(root) { return Ok(()); }
         let mut new = BTreeSet::new();
         for folder in folders { new.extend(highest_new(root, &folder)?.filter(|new| !stage.join(new).is_dir()).map(Path::to_owned)); }
-        if new.is_empty() { return Ok(()); }
+        if new.is_empty() || !needed(root) { return Ok(()); }
         let above: BTreeSet<&Path> = new.iter().filter_map(|new| new.parent()).collect();
         lead(root, stage, above.iter().copied())?;
         let made = new.iter().try_for_each(|new| {

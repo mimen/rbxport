@@ -1839,6 +1839,7 @@ fn remove_leftovers(root: &Path) {
         if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
             fork_keep::discard(root, &entry.path()); // fork: pulled sticks
         }
+        if ours { fork_keep::no_stage(&entry.path()); } // fork: pulled sticks
     }
 }
 
