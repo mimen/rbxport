@@ -22,6 +22,7 @@ mod fork_away; // fork: upstream fix
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 mod fork_recover; // fork: pulled sticks
+mod fork_same; // fork: fast-write
 pub use fork_recover::before_sync; // fork: pulled sticks
 pub mod fork_sources; // fork: remote-usb
 mod fork_window; // fork: fast-write
@@ -2861,10 +2862,10 @@ fn export_cancellable_inner(
     report.pdb_bytes = pdb.len();
     let staged_db = publication.stage().join(root_name).join("rekordbox");
     std::fs::create_dir_all(&staged_db).map_err(context("Could not write export.pdb".to_owned()))?;
-    std::fs::write(staged_db.join("export.pdb"), &pdb).map_err(context("Could not write export.pdb".to_owned()))?;
+    fork_same::stage(publication.stage(), &database_signatures, &format!("{root_name}/rekordbox/export.pdb"), &pdb).map_err(context("Could not write export.pdb".to_owned()))?; // fork: fast-write
     // The tags and the tracks carrying them, for the player's Track Filter.
     let tagged: Vec<(u32, &[u64])> = one_library_tracks.iter().map(|t| (t.export_id, t.my_tags.as_slice())).collect();
-    std::fs::write(staged_db.join("exportExt.pdb"), ext_pdb::build(my_tags, &tagged, master_db_id)).map_err(context("Could not write exportExt.pdb".to_owned()))?;
+    fork_same::stage(publication.stage(), &database_signatures, &format!("{root_name}/rekordbox/exportExt.pdb"), &ext_pdb::build(my_tags, &tagged, master_db_id)).map_err(context("Could not write exportExt.pdb".to_owned()))?; // fork: fast-write
 
     let written_tracks: BTreeSet<_> = one_library_tracks.iter().map(|track| track.export_id).collect();
     retained_artwork.albums.retain(|id, _| written_tracks.contains(id));
@@ -2896,7 +2897,7 @@ fn export_cancellable_inner(
         let kept = sync_record::read(destination).map(|r| r.timestamps).unwrap_or_default();
         let device_ids = playlists.iter().zip(&playlist_ids).map(|(p, id)| (p.id, *id)).collect();
         let bytes = sync_record::render_with_ids(sync, &ticked, rbl_core::time::unix_millis(), &kept, &device_ids);
-        for file in sync_record::FILES { std::fs::write(publication.stage().join(file.replacen("PIONEER/", &format!("{root_name}/"), 1)), &bytes).map_err(context(format!("Could not write {file}")))?; }
+        for file in sync_record::FILES { fork_same::stage(publication.stage(), &database_signatures, &file.replacen("PIONEER/", &format!("{root_name}/"), 1), &bytes).map_err(context(format!("Could not write {file}")))?; } // fork: fast-write
     }
 
     // Last, so a run that fails part way leaves the older record standing and
@@ -2914,7 +2915,8 @@ fn export_cancellable_inner(
     // The audio paths as both databases name them, which is what the staged
     // copies are published under.
     let named: Vec<String> = recorded.iter().map(|track| track.audio.clone()).collect();
-    let (after, staged_one_history) = snapshot::Snapshot::read_staged(publication.stage(), root_name)?;
+    let libraries = fork_same::Together::new(destination, publication.stage(), root_name, &named)?; // fork: fast-write
+    let (after, staged_one_history) = snapshot::Snapshot::read_staged(libraries.root(), root_name)?; // fork: fast-write
     if after.my_tag_owner != Some(master_db_id) {
         return Err(ExportError::Conflict("The staged OneLibrary My Tag owner did not verify. The USB was left as it was.".into()));
     }
@@ -2924,8 +2926,8 @@ fn export_cancellable_inner(
     }
     before.verify_history_publication(&after, &staged_one_history)?;
     let history_rewrite = history_source.and_then(|(image, source)| {
-        let target = snapshot::Snapshot::read_history_import_at(publication.stage(), root_name).ok()?;
-        let after_image = history_witness::CatalogImage::read(publication.stage())?;
+        let target = snapshot::Snapshot::read_history_import_at(libraries.root(), root_name).ok()?; // fork: fast-write
+        let after_image = history_witness::CatalogImage::read(libraries.root())?; // fork: fast-write
         history_witness::OrdinalRewrite::capture(image, after_image, &source, &before, &target, db_id)
     });
     rating_sync::verify(&after, &player_ratings)?;
@@ -2933,7 +2935,7 @@ fn export_cancellable_inner(
     progress(&ExportProgress { stage: "verifying", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let verified_reused: BTreeSet<String> = trusted.iter().filter(|p| !publication.stage().join(p).is_file()).cloned().collect();
     save_phase("staged_verify", || -> Result<()> {
-        let verified = verification::verify_staged_incremental(publication.stage(), destination, &after, &absent_audio, &verified_reused)?;
+        let verified = verification::verify_staged_incremental(libraries.root(), destination, &after, &absent_audio, &verified_reused)?; // fork: fast-write
         if !verified.is_ok() {
             return Err(ExportError::Conflict(format!("The export did not verify, so the USB was left as it was: {}", verification_failure(&verified))));
         }
@@ -2952,7 +2954,7 @@ fn export_cancellable_inner(
             history_ordinal_rewrite: None,
             structure: String::new(),
             r1_files,
-            device_sources: reconcile::capture_sources(publication.stage(), &after)?,
+            device_sources: reconcile::capture_sources(libraries.root(), &after)?, // fork: fast-write
             kept_existing: report.kept_existing, warnings: report.warnings.clone(),
             source_analysis_recovery: true,
             request, inputs: fork_away::delivered(&source_revisions, requested_tracks, &report.warnings, previous.as_ref()), outputs: BTreeMap::new(), databases: BTreeMap::new(),
@@ -3033,7 +3035,6 @@ fn export_cancellable_inner(
     }
     let kept_names = fork_order::old_names(destination, publication.stage(), &files, &renamed_audio)?; // fork: pulled sticks
     files.extend(kept_names.iter().cloned()); // fork: pulled sticks
-    fork_order::leave_equal(&mut files, destination, publication.stage()); // fork: fast-write
     fork_order::sort(&mut files, destination, publication.stage(), &moved_audio.into_iter().collect()); // fork: pulled sticks
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {
