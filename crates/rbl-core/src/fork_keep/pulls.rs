@@ -444,7 +444,10 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
 /// The files recovery named as lost, when the stick has the old set but for those:
 /// each is gone, or is the new set's. One that reads as anything else is never let pass.
 fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
-    let said = said.iter().find_map(|said| said.strip_prefix("The previous library is back, without ")?.strip_suffix(". Sync again to write what is missing"))?;
+    let of = |said: &'_ String, start: &str, end: &str| said.strip_prefix(start)?.strip_suffix(end).map(str::to_owned);
+    // Where only covers are named, either set can be there.
+    let (said, covers) = said.iter().find_map(|said| of(said, "The previous library is back, without ", ". Sync again to write what is missing").map(|said| (said, false))
+        .or_else(|| of(said, "An interrupted sync may have left an older cover, or none, at ", ". Sync again to write it").map(|said| (said, true))))?;
     let mut whole = left.clone();
     for path in said.split(", ").map(PathBuf::from) {
         let there = bytes_at(left, &path);
@@ -454,7 +457,7 @@ fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
         let bytes = plan.old.get(&path).or_else(|| if renamed { plan.new.get(&path) } else { None })?;
         whole.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    which(&whole, plan).is_ok_and(|set| set.starts_with("old")).then(|| said.to_owned())
+    which(&whole, plan).is_ok_and(|set| covers || set.starts_with("old")).then_some(said)
 }
 
 /// What following one state gave.
