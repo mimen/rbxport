@@ -961,7 +961,8 @@ pub(crate) fn settle_record<'a>(root: &Path, journal: &Path, paths: impl Iterato
 pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, had_target: Option<bool>, notes: &Notes) -> std::io::Result<bool> {
     let (old, target) = (previous(journal, path)?, root.join(path));
     if !readable(&old)? {
-        if had_target == Some(false) && notes.stays(path, true) { return Ok(true); }
+        // It stays for a library that may list it, and that has to be said when it went aside with its second name.
+        if had_target == Some(false) && notes.stays(path, true) { return Ok(!present || target.try_exists()? || readable(&journal.join(path))?); }
         // A sealed record is in place for certain, though a pull can keep its image in the journal as well.
         let arrived = present && target.try_exists()? && (!readable(&journal.join(path))? || is_sealed(root, journal, path)?);
         if arrived && had_target == Some(false) && !journal.join(".rejected").join(path).try_exists()? {
@@ -1720,7 +1721,7 @@ pub(crate) fn refuse_untold(root: &Path, journal: &Path, steps: &[Step<'_>], sin
             }
             if goes_back == Some(false) { continue; }
         }
-        return Err(std::io::Error::other(format!("An older version's sync of this USB was interrupted, and this version can't repair it. RBXport changed nothing, and the songs may still play. To sync again, format the USB, which erases everything on it. ({} may be the old one or the new one)", step.path.display())));
+        return Err(std::io::Error::other(format!("An older version's sync of this USB was interrupted, and this version can't repair it. RBXport changed nothing, and it may still play on your decks. To sync again, format the USB, which erases everything on it. ({} may be the old one or the new one)", step.path.display())));
     }
     Ok(())
 }
@@ -2085,6 +2086,54 @@ mod tests {
         for at in [root.path(), &journal.join(".sealed")] { put(at, RECORD, b"new, sealed"); }
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!([SONG, RECORD].map(|path| read(root.path(), path)), [None, None]);
+    }
+
+    /// Both names of a doubled new song go aside. When the library that another program wrote stays, it may list the song, and
+    /// nothing said that it was gone. One that never came to its place is not lost.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_song_that_goes_aside_is_named_when_a_library_that_stays_may_list_it() {
+        for (there, waits, lost) in [(true, true, true), (true, false, false), (false, true, false), (false, false, true)] {
+            let root = pulled(6, |root, journal| {
+                as_before(journal);
+                if waits {
+                    std::fs::create_dir_all(journal.join(SONG).parent().unwrap()).unwrap();
+                    std::fs::hard_link(root.join(SONG), journal.join(SONG)).unwrap();
+                }
+                if !there { std::fs::remove_file(root.join(SONG)).unwrap(); }
+                put(root, LIBRARY, b"their new library");
+                super::note_theirs(journal, &[LIBRARY.into()], true, Some(super::Lists::New)).unwrap();
+            });
+            let said = Publication::recover(root.path(), ".journal");
+            let (case, named) = (format!("there: {there}, waits: {waits}"), said.as_ref().err().and_then(back_without));
+            assert_eq!(named, lost.then(|| [PathBuf::from(SONG)]).as_ref().map(|one| &one[..]), "{case}: {said:?}");
+            assert_eq!((read(root.path(), SONG).is_some(), read(root.path(), LIBRARY).unwrap()), (there && !waits, b"their new library".to_vec()), "{case}");
+            assert!(!root.path().join(".journal").exists(), "{case}");
+        }
+    }
+
+    /// Going on, the new file took its name from the journal a second time. On FAT that frees the place of the file it replaces,
+    /// which is its own. Here the two names have one inode, and the file has to come out with another.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_file_with_two_names_and_no_previous_one_gets_a_place_of_its_own_on_the_way_forward() {
+        use std::os::unix::fs::MetadataExt;
+        for path in [SAME, CUES, LIBRARY] {
+            let root = pulled(6, |root, journal| {
+                as_before(journal);
+                std::fs::remove_file(journal.join(".previous").join(path)).unwrap();
+                std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                std::fs::hard_link(root.join(path), journal.join(path)).unwrap();
+            });
+            let place = |root: &Path| root.join(path).metadata().unwrap().ino();
+            let (now, before) = (read(root.path(), path), place(root.path()));
+            Publication::recover(root.path(), ".journal").unwrap();
+            assert_ne!(place(root.path()), before, "{path}");
+            assert_eq!(read(root.path(), path), now, "{path}");
+            for (path, want) in [(SONG, Some(&b"song"[..])), (CUES, Some(b"new cues")), (SAME, Some(b"cover")), (LIBRARY, Some(b"new library")), (RECORD, Some(b"new record")), (GONE, None)] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+            }
+        }
     }
 
     /// A pull can keep the new name of a file and not that the old one is gone from the journal. By that name the previous file
