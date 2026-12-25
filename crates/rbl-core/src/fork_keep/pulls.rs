@@ -760,7 +760,9 @@ fn try_the_list_of_a_newer_version_changes_nothing() {
             let mut left = stick.state();
             left.retain(|path, _| !path.ends_with(".at-home"));
             let found = follow(&Pull { state, trail: trail.to_owned() }, &plan, false, false, &Mutex::new(HashSet::new()));
-            (found.wrong, found.tries, left)
+            // This version gives a finished journal a name by chance.
+            let plain = |text: String| text.split(".rbxport-retired-").enumerate().map(|(k, part)| if k == 0 { part.to_owned() } else { format!(".rbxport-retired-{}", part.get(6..).unwrap_or_default()) }).collect::<String>();
+            (found.wrong.into_iter().map(plain).collect::<Vec<_>>(), found.tries, left)
         };
         let (mut told, mut tried) = (BTreeMap::<String, (usize, String)>::new(), 0);
         for pull in pulls.iter().filter(|pull| pull.state.contains_key(&list)) {
