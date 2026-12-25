@@ -219,3 +219,32 @@ fn what_is_really_wrong_after_the_switch_is_wrong_at_once() {
         assert!(at_once, "{what}: it looked again");
     }
 }
+
+/// Try: the copy of a song fails, and so does taking the half of it off the stage.
+#[test]
+fn try_a_copy_that_fails_and_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let shim = root.join("failing_calls.dylib");
+    std::fs::write(root.join("failing_calls.c"), include_str!("fork_common/failing_calls.c")).unwrap();
+    assert!(Command::new("cc").args(["-dynamiclib", "-O1", "-w", "-o"]).arg(&shim).arg(root.join("failing_calls.c")).status().unwrap().success());
+    let tracks = library(&root.join("library"));
+    for (error, lasts) in [(34, 1), (34, 2), (34, 3), (34, 4), (22, 4), (5, 4), (70, 4)] {
+        let here = root.join(format!("{error}-{lasts}"));
+        let stick = here.join("stick");
+        std::fs::create_dir_all(&stick).unwrap();
+        Command::new(std::env::current_exe().unwrap()).args(["--exact", "a_sync_with_a_call_that_fails"])
+            .env("DYLD_INSERT_LIBRARIES", &shim).env("FAIL_ROOT", &stick).env("FAIL_ARM", here.join("arm")).env("FAIL_LOG", here.join("log")).env("FAIL_WITH", error.to_string())
+            .env("FAIL_AT", "233").env("FAIL_FOR", lasts.to_string()).env("FAIL_FROM", "").env("LIBRARY", root.join("library")).env("SAID", here.join("said")).output().unwrap();
+        let show = |when: &str| {
+            let files: Vec<_> = tree(&stick).into_iter().filter(|(name, _)| name.starts_with("Contents")).map(|(name, bytes)| format!("{name} {} bytes{}", bytes.len(), if bytes.iter().all(|byte| *byte == 0) { ", all zero" } else { "" })).collect();
+            println!("   {when}: {files:?}\n      holds {:?}", holds(&stick).map(|songs| songs.iter().map(|(id, song)| (*id, song.each_ref().map(Vec::len))).collect::<Vec<_>>()));
+        };
+        println!("== error {error}, {lasts} times: {:?}\n   calls {:?}", std::fs::read_to_string(here.join("said")), std::fs::read_to_string(here.join("log")).unwrap_or_default().lines().collect::<Vec<_>>());
+        show("after it");
+        for turn in 1..=2 {
+            println!("   sync {turn}: {:?}", sync(&stick, &tracks, &mut |_| {}).map(|r| (r.verified, r.up_to_date, r.tracks_added, r.tracks_updated, r.skipped, r.failed.len(), r.warnings.len())));
+            show("then");
+        }
+    }
+}
