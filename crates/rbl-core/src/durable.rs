@@ -1668,6 +1668,7 @@ impl Publication {
                     at("publish", &entry.path)(error)
                 }
             })?;
+            crate::fork_try::changed(root);
         }
         batch.flush()?; // fork: fast-write
         if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }

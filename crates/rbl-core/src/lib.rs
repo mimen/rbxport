@@ -2,6 +2,7 @@
 //!
 //! Shared types and durable filesystem publication; no network or Tauri.
 
+pub mod fork_try;
 pub mod durable;
 mod fork_fast; // fork: fast-write
 mod fork_keep; // fork: pulled sticks
