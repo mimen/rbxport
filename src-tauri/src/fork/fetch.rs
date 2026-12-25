@@ -1343,6 +1343,30 @@ pub mod tests {
     }
 
     #[test]
+    fn a_placeholder_leaves_the_copy_it_replaces_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, file) = song(dir.path(), 5);
+        let (part, held) = (partial(&local, &file), partial(&local, &file).with_extension("hold"));
+        for full in [false, true] {
+            let _ = std::fs::remove_file(&local);
+            std::fs::write(&local, b"music").unwrap();
+            let _ = std::fs::remove_file(&part);
+            std::fs::hard_link(&local, &part).unwrap();
+            // One from a sync that was killed is in the way.
+            std::fs::write(&held, b"").unwrap();
+            std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let folder = local.parent().unwrap();
+            // As on a full disk, nothing new can be made.
+            if full { std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap() }
+            let made = placeholder(&local, &file);
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(made.is_err(), full, "{made:?}");
+            assert_eq!(std::fs::read(&part).unwrap(), b"music");
+            assert_eq!(std::fs::read(&local).ok(), full.then(|| b"music".to_vec()));
+        }
+    }
+
+    #[test]
     fn a_library_still_loading_is_asked_again() {
         let host = fake(|_, socket, n| if n < 2 {
             let body = br#"{"kind":"notFound","message":"The library has not finished loading yet."}"#;

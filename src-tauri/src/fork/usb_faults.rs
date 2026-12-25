@@ -1025,6 +1025,40 @@ async fn copies_from_the_released_app_are_proven_by_the_host_and_not_fetched_aga
     }
 }
 
+/// Songs of the released app, whose host then takes its time to prove them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_cancelled_while_old_copies_are_checked_loses_none_of_them() {
+    let (stalled, fetched) = (Arc::new(AtomicUsize::new(usize::MAX)), Arc::<std::sync::Mutex<Vec<String>>>::default());
+    let (stall, log) = (Arc::clone(&stalled), Arc::clone(&fetched));
+    let mut world = World::new(move |_, request| {
+        let name = wanted(request)?.file_name()?.to_string_lossy().into_owned();
+        if !name.ends_with(".wav") { return None }
+        if request.method() == axum::http::Method::GET { log.lock().unwrap().push(name); return None }
+        (query_value(request.uri(), "hash").is_some() && stall.load(Ordering::SeqCst) != usize::MAX).then(|| {
+            stall.fetch_add(1, Ordering::SeqCst);
+            ASLEEP.into_response()
+        })
+    }).await;
+    world.sync().await.unwrap();
+    for copy in copies(&world) { fetch::tests::unmark(&copy); }
+    fetch::tests::restarted();
+    (world.stick = tempfile::tempdir().unwrap(), stalled.store(0, Ordering::SeqCst));
+    let (path, asked) = (world.stick.path().to_str().unwrap().to_owned(), Arc::clone(&stalled));
+    std::thread::spawn(move || {
+        while asked.load(Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)) }
+        std::thread::sleep(Duration::from_millis(300));
+        crate::commands::cancel_export(&path);
+    });
+    let outcome = world.sync().await;
+    assert!(matches!(&outcome, Err(e) if matches!(e.kind, ErrorKind::Cancelled)), "{outcome:?}");
+    println!("cancelled with {} songs being checked", stalled.load(Ordering::SeqCst));
+    stalled.store(usize::MAX, Ordering::SeqCst);
+    fetched.lock().unwrap().clear();
+    let outcome = world.sync().await;
+    assert!(fetched.lock().unwrap().is_empty(), "fetched again: {fetched:?}");
+    world.as_the_host_would(&outcome, "after a cancel").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
     let world = World::new(|_, _| None).await;
