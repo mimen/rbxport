@@ -62,7 +62,9 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
     std::fs::create_dir_all(&at).unwrap();
     let source: PathBuf = dir.path().join("src");
     std::fs::create_dir_all(&source).unwrap();
-    let all: Vec<_> = (0..40).map(|i| song(&source, i)).collect();
+    let mut all: Vec<_> = (0..40).map(|i| song(&source, i)).collect();
+    // FAT takes both spellings for one folder. The first four are new together, the others meet the folder there.
+    for (i, artist) in [(0, "Abba"), (1, "ABBA"), (2, "Bj\u{f6}rk"), (3, "Bjo\u{308}rk"), (30, "aBBa"), (31, "BJO\u{308}RK")] { all[i].artist = artist.into(); }
     // Their folders are new, for the songs and for their cues.
     let renamed = |by: &str, songs: std::ops::Range<usize>| -> Vec<SourceTrack> {
         all.iter().enumerate().map(|(i, track)| if songs.contains(&i) { SourceTrack { artist: format!("{by} {i}"), ..track.clone() } } else { track.clone() }).collect()
