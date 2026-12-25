@@ -883,6 +883,7 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
         }
         unique.push(destination);
     }
+    let _quiet = super::look::quiet();
     let reservations: Vec<_> = args
         .destinations
         .iter()
@@ -939,6 +940,7 @@ fn export_one<R: Runtime>(app: &AppHandle<R>, host: &Host, a: ExportArgs) -> App
     let (reviewed, library_context) = a.binding.map_or_else(Default::default, |b| {
         (Reviewed { volume_id: Some(b.volume_id), catalog_revision: Some(b.catalog_revision) }, Some(b.library_context))
     });
+    let _quiet = super::look::quiet();
     let mut reservation = reserve_reviewed(app, stick, reviewed)?;
     reservation.xdj_r1_support = a.xdj_r1_support.unwrap_or(false);
     let op = match (a.playlist, a.tracks) {
@@ -987,7 +989,7 @@ async fn run<R: Runtime>(app: &AppHandle<R>, command: &str, body: &[u8]) -> AppR
 async fn state_of_stick(host: Host, path: String) -> AppResult<Value> {
     crate::commands::blocking("remote usb sync state", move || {
         let stick = Path::new(&path);
-        let mut state = {
+        let (mut state, files) = {
             let _lease = rbl_core::durable::read_lease(stick).map_err(|e| AppError::internal(e.to_string()))?;
             if rbl_export::recovery_pending(stick) {
                 return Err(AppError::internal("This USB needs recovery. Sync it before browsing or ejecting it."));
@@ -997,15 +999,17 @@ async fn state_of_stick(host: Host, path: String) -> AppResult<Value> {
             }
             let libraries = crate::usb_import::library_trees(stick)?;
             let catalog = rbl_export::catalogs::inspect(stick);
-            to_value(DeviceSyncStateDto {
+            let state = to_value(DeviceSyncStateDto {
                 selected: Vec::new(),
                 on_device: crate::commands::playlists_on_device(stick),
                 libraries,
                 catalog_state: catalog.state,
                 catalog_differences: catalog.differences,
                 automatic: false,
-            })?
+            })?;
+            (state, super::look::files(stick))
         };
+        super::look::at(files);
         let go = std::sync::atomic::AtomicBool::new(false);
         let packs = host.takes_packed(&go).map_err(fetch::Stop::into_error)?;
         // The screen waits for this one, so a host that is away is said at once.

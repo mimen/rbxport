@@ -642,6 +642,36 @@ async fn a_stick_set_to_be_backed_up_is_not_ejected_without() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_ejected_or_formatted() {
+    use super::super::look;
+    let world = World::new(|_, _| None).await;
+    assert!(world.press(serde_json::json!({})).await.error.is_none());
+    let stick = world.stick.path();
+    let named = look::files(stick);
+    for held in contents(stick).keys().filter(|path| ["Contents/", "PIONEER/USBANLZ/", "PIONEER/Artwork/"].iter().any(|folder| path.starts_with(folder))) {
+        assert!(named.contains(&stick.join(held)), "{held}");
+    }
+    state_of_stick(world.host.clone(), stick.to_str().unwrap().to_owned()).await.unwrap();
+    assert!(named.iter().all(|file| look::SHOWN.lock().contains(file)));
+
+    let ended = look::without_end(stick.to_owned());
+    assert!(world.press(serde_json::json!({})).await.error.is_none());
+    assert!(ended(), "a sync ends it");
+
+    let own = tempfile::tempdir().unwrap();
+    world.client.manage(Arc::new(AppState::with_backups(own.path().to_path_buf())));
+    let ended = look::without_end(stick.to_owned());
+    let refused = crate::commands::eject_device(world.client.state(), stick.to_str().unwrap().to_owned(), None).await;
+    assert!(refused.is_err(), "a folder is no stick");
+    assert!(ended(), "an eject ends it");
+
+    let ended = look::without_end(stick.to_owned());
+    let refused = crate::commands::format_device(stick.to_str().unwrap().to_owned(), crate::commands::FormatLayout::Fat32).await;
+    assert!(refused.is_err(), "a folder is no stick, so nothing is erased");
+    assert!(ended(), "a format ends it before it looks for the stick");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_the_host_could_not_read_once_comes_with_the_next_sync() {
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let disk = Arc::clone(&failing);

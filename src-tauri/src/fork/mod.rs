@@ -11,6 +11,7 @@ pub mod compat;
 pub mod fetch;
 pub mod forward;
 pub mod idle;
+pub mod look;
 pub mod near;
 pub mod once;
 pub mod server;
