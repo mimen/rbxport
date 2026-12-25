@@ -333,8 +333,10 @@ fn finish_partings(root: &Path, journal: &Path) -> std::io::Result<()> {
 /// `false` when the stick has no room for that, and nothing was done.
 fn keep_spare(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std::io::Result<bool> {
     if !is_spare(journal, path)? {
-        if !fill(&aside(journal, SPARE, path)?, names[0])? { return Ok(false); }
+        let spare = aside(journal, SPARE, path)?;
+        if !fill(&spare, names[0])? { return Ok(false); }
         left(Some(journal))?;
+        barrier_at(&spare)?;
         note(journal, &format!("{WHOLE}{}", named_after(path)))?;
     }
     part(root, journal, names)?;

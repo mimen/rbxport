@@ -41,3 +41,16 @@ fn a_note_stays_until_both_names_are_gone_for_certain() {
     let note = first(&log, |did| matches!(did, Did::Remove(path) if is_note(path, PARTING)));
     assert!(last < note && settled(&log, note), "the note goes ahead of the barrier: {:?}", &log[..=note]);
 }
+
+#[test]
+fn a_spare_copy_is_called_whole_once_it_is() {
+    let (root, [journal, song, kept]) = doubled_song();
+    let path = Path::new("Contents/song.mp3");
+    let (done, log) = during(|| keep_spare(root.path(), &journal, path, [&song, &kept]).unwrap());
+    assert!(done);
+    let whole = first(&log, |did| matches!(did, Did::Make(path) if is_note(path, WHOLE)));
+    let spare = previous(&journal, path).unwrap();
+    assert!(is_note(&spare, SPARE) && log[..whole].contains(&Did::Flush(number(spare.metadata()))));
+    assert!(settled(&log, whole), "it is called whole ahead of the barrier: {:?}", &log[..=whole]);
+    assert_eq!(std::fs::read(spare).unwrap(), b"song");
+}
