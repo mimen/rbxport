@@ -363,6 +363,7 @@ pub fn hold(files: Vec<(PathBuf, String)>, cancel: &AtomicBool) -> Result<Option
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        rbl_export::fork_sources::leave();
         let mut held = HELD.0.lock();
         for path in &self.0 {
             if let Some(entry) = held.get_mut(path) {
