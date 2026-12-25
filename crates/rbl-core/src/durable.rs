@@ -1221,7 +1221,7 @@ impl Publication {
         )?;
         check()?;
         // fork: pulled sticks. After the check, which may still fold a database's log in.
-        fork_fast::keep_replaced(&self.root, self.stage.path(), entries.iter().filter(|entry| entry.present && entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| entry.path.as_path()))?;
+        fork_fast::keep_replaced(&self.root, self.stage.path(), &entries.iter().map(|entry| crate::fork_room::Change { path: &entry.path, staged: entry.present && !moves.contains_key(&entry.path), there: entry.had_target == Some(true) }).collect::<Vec<_>>())?;
         fork_fast::barrier(self.stage.path())?; // fork: fast-write
         self.check_root()?;
         // The barriers and input check take time. Recheck reserved absences
@@ -1572,7 +1572,7 @@ impl Publication {
                         }
                         // fork: pulled sticks. The name is never without a file: the new image replaces it below.
                         // rbxport's own manifest is never read by players, so set it aside with a zero-copy rename.
-                        if !previous.try_exists()? && (fork_fast::is_manifest(&entry.path) || !fork_fast::copy_now(&target, &previous).map_err(at("keep the previous", &target))?) {
+                        if !previous.try_exists()? && (fork_fast::is_manifest(&entry.path) || !fork_fast::copy_now(root, journal, &entry.path, &previous).map_err(at("keep the previous", &target))?) {
                             if let Some(parent) = previous.parent() {
                                 create_dir_all(parent)?;
                             }

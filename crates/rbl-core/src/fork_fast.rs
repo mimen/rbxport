@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::durable::{at, flush, plain_sync, sync_dir, unsupported};
 use crate::fork_keep;
+use crate::fork_room::{self, Change, Room};
 
 #[cfg(test)]
 pub(crate) mod order;
@@ -118,34 +119,47 @@ pub(crate) fn seal_stage(stage: &Path, record: &[u8]) -> io::Result<()> {
 /// file is replaced while its copy may not be whole.
 ///
 /// Without room a library stops the sync here (`fork_keep::keep_libraries`).
-/// Cues and covers are left for their turn: refusing them could refuse the
-/// sync that makes room.
-pub(crate) fn keep_replaced<'a>(root: &Path, stage: &Path, replaced: impl Iterator<Item = &'a Path>) -> io::Result<()> {
+/// Cues and covers are kept as far as they fit beside what the publication
+/// still has to write, and the rest is left for its turn: refusing them could
+/// refuse the sync that makes room.
+pub(crate) fn keep_replaced(root: &Path, stage: &Path, changes: &[Change<'_>]) -> io::Result<()> {
+    let replaced = changes.iter().filter(|change| change.staged && change.there).map(|change| change.path);
     let (libraries, others): (Vec<_>, Vec<_>) = replaced.partition(|path| is_catalog_or_record(path));
     fork_keep::keep_libraries(root, stage, libraries.into_iter())?;
-    if !fits(root, &others) { return Ok(()); }
-    for path in others {
+    if others.is_empty() { return Ok(()); }
+    let Ok(room) = Room::on(root) else { return Ok(()) };
+    let rest = fork_room::to_finish(room, root, stage, changes);
+    keep_what_fits(root, stage, others, || Ok(Room { free: Room::on(root)?.free.saturating_sub(rest), ..room }))
+}
+
+/// Copies as many of `replaced` as fit in the room that `look` gives, cues before covers and small ones first.
+fn keep_what_fits(root: &Path, stage: &Path, replaced: Vec<&Path>, look: impl Fn() -> io::Result<Room>) -> io::Result<()> {
+    let mut sized: Vec<(bool, u64, &Path)> = replaced.into_iter().filter_map(|path| Some((path.iter().nth(1).is_some_and(|folder| folder == "Artwork"), root.join(path).metadata().ok()?.len(), path))).collect();
+    sized.sort_unstable();
+    let mut room = look()?;
+    for (_, size, path) in sized {
+        // Each was counted with a companion that macOS may not have made, so look again before one is left out.
+        if !room.take(room.file(size)) {
+            room = look()?;
+            if !room.take(room.file(size)) { continue; }
+        }
         if !fork_keep::copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? { break; }
     }
     Ok(())
 }
 
-/// Whether the stick has room for a copy of all `paths`, and to spare for what
-/// the publication still makes: its folders, and the finished record twice.
-fn fits(root: &Path, paths: &[&Path]) -> bool {
-    const SPARE: u64 = 64 * 1024 * 1024;
-    if paths.is_empty() { return true; }
-    let Ok(stick) = fs2::statvfs(root) else { return false };
-    let unit = stick.allocation_granularity().max(4096);
-    let size = paths.iter().filter_map(|path| root.join(path).metadata().ok()).map(|meta| meta.len().div_ceil(unit).saturating_mul(unit)).fold(SPARE, u64::saturating_add);
-    stick.available_space() >= size
-}
-
-/// Copies a file that is replaced next, with a drive barrier after it. Only
-/// one [`keep_replaced`] left for its turn comes here, or a journal from before that.
-pub(crate) fn copy_now(from: &Path, to: &Path) -> io::Result<bool> {
-    if !fork_keep::copy(from, to)? { return Ok(false); }
-    fork_keep::barrier_at(to)?;
+/// Copies the file at `path`, which is replaced next, to `kept` in the journal,
+/// with a drive barrier after it. Only one [`keep_replaced`] left for its turn comes here, or a
+/// journal from before that. `false` when it does not fit beside the finished
+/// record, for want of which the sync would be undone.
+pub(crate) fn copy_now(root: &Path, journal: &Path, path: &Path, kept: &Path) -> io::Result<bool> {
+    let from = root.join(path);
+    if !is_catalog_or_record(path) {
+        let (room, size) = (Room::on(root)?, from.metadata()?.len());
+        if room.free < room.file(size).saturating_add(fork_room::record(room, root, journal)) { return Ok(false); }
+    }
+    if !fork_keep::copy(&from, kept)? { return Ok(false); }
+    fork_keep::barrier_at(kept)?;
     Ok(true)
 }
 
@@ -223,6 +237,48 @@ mod tests {
         assert!(!is_catalog_or_record(Path::new("Contents/rekordbox/song.mp3")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/Artwork/00001/a1.jpg")));
+    }
+
+    /// Lays out `files` on a stick, and gives what [`keep_what_fits`] copies of them, in that order, when `free` is free.
+    fn kept(files: &[(&str, u64)], free: u64, companions: bool) -> Vec<String> {
+        let (stick, stage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (path, size) in files {
+            std::fs::create_dir_all(stick.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(stick.path().join(path), vec![7; usize::try_from(*size).unwrap()]).unwrap();
+        }
+        let copies = || files.iter().filter(|(path, _)| stage.path().join(".previous").join(path).exists());
+        let look = || {
+            let room = Room { free, unit: 4096 };
+            let taken: u64 = copies().map(|(_, size)| room.file(*size) - if companions { 0 } else { room.unit }).sum();
+            assert!(taken <= free, "{taken} taken of {free}");
+            Ok(Room { free: free - taken, ..room })
+        };
+        keep_what_fits(stick.path(), stage.path(), files.iter().map(|(path, _)| Path::new(*path)).collect(), look).unwrap();
+        look().unwrap();
+        copies().map(|(path, size)| {
+            assert_eq!(std::fs::metadata(stage.path().join(".previous").join(path)).unwrap().len(), *size);
+            path.rsplit_once('/').unwrap().1.to_owned()
+        }).collect()
+    }
+
+    #[test]
+    fn as_many_old_cues_and_covers_are_kept_as_fit() {
+        let files = [("PIONEER/Artwork/00001/cover", 100), ("PIONEER/USBANLZ/1/big", 40_000), ("PIONEER/USBANLZ/2/small", 4_000), ("PIONEER/USBANLZ/3/middle", 9_000)];
+        let block = 4096;
+        for (blocks, want) in [
+            (2 + 4 + 11 + 2, vec!["cover", "big", "small", "middle"]),
+            // Cues come before a cover, but one that does not fit leaves its room to what does.
+            (2 + 4 + 11, vec!["big", "small", "middle"]),
+            (2 + 4 + 10, vec!["cover", "small", "middle"]),
+            (2 + 4, vec!["small", "middle"]),
+            (3, vec!["small"]),
+            (1, vec![]),
+            (0, vec![]),
+        ] {
+            assert_eq!(kept(&files, blocks * block, true), want, "{blocks} blocks");
+        }
+        // Without the companions macOS can make there is room for more, which only a second look shows.
+        assert_eq!(kept(&files, (1 + 3 + 10 + 1 + 1) * block, false), ["cover", "big", "small", "middle"]);
     }
 
     #[test]
