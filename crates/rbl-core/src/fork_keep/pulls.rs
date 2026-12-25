@@ -391,6 +391,16 @@ struct Pull {
     #[serde(with = "super::stick::saved")]
     state: State,
     trail: String,
+    /// What the recovery that was pulled had said by then: it takes its note off the stick as it says it.
+    #[serde(default)]
+    told: Vec<String>,
+}
+
+impl Pull {
+    /// The stick as it was when the recovery of another pull was pulled in turn, `at` one of its steps.
+    fn again(state: State, trail: String, at: &str, said: &[String]) -> Self {
+        Self { state, trail, told: if at.contains(" remove .rbxport-lost-") { said.to_vec() } else { Vec::new() } }
+    }
 }
 
 /// Recovers the stick `pull` left and syncs it again, unless one just like it was in `synced`.
@@ -426,10 +436,11 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         return found;
     }
     let left = stick.state();
+    let told = [&pull.told[..], &said.1].concat();
     if let Err(mixed) = which(&left, plan) {
-        match named(&said.1, &left, plan) {
+        match named(&told, &left, plan) {
             Some(lost) => found.named = Some(lost),
-            None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
+            None => found.wrong.push(format!("{}: {mixed}", if told.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
     found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, plan, None)).map(|why| format!("after recovery, {why}")));
@@ -527,24 +538,24 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
             if let Some(both) = &mut both { both.insert(library.clone(), theirs.clone()); }
             let mut state = state.clone();
             state.insert(library.clone(), theirs);
-            pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()) });
+            pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()), told: Vec::new() });
         }
         // rekordbox writes both as soon as it sees the stick, and it can add songs.
-        if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added") }); }
+        if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
         for (over, what) in [(false, "songs added"), (true, "songs written over")] {
             let Some(state) = with_guests(&state, over) else { continue };
-            pulls.extend(mounted(&state).into_iter().filter(|_| !over).map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}") }));
-            pulls.push(Pull { state, trail: format!("{at}, then {what}") });
+            pulls.extend(mounted(&state).into_iter().filter(|_| !over).map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}"), told: Vec::new() }));
+            pulls.push(Pull { state, trail: format!("{at}, then {what}"), told: Vec::new() });
         }
-        if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten") }); }
+        if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten"), told: Vec::new() }); }
         // The FAT32 driver of macOS 15 gives files a later time for some seconds after a sync.
         let mut later = state.clone();
         for (path, thing) in &mut later {
             if let (false, Thing::File { time, .. }) = (ours(path), thing) { if *time == STAGED { *time = LATE; } }
         }
-        if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved") }); }
-        pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}") }));
-        pulls.push(Pull { state, trail: at });
+        if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved"), told: Vec::new() }); }
+        pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
+        pulls.push(Pull { state, trail: at, told: Vec::new() });
     }
     pulls
 }
@@ -794,11 +805,12 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
         let mut wrong = BTreeMap::<String, Vec<String>>::new();
         for pull in pulled(&plan).iter().filter(|pull| pick(pull)) {
-            for (state, at) in follow(pull, &plan, false, true, &synced).next {
+            let first = follow(pull, &plan, false, true, &synced);
+            for (state, at) in first.next {
                 for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);
-                    for why in follow(&Pull { state, trail: trail.clone() }, &plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
+                    for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), &plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
                 }
             }
         }
@@ -891,6 +903,14 @@ fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
     pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
 }
 
+/// Without room for a copy of either, both are only renamed.
+#[test]
+fn a_song_and_a_cover_left_under_two_names_give_way_when_recovery_is_pulled_too() {
+    for name in [" rename to Contents/C/after.mp3", " rename to .rbxport-publication/.previous/PIONEER/Artwork"] {
+        pulled_again(|plan| plan.full, |pull| pull.trail.contains(name) && !pull.trail.contains(", then ") && !pull.trail.contains("times"));
+    }
+}
+
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();
@@ -919,12 +939,12 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
                         for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
                         if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
                         *work.0.tries.entry(found.tries).or_default() += 1;
-                        for said in found.said { *work.0.said.entry(format!("{}{said}", if trail.ends_with("(refused)") { "when the new set is made not to verify: " } else { "" })).or_default() += 1; }
+                        for said in &found.said { *work.0.said.entry(format!("{}{said}", if trail.ends_with("(refused)") { "when the new set is made not to verify: " } else { "" })).or_default() += 1; }
                         if let Some(reason) = found.limit { *work.0.limits.entry(format!("the next sync is refused, for {reason}")).or_default() += 1; }
                         for (mut state, at) in found.next {
                             forget_scraps(&mut state);
                             for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
-                                if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull { state, trail: format!("{trail} > {at}{how}") }); }
+                                if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull::again(state, format!("{trail} > {at}{how}"), &at, &found.said)); }
                             }
                         }
                     }
