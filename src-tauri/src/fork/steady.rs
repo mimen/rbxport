@@ -11,8 +11,9 @@ use tauri_plugin_updater::UpdaterExt as _;
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// Its exporter is upstream's own, as in every fork release before it. It works
-/// with newer builds on other Macs and keeps the gig hold.
-pub const VERSION: &str = "1.14.1-fork.20261223.2339";
+/// with newer builds on other Macs, keeps the gig hold, and takes newer releases
+/// again once updates are back on, which no fork release before it does.
+pub const VERSION: &str = "RELEASE-TO-FILL-IN";
 
 fn failed(message: &str, error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Internal, message).with_detail(error.to_string())
