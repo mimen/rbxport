@@ -92,7 +92,7 @@ pub fn revision_fresh(path: &Path) -> std::io::Result<Option<FileRevision>> {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(crate::fork_stale::at(path)(e)), // fork: stale files
     };
     let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?.as_nanos();
@@ -388,13 +388,13 @@ pub fn content_digest(path: &Path) -> std::io::Result<Option<String>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(crate::fork_stale::at(path)(e)), // fork: stale files
     };
     let before = revision_fresh(path)?;
     let mut hash = blake3::Hasher::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = file.read(&mut buffer).map_err(crate::fork_stale::at(path))?; // fork: stale files
         if count == 0 { break; }
         hash.update(&buffer[..count]);
         read_bytes(path, count as u64);

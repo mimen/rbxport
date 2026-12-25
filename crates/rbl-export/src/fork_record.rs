@@ -65,8 +65,14 @@ pub(crate) fn read(destination: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// takes one: a disk check mends no block, and to go on without the record
 /// drops the songs from Export Track.
 #[derive(Debug, thiserror::Error)]
-#[error("The USB's record of its last sync could not be read, so RBXport stopped there. Sync again. If this comes back, format the USB, which erases everything on it, and sync again. ({0})")]
+#[error("The USB's record of its last sync could not be read, so RBXport stopped there. {first} format the USB, which erases everything on it, and sync again. ({0})", first = first(.0))]
 struct Unread(#[source] std::io::Error);
+
+/// What to do before that. The app says of a failing drive that it needs a
+/// check before the next sync, and this must not say otherwise.
+fn first(error: &std::io::Error) -> &'static str {
+    if crate::is_usb_media_io(error) { "If this comes back after a disk check," } else { "Sync again. If this comes back," }
+}
 
 impl Manifest {
     /// [`Manifest::load`] for whoever goes on to write to the stick, or to
