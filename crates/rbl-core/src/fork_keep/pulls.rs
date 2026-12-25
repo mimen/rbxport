@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
 use super::beside::{self, is_unnamed_folder};
@@ -474,7 +474,7 @@ struct Found {
     next: Vec<(State, String)>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Pull {
     #[serde(with = "super::stick::saved")]
     state: State,
@@ -624,8 +624,15 @@ fn before(plan: &Plan) -> State {
     state
 }
 
-/// The states after a pull during the sync itself, and those where another program wrote to the stick since.
+/// What [`each_pull`] gives for `plan`, made once however many tests ask. Each gets a copy of its own.
 fn pulled(plan: &Plan) -> Vec<Pull> {
+    static MADE: Mutex<BTreeMap<String, Arc<OnceLock<Vec<Pull>>>>> = Mutex::new(BTreeMap::new());
+    let made = Arc::clone(MADE.lock().unwrap().entry(plan.name.clone()).or_default());
+    made.get_or_init(|| each_pull(plan)).clone()
+}
+
+/// The states after a pull during the sync itself, and those where another program wrote to the stick since.
+fn each_pull(plan: &Plan) -> Vec<Pull> {
     let state = before(plan);
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
