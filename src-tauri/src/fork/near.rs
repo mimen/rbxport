@@ -38,6 +38,9 @@ const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
 /// Before a question that failed is asked again, and before a player hears that it is refused.
 const REFUSAL: Duration = Duration::from_millis(300);
+/// Pieces in one answer that has to come from the host. WebKit ends a jump in a WAV after about 450 KB, and in
+/// an MP3 once an answer is complete. What is on its way when a player goes elsewhere is no more than this.
+const ANSWER_PIECES: u64 = 8;
 pub const REVISION: &str = "x-rbxport-revision";
 
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
@@ -62,6 +65,11 @@ struct Song {
 }
 
 impl Song {
+    /// Where a question for all up to piece `last` ends: nowhere, if that is the song's own.
+    fn until(&self, last: u64) -> Option<u64> {
+        (last < self.size.saturating_sub(1) / PIECE).then(|| (last + 1) * PIECE - 1)
+    }
+
     fn piece(&self, index: u64) -> Option<Bytes> {
         if !*self.held.lock().get(usize::try_from(index).ok()?)? {
             return self.unwritten.lock().iter().find(|(at, _)| *at == index).map(|(_, bytes)| bytes.clone());
@@ -330,6 +338,22 @@ impl Near {
         Some((text(REVISION).unwrap_or_default(), from, response.bytes().await.ok()?))
     }
 
+    /// Piece `index`, which a player asks for with all up to `last`. One question
+    /// brings them, and what is still to come of its answer is returned. The
+    /// host says in that answer whether this is still the song. Until then
+    /// nothing is taken that another download brings, which may be of the old one.
+    async fn reach(&self, song: &Arc<Song>, track: &str, token: &str, index: u64, last: u64) -> Result<(Bytes, Coming), Lost> {
+        let (_, mut response) = self.ask(track, token, Some(song), index * PIECE, song.until(last), true).await?;
+        let mut pieces = Pieces { song: Arc::clone(song), index, waiting: Vec::new() };
+        loop {
+            if let Some(piece) = song.piece(index) {
+                return Ok((piece, Coming { response, pieces }));
+            }
+            let Ok(Ok(Some(chunk))) = tokio::time::timeout(ANSWER, response.chunk()).await else { return Err(Lost::Gone) };
+            pieces.take(&chunk);
+        }
+    }
+
     /// Fetches pieces `first..=last` unless they are held.
     async fn hold(&self, key: &str, track: &str, token: &str, first: u64, last: u64, awaited: bool) -> Result<Arc<Song>, Lost> {
         let known = self.known(key);
@@ -356,6 +380,12 @@ impl Near {
         Self::evict(&mut self.songs.lock());
         Ok(song)
     }
+}
+
+/// The rest of an answer, and the piece it is at.
+struct Coming {
+    response: reqwest::Response,
+    pieces: Pieces,
 }
 
 /// Bytes arriving from the start of a piece, kept as pieces fill.
@@ -434,30 +464,29 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
         let Some((from, to)) = (if whole { song.size.checked_sub(1).map(|to| (0, to)) } else { range(request.headers(), song.size) }) else {
             return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", song.size))]).into_response();
         };
-        let mut to = to;
         // The first piece decides whether this is still the song that was warmed.
+        let held = song.piece(from / PIECE);
+        // An answer that asks nothing of the host ends where what is held ends, and the player asks for what
+        // it needs next. On an answer that stops coming it would first wait 50 ms.
+        // One that has to come from the host is half a megabyte long.
+        let gap = (from / PIECE..=to / PIECE).find(|index| !song.has(*index));
+        let to = match gap {
+            Some(gap) if !whole && held.is_some() => gap * PIECE - 1,
+            Some(gap) if !whole => to.min((gap + ANSWER_PIECES) * PIECE - 1),
+            _ => to,
+        };
         let mut failures = 0;
-        let first = match song.piece(from / PIECE) {
-            Some(piece) => {
-                // The answer ends where what is held ends, and the player asks for what it needs next. On an
-                // answer that stops coming it would first wait 50 ms.
-                if let Some(gap) = (from / PIECE..=to / PIECE).find(|index| !song.has(*index)).filter(|_| !whole) {
-                    to = gap * PIECE - 1;
-                }
-                piece
-            }
+        let (first, coming) = match held {
+            Some(piece) => (piece, None),
             None => match loop {
-                match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
+                match near.reach(&song, &track, &token, from / PIECE, to / PIECE).await {
                     // Outlasts a line that breaks for a moment, as `play` does.
                     Err(Lost::Gone) if failures < 3 => failures += 1,
                     came => break came,
                 }
                 tokio::time::sleep(REFUSAL).await;
             } {
-                Ok(song) => match song.piece(from / PIECE) {
-                    Some(piece) => piece,
-                    None => return unreachable(),
-                },
+                Ok((piece, coming)) => (piece, Some(coming)),
                 Err(Lost::Replaced) => {
                     near.forget(&key);
                     continue;
@@ -470,7 +499,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
             return StatusCode::GONE.into_response();
         }
         let (send, receive) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, send));
+        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, coming, send));
         let body = Body::from_stream(futures_util::stream::unfold(receive, |mut receive| async move { receive.recv().await.map(|item| (item, receive)) }));
         let mut response = Response::new(body);
         *response.status_mut() = if whole { StatusCode::OK } else { StatusCode::PARTIAL_CONTENT };
@@ -494,7 +523,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
 /// it. It goes no faster than the player takes it, so nothing is fetched that
 /// nobody plays.
 #[allow(clippy::too_many_arguments)]
-async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Bytes, send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Bytes, coming: Option<Coming>, send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
     let cut = |index: u64, piece: &Bytes| {
         let start = index * PIECE;
         let a = usize::try_from(from.saturating_sub(start)).unwrap_or(0).min(piece.len());
@@ -503,8 +532,10 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
     };
     let (mut index, last) = (from / PIECE, to / PIECE);
     let mut piece = Some(first);
-    let mut coming: Option<reqwest::Response> = None;
-    let mut pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };
+    let (mut coming, mut pieces) = match coming {
+        Some(Coming { response, pieces }) => (Some(response), pieces),
+        None => (None, Pieces { song: Arc::clone(&song), index, waiting: Vec::new() }),
+    };
     let mut failures = 0;
     near.check(&song, &track, &token, &key);
     while index <= last {
@@ -524,7 +555,7 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
             continue;
         }
         if coming.is_none() || pieces.index > index {
-            match near.ask(&track, &token, Some(&song), index * PIECE, None, true).await {
+            match near.ask(&track, &token, Some(&song), index * PIECE, song.until(last), true).await {
                 Ok((_, response)) => {
                     coming = Some(response);
                     pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };
@@ -871,8 +902,10 @@ mod tests {
         let response = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).header("range", "bytes=0-999999").send().await.unwrap();
         assert_eq!((response.status(), response.headers()["content-range"].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, "bytes 0-65535/1000000"));
         assert_eq!(response.bytes().await.unwrap(), bytes[..65_536]);
-        // From there on it goes in one answer.
-        assert_eq!(read(&base, Some("bytes=65536-999999")).await.1, bytes[65_536..]);
+        // Going on from there, as a player does, it reads whole.
+        let mut got = bytes[..65_536].to_vec();
+        while got.len() < bytes.len() { got.extend(read(&base, Some(&format!("bytes={}-999999", got.len()))).await.1) }
+        assert_eq!(got, bytes);
         assert_eq!(read(&base, Some("bytes=0-999999")).await.1, bytes);
     }
 
@@ -906,8 +939,9 @@ mod tests {
             let range = request.headers()["range"].to_str().unwrap()["bytes=".len()..].to_owned();
             let n = { let mut log = log.lock(); log.push(range.clone()); log.len() - 1 };
             async move {
-                tokio::time::sleep(how.1(n, &range)).await;
+                // As the host does: which recording it is, it says when it is asked.
                 let revision = how.0(n);
+                tokio::time::sleep(how.1(n, &range)).await;
                 if super::super::server::query_value(request.uri(), "rev").is_some_and(|rev| rev != revision) {
                     return StatusCode::PRECONDITION_FAILED.into_response();
                 }
@@ -979,6 +1013,90 @@ mod tests {
         for _ in 0..5 { let _ = near.ask("7", "t", None, 0, Some(0), true).await; }
         // One may be late on a busy Mac.
         assert!(asked.lock().len() <= before + 6, "{} for 5", asked.lock().len() - before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jump_takes_one_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(20)).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        asked.lock().clear();
+        // The answer is half a megabyte long, and the player asks for more.
+        assert_eq!(read(&base, Some("bytes=300000-999999")).await.1, bytes[300_000..786_432]);
+        // A busy Mac may be late to answer, and is asked the same again.
+        let mut asked: Vec<_> = asked.lock().iter().filter(|range| *range != "0-0").cloned().collect();
+        asked.dedup();
+        assert_eq!(asked, ["262144-786431"], "from the piece it falls in");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_song_replaced_after_a_jump_is_not_gone_on_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((song, old), (_, new)) = (wav(dir.path(), "one", 1), wav(dir.path(), "two", 2));
+        let replaced = Arc::new(AtomicBool::new(false));
+        let now = Arc::clone(&replaced);
+        let (target, _) = moody(song, move |_| if now.load(Ordering::Relaxed) { "two" } else { "one" }, |_, _| Duration::ZERO).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, old[..2]);
+        assert_eq!(read(&base, Some("bytes=65536-999999")).await.1, old[65_536..589_824]);
+        replaced.store(true, Ordering::Relaxed);
+        assert_eq!(read(&base, Some("bytes=589824-589833")).await.1, new[589_824..589_834]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_of_the_old_song_answers_no_question_about_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((song, old), (_, new)) = (wav(dir.path(), "one", 1), wav(dir.path(), "two", 2));
+        let replaced = Arc::new(AtomicBool::new(false));
+        let now = Arc::clone(&replaced);
+        // The play's own download brings its part after 300 ms, and the question asked meanwhile takes 600.
+        let takes = |_: usize, range: &str| Duration::from_millis(match range.split_once('-').unwrap().0 { "65536" | "131072" => 300, "393216" => 600, _ => 0 });
+        let (target, asked) = moody(song, move |_| if now.load(Ordering::Relaxed) { "two" } else { "one" }, takes).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, old[..2]);
+        let play = tokio::spawn({ let base = base.clone(); async move { reqwest::Client::new().get(format!("{base}/audio/7?token=t")).header("range", "bytes=65536-999999").send().await.unwrap().bytes().await } });
+        // Under way, with piece 6 in it.
+        let has_it = |range: &String| { let (from, to) = range.split_once('-').unwrap(); (1..=393_216).contains(&from.parse::<u64>().unwrap_or(0)) && (to.is_empty() || to.parse::<u64>().unwrap() > 393_216) };
+        while !asked.lock().iter().any(has_it) { tokio::time::sleep(Duration::from_millis(5)).await }
+        replaced.store(true, Ordering::Relaxed);
+        assert_eq!(read(&base, Some("bytes=400000-400009")).await.1, new[400_000..400_010]);
+        let _ = play.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_that_jump_about_get_the_songs_own_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Arc<Vec<u8>> = Arc::new((0..3_000_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect());
+        std::fs::write(dir.path().join("a.one"), &*bytes).unwrap();
+        let (target, _) = moody(dir.path().join("a"), |_| "one", |n, _| Duration::from_millis(n as u64 * 37 % 60)).await;
+        let base = near(&target).await;
+        let players = (1..=4_u64).map(|player| {
+            let (base, bytes) = (base.clone(), Arc::clone(&bytes));
+            tokio::spawn(async move {
+                let (client, mut seed) = (reqwest::Client::new(), player);
+                let mut below = |most: usize| { seed = seed * 48_271 % 2_147_483_647; seed as usize % most };
+                // All four play the same songs at about the same time.
+                for track in 0..25 {
+                    let mut at = below(bytes.len());
+                    for _ in 0..=below(5) {
+                        let part = async {
+                            let mut response = client.get(format!("{base}/audio/{track}?token=t")).header("range", format!("bytes={at}-")).send().await.unwrap();
+                            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                            // Now and then a player leaves in the middle of an answer.
+                            if below(4) == 0 { let _ = response.chunk().await; return None }
+                            Some(response.bytes().await.unwrap())
+                        };
+                        let Some(got) = tokio::time::timeout(Duration::from_secs(5), part).await.expect("an answer in five seconds") else { break };
+                        assert!(!got.is_empty() && got == bytes[at..at + got.len()], "track {track} from {at}, {} bytes", got.len());
+                        at += got.len();
+                        if at == bytes.len() { break }
+                    }
+                }
+            })
+        });
+        for player in players.collect::<Vec<_>>() { player.await.unwrap() }
     }
 
     #[tokio::test(flavor = "multi_thread")]
