@@ -194,16 +194,20 @@ impl Host {
         let cancelled = || cancel.load(Ordering::Relaxed);
         let body = serde_json::to_vec(body).map_err(|e| failed(AppError::internal(e.to_string())))?;
         tauri::async_runtime::block_on(async {
-            let mut answered = Instant::now();
+            let answered = std::cell::Cell::new(Instant::now());
             // An app that has just started answers before it has a library.
             let mut loading: Option<Instant> = None;
             loop {
                 let asked = self.request(reqwest::Method::POST, path).map_err(failed)?
                     .header("content-type", "application/json").body(body.clone());
                 let whole = async {
-                    let response = asked.send().await?;
-                    let status = response.status();
-                    Ok::<_, reqwest::Error>((status, response.bytes().await?))
+                    let mut response = asked.send().await?;
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response.chunk().await? {
+                        bytes.extend_from_slice(&chunk);
+                        answered.set(Instant::now());
+                    }
+                    Ok::<_, reqwest::Error>((response.status(), bytes))
                 };
                 tokio::pin!(whole);
                 let outcome = loop {
@@ -211,9 +215,9 @@ impl Host {
                         done = &mut whole => break Some(done),
                         () = tokio::time::sleep(Duration::from_millis(100)) => if cancelled() { return Err(Stop::Cancelled) },
                     }
-                    if answered.elapsed() > self.waits.silent {
+                    if answered.get().elapsed() > self.waits.silent {
                         // A big library may take this long to choose from. A sleeping Mac does not say so.
-                        if unless_cancelled(&cancelled, self.alive()).await? { answered = Instant::now() } else { break None }
+                        if unless_cancelled(&cancelled, self.alive()).await? { answered.set(Instant::now()) } else { break None }
                     }
                 };
                 match outcome {
@@ -225,9 +229,9 @@ impl Host {
                         if status != StatusCode::SERVICE_UNAVAILABLE || since.elapsed() >= patience {
                             return Err(failed(refusal(&serde_json::from_slice(&bytes).unwrap_or(Value::Null), &self.name)));
                         }
-                        answered = Instant::now();
+                        answered.set(Instant::now());
                     }
-                    Some(Err(_)) | None if answered.elapsed() > patience => return Err(failed(self.gone())),
+                    Some(Err(_)) | None if answered.get().elapsed() > patience => return Err(failed(self.gone())),
                     Some(Err(_)) | None => {}
                 }
                 unless_cancelled(&cancelled, tokio::time::sleep(Duration::from_secs(1))).await?;
@@ -1129,6 +1133,23 @@ mod tests {
         let stop = register(&files, &AtomicBool::new(true), |path| dir.path().join(path.strip_prefix("/host").unwrap()), HostFile::revision);
         let made = std::fs::read_dir(dir.path()).unwrap().count();
         assert!(matches!(stop, Err(Stop::Cancelled)) && made < 10, "{made} files prepared after Cancel");
+    }
+
+    #[test]
+    fn a_long_answer_that_is_still_coming_is_not_a_silent_host() {
+        let host = fake(|head, socket, _| {
+            // The line is full of the answer, and nothing else gets through.
+            if head.starts_with("GET /version") { return std::thread::sleep(Duration::from_secs(20)) }
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 30\r\nconnection: close\r\n\r\n");
+            for n in 0..30 {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = socket.write_all(if n == 29 { b"7" } else { b" " });
+            }
+        });
+        let mut host = session(&host.base).host.clone();
+        host.waits = quick();
+        let came = ends(Duration::from_secs(15), move || host.post::<u32>("/x", &(), &AtomicBool::new(false))).expect("it hangs");
+        assert!(matches!(came, Ok(7)), "{:?}", came.map_err(|stop| stop.into_error().message));
     }
 
     #[test]
