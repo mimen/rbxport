@@ -1027,16 +1027,27 @@ fn the_sticks_of_every_plan_are_written_for_another_version() {
 fn every_stick_an_older_version_had_is_recovered() {
     for plan in plans() {
         let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(way_back(&plan, "left")).unwrap()).unwrap();
+        // The same sticks had the old version not had them.
+        let end = |pull: &Pull| {
+            let found = follow(pull, &plan, false, false, &Mutex::new(HashSet::new()));
+            let mut end = if found.wrong.is_empty() { "RECOVERS and syncs".to_owned() } else { found.wrong.join(" AND ") };
+            if let Some(lost) = &found.named { end += &format!(", names as lost: {lost}"); }
+            if let Some(room) = found.limit { end += &format!(", once refused for {room}"); }
+            end
+        };
+        let first: Vec<Pull> = serde_json::from_slice(&std::fs::read(way_back(&plan, "pulled")).unwrap()).unwrap();
+        let alone: BTreeMap<String, String> = first.iter().map(|pull| (pull.trail.clone(), end(pull))).collect();
+        let mut ends = BTreeMap::<&str, usize>::new();
+        for pull in first.iter().filter(|pull| pull.state.contains_key(Path::new(JOURNAL))) { *ends.entry(&alone[&pull.trail]).or_default() += 1; }
+        for (kind, count) in ends { eprintln!("WAYBACK {} | without the old version, in the switch | {count:4} x {kind}", plan.name); }
         let mut told: BTreeMap<String, (usize, String)> = BTreeMap::new();
         for pull in &pulls {
             let mut parts = pull.trail.splitn(3, " | ");
             let (group, said, trail) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
             let plays = if plays(&plan, |path| bytes_at(&pull.state, path)).is_ok() { "plays" } else { "does not play" };
-            let found = follow(&Pull { state: pull.state.clone(), trail: trail.to_owned(), told: Vec::new() }, &plan, false, false, &Mutex::new(HashSet::new()));
-            let mut end = if found.wrong.is_empty() { "RECOVERS and syncs".to_owned() } else { found.wrong.join(" AND ") };
-            if let Some(lost) = &found.named { end += &format!(", names as lost: {lost}"); }
-            if let Some(room) = found.limit { end += &format!(", once refused for {room}"); }
-            told.entry(format!("{group}, {plays}: {end}")).or_insert_with(|| (0, format!("{trail} | the old one had said: {said}"))).0 += 1;
+            let end = end(&Pull { state: pull.state.clone(), trail: trail.to_owned(), told: Vec::new() });
+            let same = if alone[trail] == end { String::new() } else { format!(" (without the old version: {})", alone[trail]) };
+            told.entry(format!("{group}, {plays}: {end}{same}")).or_insert_with(|| (0, format!("{trail} | the old one had said: {said}"))).0 += 1;
         }
         eprintln!("WAYBACK {} | read {} sticks", plan.name, pulls.len());
         for (kind, (count, first)) in told { eprintln!("WAYBACK {} | {count:4} x {kind} | first at {first}", plan.name); }
