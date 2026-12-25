@@ -3,6 +3,8 @@
 //! Shared types and durable filesystem publication; no network or Tauri.
 
 pub mod durable;
+#[cfg(target_os = "macos")]
+pub mod fork_close; // fork: pulled sticks
 mod fork_fast; // fork: fast-write
 mod fork_keep; // fork: pulled sticks
 pub mod file_system;

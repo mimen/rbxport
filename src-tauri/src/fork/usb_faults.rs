@@ -1313,3 +1313,15 @@ async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
     println!("let go after {:?}", since.elapsed());
     assert!(!open(), "it reads on");
 }
+
+/// As the exporter's test of that name: the app is linked by itself, and must have `rbl_core::fork_close` too.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_folder_closes_without_a_panic_when_its_disk_is_gone() {
+    let closes = |code| {
+        let open = std::fs::read_dir(std::env::temp_dir()).unwrap();
+        rbl_core::fork_close::failing(code, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(open))).is_ok())
+    };
+    assert_eq!([5, 6, 19].map(closes), [true; 3], "EIO, ENXIO, ENODEV");
+    assert!(!closes(9), "EBADF stays a panic. If it is quiet, `std` does not close folders through ours at all");
+}
