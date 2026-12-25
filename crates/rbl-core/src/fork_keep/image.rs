@@ -216,6 +216,7 @@ fn publish(root: &Path) -> Publication {
 /// Recovery removed one name and then the other. On FAT32 the second stayed, for a place that was free: every sync was
 /// refused if it was a folder, and if it was a song, the next repair could cut down whatever had that place by then.
 #[test]
+#[ignore = "has macOS mount a damaged image, which may only happen when somebody asks for it. The pull model has the same sticks, in plain folders"]
 fn a_new_folder_and_a_new_song_under_two_names_harm_nothing_on_a_real_stick() {
     for fat in [true, false] {
         let image = Image::new(fat);
