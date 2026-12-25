@@ -520,6 +520,8 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
             }
             for path in last.keys().filter(|path| path.components().count() == 1 && ours(path)) {
                 let name = path.to_string_lossy();
+                // What a repair makes of a stage that was just being made: a name, and nothing else. Upstream leaves it too.
+                if name.starts_with(".rbxport-staging-") && matches!(&last[path], Thing::File { bytes, .. } if bytes.is_empty()) { continue; }
                 if !is_unnamed_folder(path.as_os_str()) && !name.starts_with(".rbxport-damaged-") && !name.starts_with(".rbxport-write") && !last.iter().any(|(at, thing)| at.starts_with(path) && matches!(thing, Thing::Scrap(_))) {
                     found.wrong.push(format!("the next sync leaves {name}"));
                 }
@@ -595,7 +597,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
         }
         // Another program makes a folder that is still to come.
         let appeared = Path::new("Contents/N");
-        if plan.fat && plan.new.keys().any(|path| path.starts_with(appeared)) && state.contains_key(Path::new("Contents")) && !state.contains_key(appeared) {
+        if plan.fat && plan.new.keys().any(|path| path.starts_with(appeared)) && state.get(Path::new("Contents")).is_some_and(Thing::is_folder) && !state.contains_key(appeared) {
             let mut state = state.clone();
             state.insert(appeared.to_owned(), Thing::Folder);
             state.insert(guest(appeared), Thing::File { bytes: Arc::new(b"guest".to_vec()), time: LATE });
@@ -879,6 +881,35 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         assert!(tried > 0, "{}: no such pull", plan.name);
         assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
     }
+}
+
+/// Every folder that recovery makes can be there without its list when that is pulled, and a repair then puts a file
+/// without bytes in its place. All pulls of the sync are followed, and of those of the recovery the ones with such a folder.
+#[test]
+fn a_file_that_a_repair_puts_in_place_of_a_folder_stops_no_recovery() {
+    let plans: Vec<Plan> = plans().into_iter().filter(|plan| plan.fat).collect();
+    let wrong = Mutex::new(BTreeMap::<String, Vec<String>>::new());
+    std::thread::scope(|scope| for plan in &plans {
+        let wrong = &wrong;
+        scope.spawn(move || {
+            let (synced, mut seen, mut made) = (Mutex::new(HashSet::new()), HashSet::new(), BTreeSet::new());
+            for pull in pulled(plan).iter().filter(|pull| !pull.trail.contains("times") && (!pull.trail.contains(", then ") || pull.trail.ends_with(", then both libraries rewritten"))) {
+                let first = follow(pull, plan, false, true, &synced);
+                for (state, at) in first.next.into_iter().filter(|(state, _)| state.values().any(|thing| *thing == Thing::Hollow)) {
+                    made.extend(state.iter().filter(|(_, thing)| **thing == Thing::Hollow).map(|(path, _)| path.clone()));
+                    for (state, how) in mounted(&state) {
+                        if !seen.insert(mark(&state)) { continue; }
+                        let trail = format!("{} > {at}{how}", pull.trail);
+                        for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), plan, false, false, &synced).wrong { wrong.lock().unwrap().entry(format!("{}: {why}", plan.name)).or_default().push(trail.clone()); }
+                    }
+                }
+            }
+            eprintln!("{}: {} sticks, each repaired with a file for one or more of {made:?}", plan.name, seen.len());
+            assert!(!seen.is_empty(), "{}", plan.name);
+        });
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(wrong.is_empty(), "{:#?}", wrong.iter().map(|(why, trails)| (trails.len(), why, trails.iter().min_by_key(|trail| trail.len()))).collect::<Vec<_>>());
 }
 
 /// On FAT a new folder has two names on its way to the stage and on its way back, and one made on the stick has two when
