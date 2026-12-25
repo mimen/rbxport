@@ -138,6 +138,36 @@ fn a_lost_song_whose_file_is_away_is_named_in_the_report() {
     assert!(media(&stick) == media(&case.at("twin")), "and it comes back with its file");
 }
 
+/// A journal of an older version doesn't say what it replaces. When a pull took a cover's previous file and its image, the one
+/// in its place may be either, and so may none of them be there: the sync writes what the library has.
+#[test]
+fn a_cover_that_an_older_journal_lost_is_written_by_the_same_sync() {
+    let case = Case::new();
+    let twin = media(&case.at("twin"));
+    let steps = changes(&case.at("done"));
+    let covers: Vec<usize> = (0..steps.len()).filter(|at| steps[*at].path.contains("/Artwork/") && case.at("done").join(JOURNAL).join(".previous").join(&steps[*at].path).exists()).collect();
+    assert!(covers.len() > 1, "{steps:?}");
+    for at in covers { for done in [at + 1, steps.len()] { for there in ["old", "new", "none"] { for tried in [false, true] {
+        let said = format!("{} lost after change {done}, {there} in its place, tried by the older version: {tried}", steps[at].path);
+        let stick = case.at(&said.replace('/', " "));
+        copy_tree(&case.at("done"), &stick);
+        pull_back(&stick, done, false);
+        let journal = stick.join(JOURNAL);
+        let mut record: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&std::fs::read(journal.join("publication.json")).unwrap()).unwrap();
+        for entry in &mut record { entry.retain(|field, _| ["path", "present", "had_target", "exact"].contains(&field.as_str())); }
+        let time = journal.join("publication.json").metadata().unwrap().modified().unwrap();
+        std::fs::write(journal.join("publication.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(journal.join("publication.json")).unwrap().set_modified(time).unwrap();
+        let (target, previous) = (stick.join(&steps[at].path), journal.join(".previous").join(&steps[at].path));
+        match there { "old" => std::fs::rename(&previous, &target).unwrap(), "new" => std::fs::remove_file(&previous).unwrap(), _ => { std::fs::remove_file(&previous).unwrap(); std::fs::remove_file(&target).unwrap(); } }
+        if tried { std::fs::write(journal.join(".incomplete"), &steps[at].path).unwrap(); }
+        let report = sync(&stick, &case.after, &mut |_| {}).unwrap_or_else(|error| panic!("{said}: {error}"));
+        assert!(report.verified && media(&stick) == twin, "{said}: not the twin");
+        plays(&stick, &case.after);
+        std::fs::remove_dir_all(&stick).unwrap();
+    } } } }
+}
+
 const LIBRARIES: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
 
 /// Rekordbox changes a library half a minute after the sync: play counts in the one, the count of changes in the other.
