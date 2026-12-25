@@ -507,6 +507,8 @@ fn kept_for_a_changed_library(converted: bool, pulled: &dyn Fn(&Path), back: &dy
                 if set == "new" {
                     let more: Vec<_> = media(&stick).into_keys().filter(|path| !twin.contains_key(path)).collect();
                     eprintln!("{said}: left over {more:?}");
+                    // Its file under the new name is ours already, so it is not written beside it.
+                    assert!(!more.iter().any(|path| path.to_lowercase().starts_with("contents/zoe/")), "{said}: the renamed song is there twice, {more:?}");
                     most = most.max(more.len());
                 }
             }
