@@ -301,6 +301,24 @@ pub fn add_raw_cue(location: &LibraryLocation, index: usize, in_msec: i64) -> Re
     mark_changed(&conn, index)
 }
 
+/// Try only: gives each of the first `songs` tracks these cues, (kind, millisecond), in one go.
+pub fn add_raw_cues(location: &LibraryLocation, songs: usize, cues: &[(i64, i64)]) -> Result<()> {
+    let conn = open_fixture(location)?;
+    conn.execute_batch("BEGIN")?;
+    for index in 0..songs {
+        for (n, (kind, in_msec)) in cues.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO djmdCue (ID, ContentID, InMsec, OutMsec, Kind, Color, ColorTableIndex, ActiveLoop, Comment, BeatLoopSize, rb_local_deleted, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, -1, ?4, -1, 0, 0, '', 0, 0, '2026-01-01 00:00:00.000 +00:00', '2026-01-01 00:00:00.000 +00:00')",
+                params![format!("raw-cue-{index}-{n}"), track_id(index), in_msec, kind],
+            )?;
+        }
+        mark_changed(&conn, index)?;
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok(())
+}
+
 /// Points a fixture track's `AnalysisDataPath` at a file under the share
 /// root, as rekordbox does (`/PIONEER/USBANLZ/…/ANLZ0000.DAT`); the caller
 /// puts the analysis files there.

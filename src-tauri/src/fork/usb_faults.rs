@@ -1333,14 +1333,10 @@ async fn how_long_a_host_takes_to_answer() {
         std::fs::write(analysis.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV3", 1, &noise(54_000, i)).waveform_scroll(b"PWV5", 2, &noise(108_000, i)).waveform_scroll(b"PWV4", 6, &noise(7_200, i)).finish()).unwrap();
         std::fs::write(analysis.with_extension("2EX"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV7", 3, &noise(162_000, i)).waveform_scroll(b"PWV6", 3, &noise(3_600, i)).finish()).unwrap();
     }
+    let cues: Vec<_> = [1, 2, 3, 5, 6, 7, 8, 9, 0, 0, 0, 0].into_iter().zip((0..).map(|n| 1_000 + 29_000 * n)).collect();
+    fixture::add_raw_cues(&made.0, n, &cues).unwrap();
     let mut world = World::serving(dir, made, |_, _| None).await;
     load(&world.state, &world.location);
-    world.state.write(|library| {
-        for i in 0..n {
-            for (at, kind) in [1, 2, 3, 5, 6, 7, 8, 9, 0, 0, 0, 0].into_iter().enumerate() { library.add_cue(&fixture::track_id(i), kind, 1_000 + 29_000 * at as u32)?; }
-        }
-        Ok(())
-    }).unwrap();
     world.host.waits.patience = Duration::from_secs(600);
     let (app, host, stick) = (world.client.handle().clone(), world.host.clone(), at.join("stick"));
     std::fs::create_dir_all(&stick).unwrap();
