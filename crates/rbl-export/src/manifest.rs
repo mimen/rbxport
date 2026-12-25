@@ -163,7 +163,7 @@ impl Manifest {
     /// Every failure — absent, truncated, from another version — reads as "no
     /// record", because the only cost of that is copying more than we had to.
     pub fn load(destination: &Path) -> Option<Self> {
-        let bytes = std::fs::read(Self::path(destination)).ok()?;
+        let bytes = crate::fork_record::bytes(destination)?; // fork: fast-write
         let mut manifest: Self = serde_json::from_slice(&bytes).ok()?;
         if manifest.version == 1 || manifest.tracks.iter().any(|t| !t.in_place && t.preserved != Some(true) && t.copy_stamp.is_none())
             || manifest.generation.as_ref().is_some_and(|g| !crate::incremental::manifest_structure(&manifest).is_ok_and(|hash| hash == g.structure)) {

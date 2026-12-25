@@ -21,6 +21,7 @@ pub mod flac_seek;
 mod fork_away; // fork: upstream fix
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
+mod fork_record; // fork: fast-write
 mod fork_recover; // fork: pulled sticks
 mod fork_same; // fork: fast-write
 pub use fork_recover::before_sync; // fork: pulled sticks
@@ -2982,8 +2983,8 @@ fn export_cancellable_inner(
     let structure = incremental::manifest_structure(&manifest)?;
     if let Some(g) = &mut manifest.generation { g.structure = structure; }
     // fork: fast-write. Staged directly; Publication::commit flushes the stage.
-    serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)
-        .and_then(|bytes| publication.stage_record(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes))
+    let record = serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)
+        .and_then(|bytes| publication.stage_record(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes).map(|()| bytes))
         .map_err(context("Could not write the rbxport manifest".to_owned()))?;
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
     let mut files = staged_files(publication.stage(), &named)?;
@@ -3130,7 +3131,7 @@ fn export_cancellable_inner(
         publication.check_root()?;
         incremental::recheck();
         save_phase("published_verify", || -> Result<()> {
-            let check = verification::verify_databases(destination)?;
+            let check = fork_record::holding(destination, record, || verification::verify_databases(destination))?; // fork: fast-write
             if !check.is_ok() || check.tracks != report.tracks {
                 return Err(ExportError::Conflict(format!("Published generation did not verify: {}", verification_failure(&check))));
             }
