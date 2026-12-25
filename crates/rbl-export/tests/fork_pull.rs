@@ -257,14 +257,87 @@ fn check(image: &Path, repair: bool) -> (Option<i32>, String) {
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The FAT32 stick in a sparse image's file, read as it is: nothing attaches it.
+struct Raw { file: std::fs::File, bands: BTreeMap<u64, u64>, band: u64, first: u64, block: u64, table: Vec<u8> }
+
+impl Raw {
+    fn of(image: &Path) -> Self {
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::File::open(image).unwrap();
+        let mut head = vec![0; 4096];
+        file.read_exact_at(&mut head, 0).unwrap();
+        assert_eq!(&head[..4], b"sprs");
+        let big = |at: usize| u64::from(u32::from_be_bytes(head[at..at + 4].try_into().unwrap()));
+        let band = big(8) * 512;
+        let bands = (0..1008).filter(|k| big(64 + 4 * k) != 0).map(|k| (big(64 + 4 * k) - 1, 4096 + k as u64 * band)).collect();
+        let mut raw = Self { file, bands, band, first: 0, block: 0, table: Vec::new() };
+        let start = u64::from(u32::from_le_bytes(raw.at(454, 4).try_into().unwrap())) * 512;
+        let boot = raw.at(start, 64);
+        let two = |at: usize| u64::from(u16::from_le_bytes([boot[at], boot[at + 1]]));
+        let table = u64::from(u32::from_le_bytes(boot[36..40].try_into().unwrap())) * 512;
+        raw.block = u64::from(boot[13]) * 512;
+        raw.first = start + two(14) * 512 + u64::from(boot[16]) * table - 2 * raw.block;
+        raw.table = raw.at(start + two(14) * 512, table);
+        raw
+    }
+
+    fn at(&self, from: u64, count: u64) -> Vec<u8> {
+        use std::os::unix::fs::FileExt as _;
+        let mut bytes = vec![0; usize::try_from(count).unwrap()];
+        for (k, byte) in bytes.chunks_mut(512).enumerate() {
+            let at = from + 512 * k as u64;
+            // A band the image doesn't have reads as zeros, and so does its last one where the file ends early.
+            if let Some(band) = self.bands.get(&(at / self.band)) { let _ = self.file.read_at(byte, band + at % self.band); }
+        }
+        bytes
+    }
+
+    /// The name and place of each folder in the one at `place`. None here is longer than a block.
+    fn folders(&self, place: u32) -> Vec<(String, u32)> {
+        let (mut found, mut long) = (Vec::new(), String::new());
+        for entry in self.at(self.first + u64::from(place) * self.block, self.block).chunks(32).take_while(|entry| entry[0] != 0) {
+            let part = |from: usize, to: usize| entry[from..to].chunks(2).map(|two| u16::from_le_bytes([two[0], two[1]])).take_while(|unit| *unit != 0 && *unit != 0xffff).collect::<Vec<_>>();
+            if entry[0] == 0xe5 { long.clear(); continue; }
+            if entry[11] == 0x0f { long = String::from_utf16_lossy(&[part(1, 11), part(14, 26), part(28, 32)].concat()) + &long; continue; }
+            let name = if long.is_empty() { String::from_utf8_lossy(&entry[..11]).trim().to_owned() } else { std::mem::take(&mut long) };
+            if entry[11] & 0x10 != 0 && !name.starts_with('.') || name.starts_with(".rbxport-") && entry[11] & 0x10 != 0 {
+                found.push((name, u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16 | u32::from(u16::from_le_bytes([entry[26], entry[27]]))));
+            }
+        }
+        found
+    }
+
+    /// How far the folder at `place` was made: its name is there.
+    fn made(&self, place: u32) -> &'static str {
+        let at = place as usize * 4;
+        if self.table[at..at + 4] == [0; 4] { "without a place" } else if self.at(self.first + u64::from(place) * self.block, 512)[..2] == *b". " { "whole" } else { "without its list" }
+    }
+
+    /// What this moment caught: the folder that waits for its name, if one does, and whether the stage has a folder that is not whole.
+    fn kind(&self) -> String {
+        let root = self.folders(2);
+        let within = |of: &[(String, u32)], name: &str| of.iter().find(|(is, _)| is == name).map_or_else(Vec::new, |(_, place)| self.folders(*place));
+        let library = [root.clone(), within(&root, "Contents"), within(&root, "PIONEER"), within(&within(&root, "PIONEER"), "USBANLZ")];
+        let (mut staged, mut left) = (Vec::new(), root.iter().filter(|(name, _)| name.starts_with(".rbxport-staging-")).map(|(_, place)| *place).collect::<Vec<_>>());
+        while let Some(place) = left.pop() {
+            staged.push(place);
+            if self.made(place) == "whole" { left.extend(self.folders(place).into_iter().map(|(_, place)| place)); }
+        }
+        let waits: Vec<String> = library.iter().flatten().filter(|(name, _)| name.starts_with(".rbxport-new-")).map(|(_, place)| format!("one waits, {}{}", self.made(*place), if staged.contains(place) { ", and is in the stage too" } else { "" })).collect();
+        let half: BTreeSet<&str> = staged.iter().map(|place| self.made(*place)).filter(|made| *made != "whole").collect();
+        format!("{}{}", if waits.is_empty() { "none waits".to_owned() } else { waits.join(" and ") }, half.iter().map(|made| format!(", one in the stage is {made}")).collect::<String>())
+    }
+}
+
 /// On FAT a sync makes each new folder in the folder it is for, before it copies the first song (`fork_keep/beside.rs`).
 /// That is the one time it writes to the library's folders ahead of the switch-over. A stick pulled then has the old
 /// set, the next sync goes through, and a Mac that repairs it before or after that loses no song.
 ///
-/// `FOLDER_PULLS` sets how many of these moments are read (12).
+/// The moments are sorted by what each caught, as [`Raw`] reads it. `FOLDER_PULLS` sets how many of each kind are read
+/// (12). Then all are read that caught a folder which is not whole: those are few.
 #[test]
 fn a_stick_pulled_while_new_folders_are_made_still_plays() {
-    let pulls = std::env::var("FOLDER_PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+    let asked: Option<usize> = std::env::var("FOLDER_PULLS").ok().and_then(|n| n.parse().ok());
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("stick.sparseimage");
     assert!(hdiutil(&["create", "-quiet", "-size", "4g", "-type", "SPARSE", "-layout", "MBRSPUD", "-fs", "MS-DOS FAT32", "-volname", "PULL", "-fsargs", "-F 32 -c 64", "-o", image.to_str().unwrap()]));
@@ -305,14 +378,22 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
     drop(stick);
     let (code, said) = check(&image, false);
     assert_eq!(code, Some(0), "after a sync and a clean eject: {said}");
-    let (count, chosen) = (moments.len(), spread(&moments, pulls));
-    for moment in moments.iter().filter(|moment| !chosen.contains(moment)) { std::fs::remove_file(moment).unwrap(); }
-    let work = Mutex::new(chosen.into_iter().enumerate().flat_map(|(k, moment)| [(k, moment.clone(), false), (k, moment, true)]).collect::<Vec<_>>());
+    let count = moments.len();
+    let mut kinds = BTreeMap::<String, Vec<PathBuf>>::new();
+    for moment in moments { kinds.entry(Raw::of(&moment).kind()).or_default().push(moment); }
+    let mut chosen = Vec::new();
+    for (kind, moments) in &kinds {
+        let these = spread(moments, if asked.is_some() && kind.contains("without") { moments.len() } else { asked.unwrap_or(12) });
+        eprintln!("{} moments, {} read: {kind}", moments.len(), these.len());
+        for moment in moments.iter().filter(|moment| !these.contains(moment)) { std::fs::remove_file(moment).unwrap(); }
+        chosen.extend(these.into_iter().map(|moment| (kind.clone(), moment)));
+    }
+    let work = Mutex::new(chosen.into_iter().enumerate().flat_map(|(k, (kind, moment))| [(k, kind.clone(), moment.clone(), false), (k, kind, moment, true)]).collect::<Vec<_>>());
     let seen = Mutex::new(BTreeMap::<String, usize>::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| loop {
-                let Some((k, moment, repaired)) = work.lock().unwrap().pop() else { return };
+                let Some((k, kind, moment, repaired)) = work.lock().unwrap().pop() else { return };
                 let (at, own) = (dir.path().join(format!("at{k}-{repaired}")), dir.path().join(format!("own{k}-{repaired}.sparseimage")));
                 std::fs::copy(&moment, &own).unwrap();
                 let play = |pulled: &Mounted| as_a_player(&pulled.0, &generations);
@@ -332,16 +413,18 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
                     let after = left();
                     if after.contains(&false) { return Err("a folder without a name is left".into()); }
                     drop(pulled);
+                    let (clean, _) = check(&own, false);
                     let (code, said) = check(&own, true);
                     if code != Some(0) { return Err(format!("the repair afterwards ends with {code:?}: {said}")); }
                     let mended = Mounted::new(&own, at.clone()).ok_or("would not mount once repaired")?;
                     if play(&mended) != Ok(["new", "new"]) { return Err(format!("after the next sync and a repair: {:?}, {said}", play(&mended))); }
-                    Ok(format!("{} waited, {} of them scraps, {} still there", before.len(), before.iter().filter(|scrap| **scrap).count(), after.len()))
+                    let scraps = before.iter().filter(|scrap| **scrap).count();
+                    Ok(format!("fine, {} waited, {scraps} of them scraps, {} still there, then the Mac's check ends with {clean:?}", before.len(), after.len()))
                 })();
-                if let (Err(_), Some(folder)) = (&found, std::env::var_os("KEEP_BROKEN")) { std::fs::copy(&moment, PathBuf::from(folder).join(format!("folders-{k}.sparseimage"))).unwrap(); }
+                if let (Err(_), Some(folder)) = (&found, std::env::var_os("KEEP_BROKEN")) { std::fs::copy(&moment, PathBuf::from(folder).join(format!("folders-{k}-{repaired}.sparseimage"))).unwrap(); }
                 std::fs::remove_file(&own).unwrap();
                 let how = if repaired { "repaired first" } else { "as pulled" };
-                *seen.lock().unwrap().entry(format!("{how}: {}", found.unwrap_or_else(|why| format!("broken, {why}")))).or_default() += 1;
+                *seen.lock().unwrap().entry(format!("{kind}, {how}: {}", found.unwrap_or_else(|why| format!("broken, {why}")))).or_default() += 1;
             });
         }
     });
