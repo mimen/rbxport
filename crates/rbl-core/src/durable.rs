@@ -2,7 +2,7 @@
 //! rename and the containing directory flushed afterwards on Unix.
 use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
-pub use crate::fork_keep::{back_without, BackWithout}; // fork: pulled sticks
+pub use crate::fork_keep::{back_without, recovery_pending, BackWithout}; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1010,8 +1010,11 @@ impl Publication {
             }
         }
         for (to, from) in &moves { gone.extend(fork_keep::one_name(root, &notes, to, from)?.map(Path::to_owned)); } // fork: pulled sticks
-        if retire { Self::retire(root, journal)?; }
-        if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(BackWithout { lost: gone })) }
+        // fork: pulled sticks. What is lost for good is said, also when the stick is pulled before that.
+        if !retire { return Ok(()); }
+        fork_keep::before_saying(root, &gone)?;
+        Self::retire(root, journal)?;
+        fork_keep::say(root, gone)
     }
     /// An explicit device edit bound to an already selected existing volume.
     /// Unlike export startup, it must not recover or discard prior export state.
@@ -1286,6 +1289,7 @@ impl Publication {
             let _lock = lock_bound(root, bound)?;
             fork_keep::one_journal(root, &journal)?; // fork: pulled sticks
             if journal.try_exists()? { apply(&journal)?; }
+            if !journal.try_exists()? { fork_keep::say(root, Vec::new())?; } // fork: pulled sticks
         }
         Ok(())
     }

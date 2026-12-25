@@ -4421,7 +4421,7 @@ const PUBLICATION: &str = ".rbxport-publication";
 /// `rbl_core::durable::Publication::set_aside`), and its journal is set aside
 /// under `rbxport/recovered-<ms>/` in the library root, so the next export
 /// starts from the device as it is now.
-pub fn recovery_pending(destination: &Path) -> bool { destination.join(PUBLICATION).exists() }
+pub fn recovery_pending(destination: &Path) -> bool { rbl_core::durable::recovery_pending(destination, PUBLICATION) } // fork: pulled sticks
 
 /// Recovers `destination` by path alone, with no volume to check it against.
 ///
