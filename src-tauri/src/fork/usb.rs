@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -92,7 +93,7 @@ fn on_stick<T>(path: &Path, read: impl Fn(&Path) -> std::io::Result<T>) -> AppRe
             Ok(found) => return Ok(Some(found)),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
             Err(e) => match waits.next() {
-                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
                 None => {
                     return Err(AppError::new(ErrorKind::Internal, "A file on the USB could not be read, so RBXport stopped there. Sync again. If this comes back, format the USB, which erases everything on it, and sync again.")
                         .with_detail(format!("({}: {e})", path.display())));
@@ -630,7 +631,7 @@ fn write_from_host<R: Runtime>(
     converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
-    write_in_tries(app, host, stick, op, delete_unlisted_music, reservation, library_context, converts, write).map_err(|error| pulled(stick, error))
+    write_in_tries(app, host, stick, op, delete_unlisted_music, reservation, library_context, converts, write).map_err(|error| pulled(stick, reservation.volume.as_ref(), error))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,13 +745,31 @@ fn write_in_tries<R: Runtime>(
     result
 }
 
-/// A stick that went away between two steps fails the next one with the system's words for a missing file.
-fn pulled(stick: &Path, error: AppError) -> AppError {
-    let gone = std::fs::metadata(stick).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if !gone || matches!(error.kind, ErrorKind::Cancelled) || error.message.starts_with("The USB was disconnected") {
+/// How long after its first failed read or write a pulled stick may still be mounted.
+const GOING: Duration = Duration::from_secs(2);
+
+/// A stick that went away between two steps fails the next one with the system's words for a missing file, and while
+/// macOS lets go of it, with those for a failing drive. A drive that only fails is still there after [`GOING`].
+pub(crate) fn pulled(stick: &Path, volume: Option<&rbl_core::durable::VolumeIdentity>, error: AppError) -> AppError {
+    if matches!(error.kind, ErrorKind::Cancelled) || error.message.starts_with("The USB was disconnected") {
         return error;
     }
-    AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync. Plug it back in and sync again; the sync picks up from there.").with_detail(error.full_message())
+    let said = error.full_message();
+    // EIO, ENXIO and ENODEV, or the exporter's own word for them.
+    let going = ["(os error 5)", "(os error 6)", "(os error 19)", "the device went away"].iter().any(|words| said.contains(words));
+    let until = Instant::now() + if going { GOING } else { Duration::ZERO };
+    while !gone(stick, volume) {
+        if Instant::now() >= until { return error; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync. Plug it back in and sync again; the sync picks up from there.").with_detail(said)
+}
+
+/// Whether the stick is not at its path any more. The folder it was mounted at can stay for a moment.
+fn gone(stick: &Path, volume: Option<&rbl_core::durable::VolumeIdentity>) -> bool {
+    let there = volume.map_or_else(|| std::fs::metadata(stick).map(drop), |volume| volume.check(stick));
+    // Another folder than the stick's has no code of the system's. One that can't be read may be a drive that fails.
+    there.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error().is_none_or(|code| [6, 19].contains(&code)))
 }
 
 #[derive(Deserialize)]
@@ -1013,7 +1032,7 @@ async fn state_of_stick(host: Host, path: String) -> AppResult<Value> {
         let go = std::sync::atomic::AtomicBool::new(false);
         let packs = host.takes_packed(&go).map_err(fetch::Stop::into_error)?;
         // The screen waits for this one, so a host that is away is said at once.
-        let theirs: Value = host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(stick, packs)? }), &go).map_err(fetch::Stop::into_error)?;
+        let theirs: Value = host.post_within(Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(stick, packs)? }), &go).map_err(fetch::Stop::into_error)?;
         for key in ["selected", "automatic"] {
             if let (Some(ours), Some(value)) = (state.get_mut(key), theirs.get(key)) {
                 ours.clone_from(value);
@@ -1206,16 +1225,21 @@ mod tests {
             }
         }
 
-        struct Stick { _dir: tempfile::TempDir, mount: PathBuf }
+        pub struct Stick { _dir: tempfile::TempDir, image: PathBuf, pub mount: PathBuf }
         impl Stick {
-            fn new(format: &str) -> Self {
+            pub fn new(format: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let (image, mount) = (dir.path().join("stick.dmg"), dir.path().join("mnt"));
                 std::fs::create_dir_all(&mount).unwrap();
                 let hdiutil = |args: &[&std::ffi::OsStr]| assert!(Command::new("hdiutil").args(args).status().unwrap().success());
                 hdiutil(&["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "120m".as_ref(), "-fs".as_ref(), format.as_ref(), "-volname".as_ref(), "FORKTEST".as_ref(), "-o".as_ref(), image.as_ref()]);
-                hdiutil(&["attach".as_ref(), "-quiet".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), mount.as_ref(), image.as_ref()]);
-                Self { _dir: dir, mount }
+                let stick = Self { _dir: dir, image, mount };
+                stick.plug_in();
+                stick
+            }
+
+            pub fn plug_in(&self) {
+                assert!(Command::new("hdiutil").args(["attach", "-quiet", "-nobrowse", "-mountpoint"]).arg(&self.mount).arg(&self.image).status().unwrap().success());
             }
 
             fn contents(&self) -> BTreeMap<String, String> { contents(&self.mount) }
@@ -1240,9 +1264,12 @@ mod tests {
         }
 
         impl Drop for Stick {
-            fn drop(&mut self) {
-                let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
-            }
+            fn drop(&mut self) { pull(&self.mount); }
+        }
+
+        /// Takes a stick away as a hand does, whatever is using it. The folder it was mounted at stays.
+        pub fn pull(mount: &Path) -> bool {
+            Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(mount).status().unwrap().success()
         }
 
         pub fn wav(path: &Path, seed: u8) { wav_of(path, seed, 352_800) }

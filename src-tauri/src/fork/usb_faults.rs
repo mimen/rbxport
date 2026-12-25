@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rbl_db::fixture;
 use tauri::test::MockRuntime;
 
-use super::tests::whole::{contents, fill, library, library_of, load, wav, N};
+use super::tests::whole::{contents, fill, library, library_of, load, pull, wav, Stick, N};
 use super::*;
 
 /// What happens to a request instead of its answer, if anything. It gets the library's folder.
@@ -1060,6 +1060,123 @@ async fn a_stick_pulled_in_the_check_after_the_switch_is_said_to_be_pulled() {
     let said = said.unwrap_err().full_message();
     println!("{said}");
     assert!(said.starts_with("The USB was disconnected during the sync.") && !said.contains("lost track"), "{said}");
+}
+
+/// The stick goes as each stage begins. The sync says so in plain words, or
+/// it was done, and then the stick has everything. The next sync finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_says_done_of_a_pulled_stick_is_right() {
+    use tauri::Listener as _;
+    let (mut done, mut made) = (Vec::new(), Vec::new());
+    for stage in ["preparing", "planning", "copying", "database", "publishing", "finalizing", "done"] {
+        let world = World::new(|_, _| None).await;
+        let (at, away) = (world.stick.path().to_path_buf(), world.stick.path().with_extension("pulled"));
+        let (from, to, pulled) = (at.clone(), away.clone(), Arc::new(AtomicUsize::new(0)));
+        let count = Arc::clone(&pulled);
+        world.client.listen_any("export:progress", move |event| {
+            let now: Value = serde_json::from_str(event.payload()).unwrap();
+            if now["state"] == stage && count.fetch_add(1, Ordering::SeqCst) == 0 { std::fs::rename(&from, &to).unwrap(); }
+        });
+        let outcome = world.sync().await;
+        assert!(pulled.load(Ordering::SeqCst) > 0, "it never got to {stage}: {outcome:?}");
+        // In a folder of its own, as here, it may make one. In `/Volumes` macOS lets no one but itself.
+        if at.exists() {
+            made.push(stage);
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+        std::fs::rename(&away, &at).unwrap();
+        match &outcome {
+            Ok(_) => {
+                done.push(stage);
+                assert!(!rbl_export::recovery_pending(&at), "pulled at {stage}, it said done and left a repair");
+                world.as_the_host_would(&outcome, &format!("pulled at {stage}")).await;
+            }
+            Err(error) => assert!(error.message.starts_with("The USB was disconnected during the sync."), "pulled at {stage}: {error:?}"),
+        }
+        let next = world.sync().await;
+        world.as_the_host_would(&next, &format!("the sync after the pull at {stage}")).await;
+    }
+    println!("said done of a stick pulled at {done:?}, made a folder where it had been at {made:?}");
+    assert_eq!(done, ["done"]);
+}
+
+/// While macOS lets go of a pulled stick, its writes fail first. Its folder can stay for a moment, and is then an empty
+/// one on this Mac's own disk. A drive that fails and stays is another matter, and keeps the words for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_that_is_just_going_is_said_in_plain_words() {
+    let mut said = Vec::new();
+    for (case, words, goes_after, folder_stays) in [
+        ("its writes fail first", "Device not configured (os error 6)", Some(500), false),
+        ("its folder stays", "The destination volume changed during publication", Some(0), true),
+        ("it stays and fails", "Input/output error (os error 5)", None, true),
+    ] {
+        let world = World::new(|_, _| None).await;
+        let (app, host, at) = (world.client.handle().clone(), world.host.clone(), world.stick.path().to_path_buf());
+        let error = tokio::task::spawn_blocking(move || {
+            let reservation = reserve_export(&app, &at, None).unwrap();
+            let op = Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false };
+            let away = at.with_extension("pulled");
+            let error = write_from_host(&app, &host, &at, &op, false, &reservation, None, false, |_| {
+                if let Some(wait) = goes_after {
+                    let (at, away) = (at.clone(), away.clone());
+                    let going = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(wait));
+                        std::fs::rename(&at, away).unwrap();
+                        if folder_stays { std::fs::create_dir(&at).unwrap(); }
+                    });
+                    if wait == 0 { going.join().unwrap(); }
+                }
+                Err(AppError::internal(words))
+            }).unwrap_err();
+            if goes_after.is_some() {
+                while !away.exists() { std::thread::sleep(Duration::from_millis(20)); }
+                if folder_stays { std::fs::remove_dir(&at).unwrap(); }
+                std::fs::rename(&away, &at).unwrap();
+            }
+            error
+        }).await.unwrap();
+        said.push((case, error.message.starts_with("The USB was disconnected during the sync."), error.full_message().contains(words)));
+    }
+    assert_eq!(said, [("its writes fail first", true, true), ("its folder stays", true, true), ("it stays and fails", false, true)]);
+}
+
+/// A stick that is really taken away, at moments all through the end of a
+/// sync. A folder stays where it was, as it does for a moment after a pull.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_really_pulled_is_said_in_plain_words_or_has_it_all() {
+    use tauri::Listener as _;
+    let mut wrong = Vec::new();
+    for (stage, wait) in [("copying", 0), ("database", 0), ("database", 30), ("database", 120), ("publishing", 0), ("finalizing", 0), ("finalizing", 100)] {
+        let case = format!("pulled {wait} ms into {stage}");
+        let world = World::new(|_, _| None).await;
+        let stick = Stick::new("ExFAT");
+        let (at, begun, gone) = (stick.mount.clone(), AtomicUsize::new(0), std::sync::mpsc::channel());
+        let sent = parking_lot::Mutex::new(gone.0);
+        world.client.listen_any("export:progress", move |event| {
+            let now: Value = serde_json::from_str(event.payload()).unwrap();
+            if now["state"] != stage || begun.fetch_add(1, Ordering::SeqCst) > 0 { return; }
+            let (at, sent) = (at.clone(), sent.lock().clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(wait));
+                sent.send(pull(&at)).unwrap();
+            });
+        });
+        let (app, host, at) = (world.client.handle().clone(), world.host.clone(), stick.mount.clone());
+        let outcome = tokio::task::spawn_blocking(move || fill(&app, &host, &at)).await;
+        assert!(gone.1.recv_timeout(Duration::from_secs(30)).unwrap(), "{case}: it was not pulled");
+        println!("{case}: {:?}", outcome.as_ref().map(|outcome| outcome.as_ref().map(|_| "done")));
+        match outcome {
+            Err(_) => wrong.push(format!("{case}: it panicked")),
+            Ok(Err(error)) if error.message.starts_with("The USB was disconnected during the sync.") => {}
+            Ok(Err(error)) => wrong.push(format!("{case}: it said {error:?}")),
+            Ok(Ok(_)) => {
+                stick.plug_in();
+                let (_, twin) = world.twin().await;
+                if rbl_export::recovery_pending(&stick.mount) || held(&stick.mount) != held(twin.path()) { wrong.push(format!("{case}: it said done, and the stick is not whole")); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

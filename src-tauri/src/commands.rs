@@ -2884,7 +2884,7 @@ pub(crate) fn write_export_registered<R: tauri::Runtime>( // fork: remote-usb
         },
         &|| cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::fork::fetch::aborted(), // fork: remote-usb
     )
-    .map_err(|error| disconnected_during_export(destination, error));
+    .map_err(|error| crate::fork::usb::pulled(destination, reservation.volume.as_ref(), disconnected_during_export(destination, error))); // fork: pulled sticks
     let cancelled = result.as_ref().err().is_some_and(|e| matches!(e.kind, ErrorKind::Cancelled));
     emit(if result.is_ok() { "done" } else if crate::fork::fetch::aborted() { "preparing" /* fork: remote-usb */ } else if cancelled { "cancelled" } else { "failed" }, if result.is_ok() { total } else { done.get() },
         result.as_ref().err().map_or_else(String::new, |e| e.message.clone()), None);
