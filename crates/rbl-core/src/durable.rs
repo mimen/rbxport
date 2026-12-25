@@ -939,6 +939,8 @@ impl Publication {
         fork_keep::refuse_changed_songs(root, journal, &moves, "Relocated audio changed during rollback")?;
         if retire {
             fork_keep::begin(root, journal, files(&entries), &moves)?;
+            let notes = fork_keep::Notes::of(journal)?; // With what it found to be another program's.
+            entries.retain(|entry| notes.due(&publish_as(journal, entry)));
             fork_keep::settle(root, journal, &steps(&entries, &moves), &moves, true)?;
         }
         let move_back = |to: &Path, from: &Path, check: &mut dyn FnMut(&Path, RecoveryPoint) -> std::io::Result<()>| -> std::io::Result<bool> {
@@ -1138,7 +1140,7 @@ impl Publication {
         let mut images = Vec::new();
         let mut directories = std::collections::BTreeSet::new();
         let mut inspected = std::collections::BTreeSet::new();
-        let mut empty = std::collections::BTreeSet::new(); // fork: pulled sticks
+        let mut sizes = std::collections::BTreeMap::new(); // fork: pulled sticks
         for path in paths {
             // macOS creates AppleDouble companions on removable filesystems.
             // They are metadata, not part of the exported library, and can
@@ -1147,7 +1149,7 @@ impl Publication {
                 continue;
             }
             let image = self.stage.path().join(path);
-            let image_present = fork_keep::look(&image, path, &mut empty)?.is_some(); // fork: pulled sticks
+            let image_present = fork_keep::look(&image, path, &mut sizes)?.is_some(); // fork: pulled sticks
             let present = image_present || moves.contains_key(path);
             if image_present {
                 images.push(path.clone());
@@ -1157,7 +1159,7 @@ impl Publication {
                 self.check_absent(path)?;
                 false
             } else {
-                fork_keep::look(&target, path, &mut empty)? == Some(true) // fork: pulled sticks
+                fork_keep::look(&target, path, &mut sizes)? == Some(true) // fork: pulled sticks
             };
             entries.push(PublicationEntry {
                 path: path.clone(),
@@ -1206,7 +1208,7 @@ impl Publication {
         // fork: fast-write. In place. `barrier` below is for the whole stage.
         fork_fast::seal_stage(
             self.stage.path(),
-            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
+            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &sizes)?, // fork: pulled sticks
         )?;
         check()?;
         // fork: pulled sticks. After the check, which may still fold a database's log in.
