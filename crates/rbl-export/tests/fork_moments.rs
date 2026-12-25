@@ -16,7 +16,8 @@ struct Desk {
 
 impl Desk {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // `STICKS` is a folder on a disk image, to try another kind of disk.
+        let dir = std::env::var_os("STICKS").map_or_else(tempfile::tempdir, tempfile::tempdir_in).unwrap();
         std::fs::create_dir_all(dir.path().join("stick")).unwrap();
         let cache = PreparationCache::new(dir.path().join("cache"));
         Self { dir, cache }
@@ -101,6 +102,50 @@ fn an_old_library_never_plays_the_song_that_took_a_name() {
         let again = desk.watched(&now).unwrap();
         assert!(again.up_to_date);
     }
+}
+
+/// Pairs of names that are one file on some disks and two on others.
+const SPELLINGS: [(&str, &str); 12] = [
+    ("\u{131}stanbul", "ISTANBUL"), ("\u{131}stanbul", "istanbul"), ("\u{130}stanbul", "istanbul"), ("σας", "σασ"), ("ΣΑΣ", "σασ"), ("straße", "STRASSE"),
+    ("ſong", "song"), ("\u{b5}s", "\u{3bc}s"), ("ﬁn", "fin"), ("\u{212a}elvin", "kelvin"), ("Zo\u{eb}", "Zoe\u{308}"), ("Ann", "ANN"),
+];
+
+/// Songs whose file or artist gets the other spelling, and second songs that
+/// may take the first one. No song is without its own file after any sync.
+/// Every pair has an album of its own, so one stick has them all.
+#[test]
+fn a_name_that_only_changes_its_spelling_keeps_its_song() {
+    let pairs: Vec<_> = SPELLINGS.into_iter().chain(SPELLINGS.map(|(one, other)| (other, one))).collect();
+    let mut wrong = Vec::new();
+    for artist in [false, true] {
+        for (taken, stays) in [(false, false), (true, false), (true, true)] {
+            let desk = Desk::new();
+            let songs = |first: u32, second: bool| -> Vec<SourceTrack> {
+                pairs.iter().zip(first..).map(|((one, other), id)| {
+                    let name = if second { other } else { one };
+                    let mut song = if artist { desk.song(id, name, "same.wav") } else { desk.song(id, "Ann", &format!("{name}.wav")) };
+                    song.album = format!("Album {}", id % 100);
+                    song
+                }).collect()
+            };
+            let case = format!("artist: {artist}, taken by another song: {taken}, the first keeps its name: {stays}");
+            // The steps are read as a Mac's disk names files, and another disk may take fewer names for one.
+            let sync = |songs: &[SourceTrack]| if std::env::var_os("STICKS").is_some() { desk.sync_to(&desk.stick(), songs, &mut |_| {}, &|| false).map_err(|e| e.to_string()) } else { desk.watched(songs) }
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            sync(&songs(100, false));
+            let mut now = songs(100, !stays);
+            if taken { now.extend(songs(200, stays)); }
+            sync(&now);
+            if !sync(&now).up_to_date { wrong.push(format!("{case}: the sync after it found something to do")); }
+            let files = tree(&desk.stick()).keys().filter(|path| path.starts_with("Contents/") && !path.contains("/._")).count();
+            if files != now.len() { wrong.push(format!("{case}: {files} files for {} songs", now.len())); }
+            for song in Manifest::load(&desk.stick()).unwrap().tracks {
+                let plays = std::fs::read(desk.stick().join(song.audio.trim_start_matches('/'))).map_err(|e| e.to_string()).and_then(|sound| recording(&sound));
+                if plays != Ok(song.library_id as u32) { wrong.push(format!("{case}: song {} of {:?} at {} plays {plays:?}", song.library_id, pairs[song.library_id as usize % 100], song.audio)); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The number a cover leaves goes to another cover in the same sync.
