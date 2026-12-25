@@ -13,7 +13,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 /// Its exporter is upstream's own, as in every fork release before it. It works
 /// with newer builds on other Macs, keeps the gig hold, and takes newer releases
 /// again once updates are back on, which no fork release before it does.
-pub const VERSION: &str = "RELEASE-TO-FILL-IN";
+pub const VERSION: &str = "1.14.1-fork.20261225.1856";
 
 fn failed(message: &str, error: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::Internal, message).with_detail(error.to_string())
