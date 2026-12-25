@@ -1008,3 +1008,37 @@ fn a_stick_an_older_version_refused_is_recovered() {
     eprintln!("WAYBACK read {} refused sticks", pulls.len());
     for (kind, (count, first)) in told { eprintln!("WAYBACK {count:4} x {kind} | first at {first}"); }
 }
+
+fn way_back(plan: &Plan, what: &str) -> String { format!("/tmp/rbx-way-back-{what}-{}.json", plan.name.replace(' ', "-")) }
+
+/// The sticks a pull leaves in each plan, for an older version: `burn/w-speed-back-old3`.
+#[test]
+fn the_sticks_of_every_plan_are_written_for_another_version() {
+    for plan in plans() {
+        let mut pulls = pulled(&plan);
+        pulls.retain(|pull| !pull.trail.contains(", then ") && !pull.trail.contains("times moved"));
+        std::fs::write(way_back(&plan, "pulled"), serde_json::to_vec(&pulls).unwrap()).unwrap();
+        eprintln!("WAYBACK {} | wrote {} sticks, {} in the switch", plan.name, pulls.len(), pulls.iter().filter(|pull| pull.state.contains_key(Path::new(JOURNAL))).count());
+    }
+}
+
+/// What this version makes of every stick the older one has had, whatever that one said.
+#[test]
+fn every_stick_an_older_version_had_is_recovered() {
+    for plan in plans() {
+        let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(way_back(&plan, "left")).unwrap()).unwrap();
+        let mut told: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for pull in &pulls {
+            let mut parts = pull.trail.splitn(3, " | ");
+            let (group, said, trail) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            let plays = if plays(&plan, |path| bytes_at(&pull.state, path)).is_ok() { "plays" } else { "does not play" };
+            let found = follow(&Pull { state: pull.state.clone(), trail: trail.to_owned(), told: Vec::new() }, &plan, false, false, &Mutex::new(HashSet::new()));
+            let mut end = if found.wrong.is_empty() { "RECOVERS and syncs".to_owned() } else { found.wrong.join(" AND ") };
+            if let Some(lost) = &found.named { end += &format!(", names as lost: {lost}"); }
+            if let Some(room) = found.limit { end += &format!(", once refused for {room}"); }
+            told.entry(format!("{group}, {plays}: {end}")).or_insert_with(|| (0, format!("{trail} | the old one had said: {said}"))).0 += 1;
+        }
+        eprintln!("WAYBACK {} | read {} sticks", plan.name, pulls.len());
+        for (kind, (count, first)) in told { eprintln!("WAYBACK {} | {count:4} x {kind} | first at {first}", plan.name); }
+    }
+}
