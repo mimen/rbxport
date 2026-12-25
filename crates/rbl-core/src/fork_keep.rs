@@ -2746,6 +2746,43 @@ mod tests {
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
     }
 
+    /// The new library has a late time, and so it stayed as another program's: among the old set, or with the old one's log beside
+    /// it, which then doesn't open ("database disk image is malformed").
+    #[test]
+    fn a_library_with_a_late_time_goes_with_its_set_in_an_older_journal() {
+        const DATABASE: &str = "PIONEER/rekordbox/exportLibrary.db";
+        const LOG: &str = "PIONEER/rekordbox/exportLibrary.db-wal";
+        const NEW: &str = "PIONEER/rekordbox/exportExt.pdb";
+        for back in [false, true] { for late in [12, 600] { for lost in [false, true] {
+            if back && lost { continue; } // Refused.
+            let root = tempfile::tempdir().unwrap();
+            for path in [CUES, DATABASE, LOG, RECORD] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            for path in [CUES, NEW, DATABASE, RECORD] { put(publication.stage(), path, b"new one"); }
+            publication.commit_retained(&[CUES, NEW, DATABASE, LOG, RECORD].map(PathBuf::from)).unwrap();
+            drop(publication);
+            let journal = root.path().join(".journal");
+            as_before(&journal);
+            // The pull came before the log left.
+            std::fs::rename(journal.join(".previous").join(LOG), root.path().join(LOG)).unwrap();
+            if back { std::fs::write(journal.join(".rollback"), b"1").unwrap(); }
+            if lost { std::fs::remove_file(journal.join(".previous").join(DATABASE)).unwrap(); }
+            for path in [CUES, NEW, DATABASE, RECORD] {
+                let time = std::time::SystemTime::now() + std::time::Duration::from_secs(late);
+                std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(time).unwrap();
+            }
+            let said = Publication::recover(root.path(), ".journal");
+            let now = || [CUES, NEW, DATABASE, LOG, RECORD].map(|path| read(root.path(), path).map(|bytes| bytes == b"old"));
+            if late == 12 {
+                if lost { Publication::set_aside(root.path(), ".journal", &root.path().join("PIONEER/rbxport/recovered-1")).unwrap(); } else { said.unwrap(); }
+                let _ = Publication::finalize_pending(root.path(), ".journal");
+                assert_eq!(now(), if back { [Some(true), None, Some(true), Some(true), Some(true)] } else { [Some(false), Some(false), Some(false), None, Some(false)] }, "back: {back}, lost: {lost}");
+            } else {
+                assert!(crate::durable::is_device_changed(&said.unwrap_err()), "that late it is another program's");
+            }
+        } } }
+    }
+
     #[test]
     fn a_song_that_left_goes_back_without_being_copied() {
         use std::os::unix::fs::MetadataExt as _;
