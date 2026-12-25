@@ -21,7 +21,7 @@
 #![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
@@ -460,6 +460,8 @@ impl Stick {
                 picks.push((0..sizes.len()).map(|k| if k >= at { end(k) } else { 0 }).collect());
             }
         }
+        // Nothing on the disk changes while the states of this one moment are drawn.
+        let there = OnceCell::new();
         for pick in picks {
             let mut names = self.flushed.clone();
             for (((folder, name), values), at) in slots.iter().zip(&pick) {
@@ -472,7 +474,7 @@ impl Stick {
             for unflushed in [Unflushed::Whole, Unflushed::Empty, Unflushed::Scrap] {
                 let mut state = State::new();
                 let mut places = BTreeMap::new();
-                let any = self.draw(&names, self.id(&self.root).unwrap(), Path::new(""), unflushed, &mut places, &mut state);
+                let any = self.draw((&names, &there), self.id(&self.root).unwrap(), Path::new(""), unflushed, &mut places, &mut state);
                 self.homes(&places, &mut state);
                 if self.seen.insert(state.clone()) {
                     self.states.push((state, format!("{} {pick:?} {}", self.last, match unflushed { Unflushed::Whole => "", Unflushed::Empty => "empty", Unflushed::Scrap => "scrap" })));
@@ -482,8 +484,9 @@ impl Stick {
         }
     }
 
-    /// Draws a folder into `state`; `true` if it met anything not flushed itself.
-    fn draw(&self, names: &BTreeMap<u64, BTreeMap<OsString, u64>>, folder: u64, at: &Path, unflushed: Unflushed, places: &mut BTreeMap<u64, PathBuf>, state: &mut State) -> bool {
+    /// Draws a folder into `state`; `true` if it met anything not flushed itself. `there` is what [`Self::folders`] gives,
+    /// once it was needed.
+    fn draw(&self, (names, there): (&BTreeMap<u64, BTreeMap<OsString, u64>>, &OnceCell<BTreeSet<u64>>), folder: u64, at: &Path, unflushed: Unflushed, places: &mut BTreeMap<u64, PathBuf>, state: &mut State) -> bool {
         let mut any = false;
         let mut plain: BTreeMap<OsString, u64> = BTreeMap::new();
         // Names that hold a number or chance are numbered in their order.
@@ -510,14 +513,14 @@ impl Stick {
                 continue;
             }
             places.insert(id, path.clone());
-            let folder = !is_file && (whole || self.is_folder(id));
+            let folder = !is_file && (whole || self.is_folder(id, there));
             if !whole && unflushed == Unflushed::Scrap {
                 state.insert(path, Thing::Scrap(folder));
             } else if folder {
                 let hollow = self.fat && (self.hollow.contains(&id) || !whole && unflushed == Unflushed::Empty);
                 state.insert(path.clone(), if hollow { Thing::Hollow } else { Thing::Folder });
                 if whole || unflushed == Unflushed::Whole {
-                    any |= self.draw(names, id, &path, unflushed, places, state);
+                    any |= self.draw((names, there), id, &path, unflushed, places, state);
                 }
             } else {
                 let (bytes, time) = self.files.get(&id).cloned().unwrap_or_else(|| (Arc::default(), LATE));
@@ -539,8 +542,8 @@ impl Stick {
     }
 
     /// Made as a folder and not flushed since; files are made by `open`, which is not followed.
-    fn is_folder(&self, id: u64) -> bool {
-        self.flushed.contains_key(&id) || self.pending.iter().any(|change| change.folder == id) || self.folders().contains(&id)
+    fn is_folder(&self, id: u64, there: &OnceCell<BTreeSet<u64>>) -> bool {
+        self.flushed.contains_key(&id) || self.pending.iter().any(|change| change.folder == id) || there.get_or_init(|| self.folders()).contains(&id)
     }
 
     fn folders(&self) -> BTreeSet<u64> {
@@ -564,7 +567,7 @@ impl Stick {
         // Where they were made is known here, and a look at them doesn't tell.
         stick.born.clone_from(&self.born);
         let mut places = BTreeMap::new();
-        stick.draw(&stick.flushed, stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut places, &mut state);
+        stick.draw((&stick.flushed, &OnceCell::new()), stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut places, &mut state);
         stick.homes(&places, &mut state);
         state
     }
