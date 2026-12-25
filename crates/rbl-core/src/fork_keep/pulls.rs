@@ -875,7 +875,8 @@ fn a_folder_that_waits_for_its_name_gives_way_when_recovery_is_pulled_too() {
     let to_library = |pull: &Pull| two(pull, &waits, &|path| !ours(path));
     let back = |pull: &Pull| two(pull, &|path| path.starts_with(JOURNAL), &|path| !ours(path));
     let scrap = |pull: &Pull| pull.state.iter().any(|(path, thing)| waits(path) && matches!(thing, Thing::Scrap(_)));
-    // All others are the same, after a repair or another program. With those this takes eight minutes.
+    // All others are the same, after a repair or another program. With those this takes eight minutes: without `plain` it
+    // passed whole on 2026-12-25 (commit ea6a141e).
     let plain = |pick: &dyn Fn(&Pull) -> bool, pull: &Pull| !pull.trail.contains(", then ") && pick(pull);
     pulled_again(|plan| plan.fat && !plan.edit, |pull| plain(&to_stage, pull));
     // Folders are made in the library before a first sync, and for a renamed song that the stick has no room for twice.

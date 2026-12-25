@@ -326,3 +326,56 @@ fn new_folders_that_were_made_in_the_stage_are_where_they_belong_too() {
     }
     assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
 }
+
+/// Bringing them there takes room for as many folders once more. A stick can fill up at any of them, and the error then
+/// leaves it as it was.
+#[test]
+fn a_stick_that_fills_up_meanwhile_is_as_it_was() {
+    let image = Image::new(true);
+    let files = ["Contents/A/ONE/SONG.MP3", "Contents/A/TWO/SONG.MP3", "PIONEER/USBANLZ/P001/0001/ANLZ.DAT"];
+    let old = "Contents/OLD/SONG.MP3";
+    let stick = image.mount();
+    std::fs::create_dir_all(stick.0.join(old).parent().unwrap()).unwrap();
+    std::fs::write(stick.0.join(old), song(old)).unwrap();
+    let names = |folder: &str| {
+        let mut names: Vec<_> = std::fs::read_dir(stick.0.join(folder)).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| !name.starts_with('.') || name.starts_with(".rbxport-") && name != ".rbxport-write.lock").collect();
+        names.sort();
+        names
+    };
+    let big = File::create(stick.0.join("BIG.MP3")).unwrap();
+    let before = (names(""), names("Contents"));
+    let free = || fs2::available_space(&stick.0).unwrap() / 512;
+    let (mut early, mut late) = (0, 0);
+    for room in 0.. {
+        assert!(room < 100, "it never goes through");
+        big.set_len(0).unwrap();
+        let publication = Publication::new(&stick.0, JOURNAL).unwrap();
+        for file in files {
+            std::fs::create_dir_all(publication.stage().join(file).parent().unwrap()).unwrap();
+            std::fs::write(publication.stage().join(file), song(file)).unwrap();
+        }
+        big.set_len((free() - room) * 512).unwrap();
+        let done = publication.commit(&files.map(PathBuf::from));
+        let begun = stick.0.join(JOURNAL).exists();
+        drop(publication);
+        let Err(error) = done else { break };
+        assert!(std::fs::read(stick.0.join(old)).unwrap() == song(old), "{room}: {error}");
+        if begun {
+            late += 1;
+            big.set_len(0).unwrap();
+            Publication::recover(&stick.0, JOURNAL).unwrap();
+            for file in files { let _ = std::fs::remove_file(stick.0.join(file)); }
+            for folder in ["Contents/A/ONE", "Contents/A/TWO", "Contents/A", "PIONEER/USBANLZ/P001/0001", "PIONEER/USBANLZ/P001", "PIONEER/USBANLZ", "PIONEER"] { let _ = std::fs::remove_dir(stick.0.join(folder)); }
+        } else {
+            early += 1;
+            assert_eq!(error.kind(), std::io::ErrorKind::StorageFull, "{room}: {error}");
+        }
+        assert_eq!((names(""), names("Contents")), before, "{room}: {error}");
+    }
+    eprintln!("the stick was full {early} times before the switch-over and {late} times after it began");
+    // Seven new folders, each of a block.
+    assert!(early >= 7, "{early}");
+    for file in files { assert!(std::fs::read(stick.0.join(file)).unwrap() == song(file), "{file}"); }
+    drop((big, stick));
+    assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
+}

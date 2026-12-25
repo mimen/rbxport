@@ -140,7 +140,8 @@ impl Publication {
         let folders: BTreeSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
         for new in folders.into_iter().filter_map(|folder| highest_new(root, folder)).collect::<BTreeSet<_>>() {
             let staged = stage.join(new);
-            let known = place(&staged).is_none_or(|place| self.written.1.lock().unwrap_or_else(PoisonError::into_inner).contains(&place));
+            // Nothing takes a folder out of a stage again, so no other can have the place of one that is noted.
+            let known = place(&staged).is_some_and(|place| self.written.1.lock().unwrap_or_else(PoisonError::into_inner).contains(&place));
             if known || !staged.is_dir() { continue; }
             // Folders before what is in them.
             let (mut folders, mut files, mut at) = (vec![PathBuf::new()], Vec::new(), 0);
