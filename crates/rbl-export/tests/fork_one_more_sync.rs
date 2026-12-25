@@ -53,6 +53,7 @@ impl Case {
         std::fs::create_dir_all(&stick).unwrap();
         let before = [song(&library, 1, "Ann"), song(&library, 2, "Ann"), song(&library, 3, "Ann")];
         sync(&stick, &before, &mut |_| {}).unwrap();
+        assert!(tree(&stick).keys().all(|path| ["Contents/", "PIONEER/", ".rbxport-"].iter().any(|start| path.starts_with(start))), "nothing else is on the stick: {:?}", tree(&stick).keys());
         between(&stick);
         let after = vec![SourceTrack { artist: "Zoe".into(), ..before[0].clone() }, before[1].clone(), song(&library, 4, "Bob")];
         copy_tree(&stick, &dir.path().join("before"));

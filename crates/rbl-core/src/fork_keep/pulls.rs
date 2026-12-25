@@ -162,12 +162,26 @@ fn aside(path: &Path) -> bool {
     path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"))
 }
 
-/// `state` with all under the library's name of a folder that has its second one aside.
-fn shown(state: &State) -> State {
+/// Whether another program wrote what is at `path`: see [`with_guests`].
+fn is_theirs(path: &Path, thing: &Thing) -> bool {
+    guest_of(path).is_some() || matches!(thing, Thing::File { bytes, .. } if bytes.starts_with(b"written over: "))
+}
+
+/// Whether `path` is a folder that a first sync made before anything else ([`Publication::make_folders`]), and `real`
+/// its name in the stage, which a pull left it as well. Nothing of ours is in it, and the next sync parts the two.
+fn early(state: &State, plan: &Plan, path: &Path, real: &Path) -> bool {
+    let staged = real.parent().is_some_and(|stage| stage.to_string_lossy().starts_with(".rbxport-staging-") && stage.components().count() == 1);
+    plan.old.is_empty() && ["Contents", "PIONEER", "PIONEER/rekordbox"].iter().any(|made| path == Path::new(made))
+        && staged && real.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".folder-"))
+        && state.iter().all(|(at, thing)| !at.starts_with(real) || *thing == Thing::Folder || is_theirs(at, thing))
+}
+
+/// `state` with all under the library's name of a folder that has its second one aside, or in an old stage: [`early`].
+fn shown(state: &State, plan: &Plan) -> State {
     let mut shown = state.clone();
     for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
         let Thing::SameFolder(real) = thing else { continue };
-        if !aside(real) { continue; }
+        if !aside(real) && !early(state, plan, path, real) { continue; }
         for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
             shown.remove(at);
             shown.insert(if at == real { path.clone() } else { path.join(at.strip_prefix(real).unwrap()) }, thing.clone());
@@ -179,12 +193,12 @@ fn shown(state: &State) -> State {
 /// The names that stand for one place. Two that were put aside may, and a folder of the library may share its place
 /// with a name that was, when another program has something in it or it did so in `was`. Without that the next sync is
 /// still to come, which parts what is in an old stage.
-fn one_place(state: &State, was: Option<&State>) -> Vec<String> {
+fn one_place(state: &State, plan: &Plan, was: Option<&State>) -> Vec<String> {
     let real = |state: &State, path: &Path| match state.get(path) { Some(Thing::SameFolder(real) | Thing::SameFile(real)) => Some(real.clone()), _ => None };
-    let theirs = |folder: &Path| state.iter().any(|(at, thing)| at.starts_with(folder) && (guest_of(at).is_some() || matches!(thing, Thing::File { bytes, .. } if bytes.starts_with(b"written over: "))));
+    let theirs = |folder: &Path| state.iter().any(|(at, thing)| at.starts_with(folder) && is_theirs(at, thing));
     state.keys().filter_map(|path| Some((path, real(state, path)?))).filter(|(path, other)| {
         let known = !ours(path) && (theirs(other) || was.is_some_and(|was| real(was, path).is_some_and(|other| aside(&other))));
-        !(aside(other) && (aside(path) || known)) && !(was.is_none() && ours(path) && ours(other))
+        !(aside(other) && (aside(path) || known)) && !(was.is_none() && (ours(path) && ours(other) || early(state, plan, path, other)))
     }).map(|(path, other)| format!("{} and {} are one", path.display(), other.display())).collect()
 }
 
@@ -208,6 +222,7 @@ fn guests_gone(before: &State, after: &State) -> Vec<String> {
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
     let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
+    if !plan.edit { publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new))?; }
     let mut there = Files::new();
     walk(root, Path::new(""), &mut there);
     there.retain(|path, _| guest_of(path).is_none());
@@ -302,7 +317,7 @@ fn bytes_at(state: &State, path: &Path) -> Option<Vec<u8>> {
 
 /// `Ok` with which set the stick has, or how it differs from both.
 fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
-    let (state, mut there) = (&shown(state), Files::new());
+    let (state, mut there) = (&shown(state, plan), Files::new());
     for (path, thing) in state.iter().filter(|(path, thing)| !ours(path) && !matches!(thing, Thing::Folder)) {
         let Some(bytes) = bytes_at(state, path) else { return Err(format!("{thing:?} at {}", path.display())) };
         there.insert(path.clone(), bytes);
@@ -417,7 +432,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
             None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
-    found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, None)).map(|why| format!("after recovery, {why}")));
+    found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, plan, None)).map(|why| format!("after recovery, {why}")));
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
     // SQLite replays the log it finds beside a database, whoever wrote either.
@@ -443,7 +458,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
-            found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, Some(&left))).map(|why| format!("after the next sync, {why}")));
+            found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, plan, Some(&left))).map(|why| format!("after the next sync, {why}")));
             if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
                 found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
             }
@@ -489,7 +504,6 @@ fn before(plan: &Plan) -> State {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { state.insert(folder.to_owned(), Thing::Folder); }
         state.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    state.insert("PIONEER".into(), Thing::Folder);
     state
 }
 
@@ -698,6 +712,36 @@ fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
     assert!(tried > 0, "no pull left libraries without a record's folder");
 }
 
+/// macOS has folders at the top of a stick that nobody may list, and Finder leaves a file in each folder it shows.
+#[test]
+fn a_folder_of_the_library_is_parted_from_an_old_stage_beside_what_macos_puts_on_a_stick() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let early = |pull: &Pull| !pull.trail.contains(", then ") && !pull.state.contains_key(Path::new(JOURNAL)) && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)));
+    let mut tried = 0;
+    for (pull, shown) in pulled(&plan).into_iter().filter(early).flat_map(|pull| [(pull.state.clone(), false), (pull.state, true)]) {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mut state = pull;
+        state.insert(".Trashes".into(), Thing::Folder);
+        let (name, staged) = state.iter().find_map(|(path, thing)| if let Thing::SameFolder(real) = thing { Some((path.clone(), real.clone())) } else { None }).unwrap();
+        if shown { state.insert(staged.join(".DS_Store"), Thing::File { bytes: Arc::new(b"shown".to_vec()), time: LATE }); }
+        let mut stick = Stick::lay_out(&root, &state);
+        stick.watch = false;
+        let mode = |mode| std::fs::set_permissions(root.join(".Trashes"), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        let (made, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+        mode(0o700);
+        made.unwrap();
+        let left = stick.state();
+        assert_eq!(stick.harm, Vec::<String>::new(), "shown {shown}");
+        assert!(!left.keys().any(|path| path.starts_with(&name) || path.starts_with(&staged)), "shown {shown}: {left:?}");
+        assert!(left.iter().all(|(path, thing)| !matches!(thing, Thing::SameFolder(real) if !aside(path) || !aside(real))), "shown {shown}: {left:?}");
+        tried += 1;
+    }
+    assert!(tried > 0, "no pull left one in its stage as well");
+}
+
 /// A new song can be lost on its way out of the journal. No library has changed by then, so one that another program
 /// wrote since lists the old songs, and all goes back.
 #[test]
@@ -709,6 +753,23 @@ fn a_song_lost_on_its_way_in_shows_that_a_changed_library_lists_the_old_songs() 
             assert_eq!(follow(pull, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}: {}", plan.name, pull.trail);
         }
         assert!(tried > 0, "{}", plan.name);
+    }
+}
+
+/// An export makes the folders of the library before it publishes anything. Nothing could be put in one half made.
+#[test]
+fn a_pull_never_leaves_a_folder_of_the_library_half_made() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let synced = Mutex::new(HashSet::new());
+    let early: Vec<Pull> = pulled(&plan).into_iter().filter(|pull| !pull.state.contains_key(Path::new(JOURNAL))).collect();
+    for name in ["Contents", "PIONEER", "PIONEER/rekordbox"].map(Path::new) {
+        assert!(early.iter().any(|pull| pull.state.get(name) == Some(&Thing::Folder)), "{}", name.display());
+        assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_)))), "{} is half made", name.display());
+    }
+    assert!(early.iter().any(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))), "no pull left one in its stage as well");
+    for pull in &early {
+        let found = follow(pull, &plan, false, false, &synced);
+        assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
     }
 }
 
@@ -816,7 +877,7 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
             let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
             recovered.unwrap();
             let left = stick.state();
-            assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, None)), Default::default(), "{other}: {}", pull.trail);
+            assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, &plan, None)), Default::default(), "{other}: {}", pull.trail);
             // The rest was shown to be ours, so it went back.
             for song in ["Album/one.mp3", "Album/two.mp3"] { assert_eq!(bytes_at(&left, &Path::new("Contents/K\u{f6}ln").join(song)), None, "{other}: {}", pull.trail); }
             tried += 1;

@@ -60,6 +60,21 @@ fn a_spare_copy_is_called_whole_once_it_is() {
     assert_eq!(std::fs::read(spare).unwrap(), b"song");
 }
 
+#[test]
+fn new_folders_are_on_the_drive_before_the_first_one_moves_into_place() {
+    let root = tempfile::tempdir().unwrap();
+    let publication = Publication::new(root.path(), ".journal").unwrap();
+    let folders = ["Contents", "PIONEER", "PIONEER/rekordbox"].map(|folder| root.path().join(folder));
+    let ((), log) = during(|| publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new)).unwrap());
+    assert_eq!(log.iter().filter_map(|did| if let Did::Rename(to) = did { Some(to.clone()) } else { None }).collect::<Vec<_>>(), folders);
+    let moves = first(&log, |did| matches!(did, Did::Rename(_)));
+    assert!(folders.iter().all(|folder| log[..moves].contains(&Did::Flush(number(folder.metadata())))));
+    assert!(settled(&log, moves), "it moves ahead of the barrier: {:?}", &log[..=moves]);
+    assert_eq!(std::fs::read_dir(publication.stage()).unwrap().count(), 0, "an export publishes what is left in its stage");
+    // A barrier takes a stick longer than all the rest of this.
+    assert_eq!(log.iter().filter(|did| **did == Did::Barrier).count(), 1);
+}
+
 const CUES: &str = "PIONEER/USBANLZ/P1/ANLZ0000.DAT";
 const LIBRARY: &str = "PIONEER/rekordbox/export.pdb";
 
