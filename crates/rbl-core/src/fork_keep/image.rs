@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::durable::Publication;
+use crate::durable::{flush, Publication};
 
 /// Names that FAT keeps in its short form, so that they can be found there.
 const JOURNAL: &str = "JOURNAL";
@@ -241,7 +241,7 @@ fn a_new_folder_and_a_new_song_under_two_names_harm_nothing_on_a_real_stick() {
                 let mut at = 0;
                 while let Ok(written) = big.write_at(&[7; 1 << 16], at) { at += written as u64; }
                 assert!(at > 30 << 20, "{how}: only {at} bytes were free");
-                big.sync_all().unwrap();
+                flush(&big).unwrap();
             }
             assert_eq!(image.dead(image.layout().3, ""), Vec::<String>::new(), "{how}: names for a place that is free");
             image.mark(true);
