@@ -116,6 +116,8 @@ fn make_tracks(source: &Path, count: usize, audio_bytes: usize, with_art: bool) 
     }
     let anlz_dat = rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish();
     let anlz_ext = rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish();
+    // With 1, every song has an artist's and an album's folder to itself.
+    let per_artist: usize = std::env::var("SPEED_PER_ARTIST").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
     let mut tracks = Vec::with_capacity(count);
     let mut art_paths = Vec::new();
     if with_art {
@@ -141,8 +143,8 @@ fn make_tracks(source: &Path, count: usize, audio_bytes: usize, with_art: bool) 
         (0..audio_bytes).map(|k| (k.wrapping_mul(31) & 0xff) as u8).collect()
     };
     for i in 0..count {
-        let artist = format!("Artist {:02}", i / 10);
-        let album = format!("Album {:02}", i / 5);
+        let artist = format!("Artist {:02}", i / per_artist);
+        let album = format!("Album {:02}", i / per_artist.min(5));
         let audio = source.join(format!("track_{i:04}.mp3"));
         let anlz_dir = source.join("anlz").join(format!("t{i:04}"));
         let dat = anlz_dir.join("ANLZ0000.DAT");
