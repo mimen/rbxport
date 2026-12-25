@@ -15,8 +15,8 @@
 //! that goes too.
 //!
 //! In the switch-over only such a folder moves whole, to the very place it was
-//! made for. The journal says which those are ([`HOME`]). In every other case
-//! the folder is made in the library, and only files move to it.
+//! made for. The journal says which those are ([`HOME`]). In every other case,
+//! and after every pull, the folder is made in the library, and only files move to it.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -245,11 +245,18 @@ fn clear(root: &Path, journal: &Path, places: BTreeSet<PathBuf>) -> std::io::Res
 }
 
 /// For a publication that brings `paths`. Only one that goes on or back makes such folders, and not to stage in them.
+///
+/// Nothing in it moves whole any more either. A repair of the pulled stick has made each folder note where it is in the
+/// journal, and nothing here tells whether there was one.
 pub(super) fn clear_journal<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
     if !needed(root) { return Ok(()); }
     // Settling makes a folder beside the record for what it keeps, also for a publication that brings no record.
     let keeps = ["PIONEER/rbxport", ".PIONEER/rbxport"].map(PathBuf::from);
-    clear(root, journal, paths.flat_map(|path| path.ancestors().skip(1)).map(Path::to_owned).chain(keeps).collect())
+    clear(root, journal, paths.flat_map(|path| path.ancestors().skip(1)).map(Path::to_owned).chain(keeps).collect())?;
+    match std::fs::remove_file(journal.join(HOME)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        done => done.and_then(|()| left(Some(journal))),
+    }
 }
 
 /// For an old `stage`: in the folders of the library that it brings something for, and in those that a sync makes others
