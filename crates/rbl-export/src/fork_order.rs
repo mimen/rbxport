@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rbl_core::durable::Publication;
 
+use crate::prepared_audio::{AudioPreparation, ReadyAudio};
 use crate::{fork_sources, incremental, Manifest, ManifestTrack, SourceTrack};
 
 /// The player libraries, in the order they switch over. Each one's `-wal` and
@@ -67,6 +68,34 @@ pub(crate) fn cue_folder(publication: &Publication, files: &[PathBuf], root_name
         return Ok(());
     }
     publication.make_folders(&[&folder])
+}
+
+/// Makes the folders in the stage that the stick doesn't have yet, before the first file is staged. Each has to be made on
+/// the stick first (`rbl_core`'s `fork_keep/beside.rs`), and here all of them take one short moment. What is not known yet
+/// is made when it is needed: a further folder of covers, or cues for a song whose folder is gone from the stick.
+pub(crate) fn new_folders(
+    publication: &Publication, root_name: &str, tracks: &[SourceTrack],
+    audio: &[crate::Result<AudioPreparation<ReadyAudio>>], previous: Option<&Manifest>,
+) -> std::io::Result<()> {
+    let known: BTreeSet<&str> = previous.into_iter().flat_map(|manifest| &manifest.tracks).map(|old| old.anlz_dir.as_str()).collect();
+    let ready = || tracks.iter().zip(audio).filter_map(|(track, audio)| if let Ok(AudioPreparation::Ready(audio)) = audio { Some((track, audio)) } else { None });
+    let songs = ready().filter(|(_, audio)| audio.writes_audio()).filter_map(|(_, audio)| Path::new(&audio.placement.place.audio).parent());
+    let cues = ready().filter(|(track, _)| !track.analysis.is_empty()).map(|(_, audio)| audio.placement.place.anlz_dir.as_str()).filter(|folder| !known.contains(folder)).map(Path::new);
+    let covers = tracks.iter().any(|track| track.artwork.is_some()).then_some("Artwork");
+    let root = Path::new(root_name);
+    publication.stage_folders(songs.chain(cues).map(on_stick).chain(covers.into_iter().chain(["rbxport"]).map(|name| root.join(name))))
+}
+
+/// As [`new_folders`], for the XDJ-R1's own files. They are always in `PIONEER`.
+pub(crate) fn new_r1_folders(publication: &Publication, tracks: &[crate::OneLibraryTrack]) -> std::io::Result<()> {
+    let cues = tracks.iter().map(|track| on_stick(Path::new(&crate::analysis_directory(&track.audio_path, "PIONEER"))));
+    let covers = tracks.iter().filter(|track| track.image_id != 0).filter_map(|track| Path::new(&crate::artwork_path(track.image_id, "a", false)).parent().map(on_stick));
+    publication.stage_folders(cues.chain(covers).chain([PathBuf::from("PIONEER/DBH")]))
+}
+
+/// A path of the libraries, from the top of the stick.
+fn on_stick(path: &Path) -> PathBuf {
+    path.strip_prefix("/").unwrap_or(path).to_owned()
 }
 
 /// The old names of songs that only change their name. Removing them in this

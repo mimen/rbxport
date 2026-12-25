@@ -117,6 +117,8 @@ pub struct Stick {
     pub watch: bool,
     /// The name whose making starts the watch.
     pub watch_from: Option<PathBuf>,
+    /// The folder that each folder was made in. FAT notes it in the folder, and macOS leaves that when the folder moves.
+    born: BTreeMap<u64, u64>,
     /// Removals of one of two names for one place.
     pub harm: Vec<String>,
     seen: HashSet<State>,
@@ -174,7 +176,7 @@ impl Stick {
         let mut stick = Self {
             root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), flushed: BTreeMap::new(),
             pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: None, intent: INTENT,
-            watch: true, watch_from: None, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
+            watch: true, watch_from: None, born: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
         };
         for (twin, real) in &stick.twins {
             stick.stands_for.insert(node(twin).unwrap(), node(real).unwrap());
@@ -192,6 +194,7 @@ impl Stick {
             let path = entry.path();
             let id = self.id(&path).unwrap();
             names.insert(entry.file_name(), id);
+            if path.is_dir() { let above = self.id(folder).unwrap(); self.born.insert(id, above); }
             if self.scraps.contains(&path) || self.twins.iter().any(|(twin, _)| *twin == path) {
                 continue;
             }
@@ -340,9 +343,22 @@ impl Stick {
         let Some(path) = self.real_name(path) else { return Err(EINVAL) };
         make(&path)?;
         let (slot, id) = (self.slot(&path), self.id(&path));
+        if let Some(id) = id { self.born.insert(id, slot.0); }
         self.change(slot, id);
         self.told("make folder", &path);
         Ok(())
+    }
+
+    /// The folders of the library that were made in another folder than the one they are in.
+    pub fn astray(&self) -> Vec<PathBuf> {
+        let (mut found, mut left) = (Vec::new(), vec![self.root.clone()]);
+        while let Some(folder) = left.pop() {
+            for path in std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with(".rbxport-")) {
+                if self.born.get(&self.id(&path).unwrap()) != self.id(&folder).as_ref() { found.push(path.strip_prefix(&self.root).unwrap().to_owned()); }
+                left.push(path);
+            }
+        }
+        found
     }
 
     /// The bytes of a file, or the names in a folder, are on the stick.
@@ -439,7 +455,7 @@ impl Stick {
             let text = name.to_string_lossy();
             // This one holds a time, by which nothing another program wrote is told from the stick's own here.
             if text.starts_with(".seen-") { plain.insert(".seen-1799999999".into(), *id); continue; }
-            let name = [".tmp", ".rbxport-staging-", ".rbxport-publication-also-", ".rbxport-retired-", ".rbxport-damaged-", ".rbxport-lost-", ".parting-", ".twice-", ".theirs-", ".folder-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
+            let name = [".tmp", ".rbxport-staging-", ".rbxport-publication-also-", ".rbxport-retired-", ".rbxport-damaged-", ".rbxport-lost-", ".parting-", ".twice-", ".theirs-", ".folder-", ".rbxport-new-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
                 (1..).map(|n| OsString::from(format!("{start}{n}"))).find(|name| !plain.contains_key(name)).unwrap()
             });
             plain.insert(name, *id);
@@ -505,7 +521,7 @@ impl Stick {
         Self {
             root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(),
             flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: self.room, intent: self.intent,
-            watch: false, watch_from: None, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
+            watch: false, watch_from: None, born: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
         }
     }
 }

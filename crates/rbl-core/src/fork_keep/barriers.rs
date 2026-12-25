@@ -75,6 +75,36 @@ fn new_folders_are_on_the_drive_before_the_first_one_moves_into_place() {
     assert_eq!(log.iter().filter(|did| **did == Did::Barrier).count(), 1);
 }
 
+/// On FAT each is made in the folder it is for. One for the stage goes there before a file is staged in it, so nothing is
+/// lost with it, and no barrier is needed.
+#[test]
+fn on_fat_a_new_folder_is_on_the_drive_before_it_gets_its_name() {
+    let _fat = beside::tests::on_fat(true);
+    let root = tempfile::tempdir().unwrap();
+    let publication = Publication::new(root.path(), ".journal").unwrap();
+    let renamed = |log: &[Did]| log.iter().filter_map(|did| if let Did::Rename(to) = did { Some(to.clone()) } else { None }).collect::<Vec<_>>();
+    let count = |log: &[Did], what: fn(&Did) -> bool| log.iter().filter(|did| what(did)).count();
+    let ((), log) = during(|| publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new)).unwrap());
+    assert_eq!(renamed(&log), ["Contents", "PIONEER"].map(|folder| root.path().join(folder)));
+    let moves = first(&log, |did| matches!(did, Did::Rename(_)));
+    assert!(["Contents", "PIONEER", "PIONEER/rekordbox"].iter().all(|folder| log[..moves].contains(&Did::Flush(number(root.path().join(folder).metadata())))));
+    assert!(settled(&log, moves), "it moves ahead of the barrier: {:?}", &log[..=moves]);
+    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (1, 2 + 3 + 1 + 2));
+
+    let new = ["Contents/A/One", "Contents/A/Two", "Contents/B/One", "PIONEER/USBANLZ/P1/0001", "PIONEER/USBANLZ/P2/0002"];
+    let ((), log) = during(|| publication.stage_folders(new.map(PathBuf::from)).unwrap());
+    assert_eq!(renamed(&log), ["Contents/A", "Contents/B", "PIONEER/USBANLZ"].map(|folder| publication.stage().join(folder)));
+    // What leads recovery to them, each by itself, and the two folders of the library they were made in.
+    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (0, 4 + 3 + 2));
+    let moves = first(&log, |did| matches!(did, Did::Rename(_)));
+    let lead = [root.path().to_owned(), publication.stage().to_owned(), publication.stage().join("Contents"), publication.stage().join("PIONEER")];
+    assert!(lead.iter().all(|folder| log[..moves].contains(&Did::Flush(number(folder.metadata())))));
+    let names = |folder: &str| std::fs::read_dir(root.path().join(folder)).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
+    assert_eq!((names("Contents"), names("PIONEER")), (BTreeSet::new(), ["rekordbox".to_owned()].into()), "a name is left");
+    let ((), log) = during(|| for folder in new { stage_folder(publication.stage(), &publication.stage().join(folder)).unwrap(); });
+    assert_eq!((renamed(&log), publication.stage().join(new[4]).is_dir()), (Vec::new(), true), "what is in them is made with the files");
+}
+
 const CUES: &str = "PIONEER/USBANLZ/P1/ANLZ0000.DAT";
 const LIBRARY: &str = "PIONEER/rekordbox/export.pdb";
 
