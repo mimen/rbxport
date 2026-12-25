@@ -13,6 +13,9 @@
 //!   name that nothing removes, for a place that something new can take. The
 //!   next repair can cut that down. So it counts as [`Stick::harm`].
 //! - What was being made can stay as a name that answers EINVAL to all.
+//! - Or a folder's name and place are there and its own list is not. macOS
+//!   shows an empty folder and lets files be made in it. The next repair
+//!   finds no `.` in it, and makes it a file without bytes ([`Thing::Hollow`]).
 #![allow(unsafe_code, unused_unsafe)]
 // `open` and `fcntl` below spell out where arm64 passes a variable argument. Newer Rust checks for the C form.
 #![allow(unknown_lints, invalid_runtime_symbol_definitions)]
@@ -34,9 +37,16 @@ pub const INTENT: u64 = 1_720_000_000;
 pub const LATE: u64 = 1_750_000_000;
 const NOW: u64 = 1_760_000_000;
 
+/// Where a folder is that the stick has no more: see [`Thing::Away`].
+const GONE: &str = "gone";
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Thing {
     Folder,
+    /// A folder whose own list never got on the stick. It is one until a repair.
+    Hollow,
+    /// A folder that notes another one than it is in, here with where that is. A repair writes the right one.
+    Away(PathBuf),
     /// The same folder as the one at this path.
     SameFolder(PathBuf),
     File { bytes: Arc<Vec<u8>>, time: u64 },
@@ -44,6 +54,12 @@ pub enum Thing {
     SameFile(PathBuf),
     /// Only a name; `true` for a folder.
     Scrap(bool),
+}
+
+impl Thing {
+    pub fn is_folder(&self) -> bool {
+        matches!(self, Self::Folder | Self::Hollow | Self::Away(_))
+    }
 }
 
 /// All that is on a stick, by path. Parents sort before what they hold.
@@ -60,6 +76,8 @@ pub mod saved {
         let row = |(path, thing): (&PathBuf, &Thing)| -> Row {
             let (kind, text, time) = match thing {
                 Thing::Folder => ('d', String::new(), 0),
+                Thing::Hollow => ('h', String::new(), 0),
+                Thing::Away(home) => ('a', home.to_str().unwrap().to_owned(), 0),
                 Thing::SameFolder(real) => ('D', real.to_str().unwrap().to_owned(), 0),
                 Thing::File { bytes, time } => ('f', String::from_utf8(bytes.to_vec()).unwrap(), *time),
                 Thing::SameFile(real) => ('F', real.to_str().unwrap().to_owned(), 0),
@@ -73,6 +91,8 @@ pub mod saved {
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<State, D::Error> {
         Ok(Vec::<Row>::deserialize(from)?.into_iter().map(|(path, kind, text, time)| (path, match kind {
             'd' => Thing::Folder,
+            'h' => Thing::Hollow,
+            'a' => Thing::Away(text.into()),
             'D' => Thing::SameFolder(text.into()),
             'f' => Thing::File { bytes: Arc::new(text.into_bytes()), time },
             'F' => Thing::SameFile(text.into()),
@@ -106,6 +126,7 @@ pub struct Stick {
     stands_for: BTreeMap<u64, u64>,
     /// `true` for a folder.
     scrap_nodes: BTreeMap<u64, bool>,
+    hollow: BTreeSet<u64>,
     flushed: BTreeMap<u64, BTreeMap<OsString, u64>>,
     pending: Vec<Change>,
     files: BTreeMap<u64, (Arc<Vec<u8>>, u64)>,
@@ -119,6 +140,8 @@ pub struct Stick {
     pub watch_from: Option<PathBuf>,
     /// The folder that each folder was made in. FAT notes it in the folder, and macOS leaves that when the folder moves.
     born: BTreeMap<u64, u64>,
+    /// Whether that and a missing list matter: exFAT has no `.` and `..`.
+    pub fat: bool,
     /// Removals of one of two names for one place.
     pub harm: Vec<String>,
     seen: HashSet<State>,
@@ -129,9 +152,16 @@ pub struct Stick {
 
 thread_local! {
     /// A name as recovery may spell it, and as the stick has it. A Mac finds a file by either.
-    pub static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
+    static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
     static ON: Cell<bool> = const { Cell::new(false) };
     static STICK: RefCell<Option<Stick>> = const { RefCell::new(None) };
+}
+
+/// Until this goes out of scope, [`SPELLED`] is `names`.
+pub struct Until(Option<[&'static str; 2]>);
+pub fn spelled(names: Option<[&'static str; 2]>) -> Until { Until(SPELLED.replace(names)) }
+impl Drop for Until {
+    fn drop(&mut self) { SPELLED.set(self.0); }
 }
 
 /// Runs `work` with every system call on this thread going to `stick`.
@@ -157,7 +187,7 @@ impl Stick {
         for (path, thing) in state {
             let at = root.join(path);
             match thing {
-                Thing::Folder => std::fs::create_dir(&at).unwrap(),
+                Thing::Folder | Thing::Hollow | Thing::Away(_) => std::fs::create_dir(&at).unwrap(),
                 Thing::SameFolder(real) => {
                     std::fs::create_dir(&at).unwrap();
                     twins.push((at, root.join(real)));
@@ -174,15 +204,20 @@ impl Stick {
             }
         }
         let mut stick = Self {
-            root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), flushed: BTreeMap::new(),
+            root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), hollow: BTreeSet::new(), flushed: BTreeMap::new(),
             pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: None, intent: INTENT,
-            watch: true, watch_from: None, born: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
+            watch: true, watch_from: None, born: BTreeMap::new(), fat: false, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
         };
         for (twin, real) in &stick.twins {
             stick.stands_for.insert(node(twin).unwrap(), node(real).unwrap());
         }
         stick.scrap_nodes = stick.scraps.iter().map(|path| (node(path).unwrap(), path.is_dir())).collect();
+        stick.hollow = state.iter().filter(|(_, thing)| **thing == Thing::Hollow).map(|(path, _)| node(&root.join(path)).unwrap()).collect();
         stick.scan(&root.to_owned());
+        for (path, thing) in state {
+            // One that is gone by now has no number that any other has.
+            if let Thing::Away(home) = thing { stick.born.insert(node(&root.join(path)).unwrap(), if home == Path::new(GONE) { 0 } else { stick.id(&root.join(home)).unwrap() }); }
+        }
         stick
     }
 
@@ -438,6 +473,7 @@ impl Stick {
                 let mut state = State::new();
                 let mut places = BTreeMap::new();
                 let any = self.draw(&names, self.id(&self.root).unwrap(), Path::new(""), unflushed, &mut places, &mut state);
+                self.homes(&places, &mut state);
                 if self.seen.insert(state.clone()) {
                     self.states.push((state, format!("{} {pick:?} {}", self.last, match unflushed { Unflushed::Whole => "", Unflushed::Empty => "empty", Unflushed::Scrap => "scrap" })));
                 }
@@ -478,7 +514,8 @@ impl Stick {
             if !whole && unflushed == Unflushed::Scrap {
                 state.insert(path, Thing::Scrap(folder));
             } else if folder {
-                state.insert(path.clone(), Thing::Folder);
+                let hollow = self.fat && (self.hollow.contains(&id) || !whole && unflushed == Unflushed::Empty);
+                state.insert(path.clone(), if hollow { Thing::Hollow } else { Thing::Folder });
                 if whole || unflushed == Unflushed::Whole {
                     any |= self.draw(names, id, &path, unflushed, places, state);
                 }
@@ -488,6 +525,17 @@ impl Stick {
             }
         }
         any
+    }
+
+    /// Tells the folders in `state` that note another one, by where each folder is.
+    fn homes(&self, places: &BTreeMap<u64, PathBuf>, state: &mut State) {
+        if !self.fat { return; }
+        let root = self.id(&self.root).unwrap();
+        let at = |id: &u64| if *id == root { Some(Path::new("")) } else { places.get(id).map(PathBuf::as_path) };
+        for (id, path) in places {
+            let Some(home) = self.born.get(id) else { continue };
+            if state.get(path) == Some(&Thing::Folder) && at(home) != path.parent() { state.insert(path.clone(), Thing::Away(at(home).unwrap_or(Path::new(GONE)).to_owned())); }
+        }
     }
 
     /// Made as a folder and not flushed since; files are made by `open`, which is not followed.
@@ -513,15 +561,19 @@ impl Stick {
         let mut state = State::new();
         let mut stick = Self::again(self);
         stick.scan(&self.root);
-        stick.draw(&stick.flushed, stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut BTreeMap::new(), &mut state);
+        // Where they were made is known here, and a look at them doesn't tell.
+        stick.born.clone_from(&self.born);
+        let mut places = BTreeMap::new();
+        stick.draw(&stick.flushed, stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut places, &mut state);
+        stick.homes(&places, &mut state);
         state
     }
 
     fn again(&self) -> Self {
         Self {
-            root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(),
+            root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(), hollow: self.hollow.clone(),
             flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: self.room, intent: self.intent,
-            watch: false, watch_from: None, born: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
+            watch: false, watch_from: None, born: BTreeMap::new(), fat: self.fat, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
         }
     }
 }

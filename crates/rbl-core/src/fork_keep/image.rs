@@ -373,8 +373,8 @@ fn a_stick_that_fills_up_meanwhile_is_as_it_was() {
         assert_eq!((names(""), names("Contents")), before, "{room}: {error}");
     }
     eprintln!("the stick was full {early} times before the switch-over and {late} times after it began");
-    // Seven new folders, each of a block.
-    assert!(early >= 7, "{early}");
+    // The folders for the cues are four new ones, each of a block. Those of the songs gave theirs back by then.
+    assert!(early >= 4, "{early}");
     for file in files { assert!(std::fs::read(stick.0.join(file)).unwrap() == song(file), "{file}"); }
     drop((big, stick));
     assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
