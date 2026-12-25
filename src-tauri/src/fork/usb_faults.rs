@@ -1024,3 +1024,22 @@ async fn copies_from_the_released_app_are_proven_by_the_host_and_not_fetched_aga
         world.as_the_host_would(&outcome, "from the released app's copies").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
+    let world = World::new(|_, _| None).await;
+    world.sync().await.unwrap();
+    let song = std::fs::canonicalize(world.dir.path().join("music/Träck 1.wav")).unwrap();
+    // Takes half a minute to read, as a long song on a slow drive does.
+    std::fs::OpenOptions::new().write(true).open(&song).unwrap().set_len(60_000_000_000).unwrap();
+    let open = || !std::process::Command::new("/usr/sbin/lsof").arg("-t").arg(&song).output().unwrap().stdout.is_empty();
+    let path = world.dir.path().join("music/Träck 1.wav");
+    let asked = reqwest::Client::new().head(format!("{}/usb/file", world.host.base)).query(&[("path", path.to_str().unwrap()), ("hash", "1")]).bearer_auth("t").header("x-rbxport-compat", "1")
+        .timeout(Duration::from_secs(1)).send();
+    let (asked, reading) = tokio::join!(asked, async { tokio::time::sleep(Duration::from_millis(500)).await; open() });
+    assert!(reading && asked.unwrap_err().is_timeout());
+    let since = Instant::now();
+    while open() && since.elapsed() < Duration::from_secs(10) { tokio::time::sleep(Duration::from_millis(100)).await }
+    println!("let go after {:?}", since.elapsed());
+    assert!(!open(), "it reads on");
+}
