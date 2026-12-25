@@ -16,6 +16,9 @@ pub(crate) enum Did {
     Barrier,
     /// A name on the stick or in the journal was given to a file.
     Rename(PathBuf),
+    /// Recovery made a note, or removed a file or a note.
+    Make(PathBuf),
+    Remove(PathBuf),
     /// The stage, with all these files and folders in it, is about to become the journal.
     Journal(BTreeSet<u64>),
     /// The journal is about to stop being one.
@@ -30,6 +33,18 @@ thread_local! {
 
 pub(crate) fn note(did: impl FnOnce() -> Did) {
     LOG.with_borrow_mut(|log| if let Some(log) = log { log.push(did()); });
+}
+
+/// Runs `work`, and gives what was done in it.
+pub(crate) fn during<T>(work: impl FnOnce() -> T) -> (T, Vec<Did>) {
+    LOG.set(Some(Vec::new()));
+    let done = work();
+    (done, LOG.take().unwrap_or_default())
+}
+
+/// Whether all that went before `at` is on the stick by then: a barrier is the last thing that happened.
+pub(crate) fn settled(log: &[Did], at: usize) -> bool {
+    log[..at].last() == Some(&Did::Barrier)
 }
 
 /// The number of a file, which it keeps under another name.
@@ -83,22 +98,17 @@ mod tests {
         std::fs::write(root.join(path), text).unwrap();
     }
 
-    /// Whether all that went before `at` is on the stick by then: a barrier is the last thing that happened.
-    fn settled(log: &[Did], at: usize) -> bool {
-        log[..at].last() == Some(&Did::Barrier)
-    }
-
     #[test]
     fn every_step_that_relies_on_a_barrier_comes_right_after_one() {
         let root = tempfile::tempdir().unwrap();
         for (path, before, _) in FILES { if before { put(root.path(), path, &format!("old {path}")); } }
         let publication = Publication::new(root.path(), ".journal").unwrap();
         for (path, _, after) in FILES { if after { put(publication.stage(), path, &format!("new {path}")); } }
-        LOG.set(Some(Vec::new()));
-        publication.commit_retained_staged_checked(&FILES.map(|(path, ..)| PathBuf::from(path)), &BTreeSet::new(), || std::io::Result::Ok(())).unwrap();
-        publication.seal(Path::new(RECORD), b"sealed").unwrap();
-        publication.finalize().unwrap();
-        let log = LOG.take().unwrap();
+        let ((), log) = during(|| {
+            publication.commit_retained_staged_checked(&FILES.map(|(path, ..)| PathBuf::from(path)), &BTreeSet::new(), || std::io::Result::Ok(())).unwrap();
+            publication.seal(Path::new(RECORD), b"sealed").unwrap();
+            publication.finalize().unwrap();
+        });
 
         let find = |what: &dyn Fn(&Did) -> bool| log.iter().position(what).unwrap();
         let journal = find(&|did| matches!(did, Did::Journal(_)));

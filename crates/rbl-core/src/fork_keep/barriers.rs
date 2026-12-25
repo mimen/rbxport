@@ -1,0 +1,34 @@
+//! Where recovery relies on a drive barrier and not only on an `fsync`: see
+//! `fork_fast/order.rs`, which notes what is done.
+
+use super::*;
+use crate::fork_fast::order::{during, number, settled, Did};
+
+/// A stick with `song` under two names, one in the library and one in the journal.
+fn doubled_song() -> (tempfile::TempDir, [PathBuf; 3]) {
+    let root = tempfile::tempdir().unwrap();
+    let (journal, song) = (root.path().join(".journal"), root.path().join("Contents/song.mp3"));
+    let kept = journal.join(".previous/Contents/song.mp3");
+    for folder in [&song, &kept] { std::fs::create_dir_all(folder.parent().unwrap()).unwrap(); }
+    std::fs::write(&song, b"song").unwrap();
+    std::fs::hard_link(&song, &kept).unwrap();
+    (root, [journal, song, kept])
+}
+
+fn first(log: &[Did], what: impl Fn(&Did) -> bool) -> usize {
+    log.iter().position(what).unwrap_or_else(|| panic!("it was never done: {log:?}"))
+}
+
+fn is_note(path: &Path, kind: &str) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(kind))
+}
+
+#[test]
+fn a_note_is_there_under_its_name_before_anything_is_done_by_it() {
+    let (root, [journal, song, kept]) = doubled_song();
+    let ((), log) = during(|| part(root.path(), &journal, [&song, &kept]).unwrap());
+    let gone = first(&log, |did| *did == Did::Remove(song.clone()));
+    assert!(settled(&log, gone), "the first name goes ahead of the barrier: {:?}", &log[..=gone]);
+    assert!(log[..gone].contains(&Did::Flush(number(journal.metadata()))), "the note's own name is part of it");
+    assert!(!song.exists() && !kept.exists());
+}

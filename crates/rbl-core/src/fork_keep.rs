@@ -94,6 +94,8 @@ fn no_room(error: &std::io::Error) -> bool {
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    crate::fork_fast::order::note(|| crate::fork_fast::order::Did::Remove(path.to_owned()));
     in_stored_form(path, |path| std::fs::remove_file(path)).map_err(at("remove", path))
 }
 
@@ -137,6 +139,8 @@ fn aside(journal: &Path, kind: &str, path: &Path) -> std::io::Result<PathBuf> {
 pub(crate) fn note(journal: &Path, name: &str) -> std::io::Result<()> {
     let note = journal.join(name);
     if note.try_exists()? { return Ok(()); }
+    #[cfg(test)]
+    crate::fork_fast::order::note(|| crate::fork_fast::order::Did::Make(note.clone()));
     std::fs::File::create(note)?;
     sync_dir(journal)
 }
@@ -152,8 +156,10 @@ fn write_note(journal: &Path, kind: &str, bytes: &[u8]) -> std::io::Result<PathB
     let note = free_name(journal, kind)?;
     let mut file = std::fs::File::create(&note)?;
     file.write_all(bytes)?;
-    flush(&file)?;
+    plain_sync(&file)?;
     left(Some(journal))?;
+    // The barrier is last, so it is for the note's name as well. A file is asked for it: not every stick flushes a folder.
+    flush(&file)?;
     Ok(note)
 }
 
@@ -837,6 +843,10 @@ mod pulls;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::unwrap_used)]
 mod stick;
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod barriers;
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
