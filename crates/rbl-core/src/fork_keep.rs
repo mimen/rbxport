@@ -362,7 +362,7 @@ impl Notes {
     /// Whether a song only one set has stays on the stick, though the publication goes on without it, or `back`.
     /// A library that stays as another program wrote it may list it. The same goes for its cues and its cover.
     pub(crate) fn stays(&self, path: &Path, back: bool) -> bool {
-        self.lists.is_some_and(|lists| lists != if back { Lists::Old } else { Lists::New }) && !is_catalog_or_record(path)
+        !crate::fork_keep::broken("songs-never-stay") && self.lists.is_some_and(|lists| lists != if back { Lists::Old } else { Lists::New }) && !is_catalog_or_record(path)
     }
 
     /// Whether a renamed song that can only have one name keeps its new one, though the rest goes back.
@@ -724,7 +724,7 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 /// What recovery does before all else: `paths` are the files of the publication.
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     let paths: Vec<&Path> = paths.collect();
-    drop_emptied(root, journal, paths.iter().copied(), moves)?;
+    if !crate::fork_keep::broken("repair-ignored") { drop_emptied(root, journal, paths.iter().copied(), moves)?; }
     drop_cut(root, journal, &paths)?;
     finish_partings(root, journal)?;
     part_kept(root, journal)?;
@@ -3307,4 +3307,9 @@ mod tests {
             assert_eq!(recovered.is_ok(), !wrong);
         }
     }
+}
+
+/// Test only: whether this run leaves that part out, to see that the pull model notices.
+pub(crate) fn broken(part: &str) -> bool {
+    std::env::var("BREAK").is_ok_and(|named| named == part)
 }

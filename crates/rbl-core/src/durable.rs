@@ -1617,8 +1617,10 @@ impl Publication {
                             fork_keep::make_folders(root, journal, parent).map_err(at("create the folder", parent))?;
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
+                        if !crate::fork_keep::broken("flush-left-out") {
                         fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
+                        }
                     }
                 } else if (mode != FinishMode::Publish || notes.settling()) && entry.had_target == Some(true) && fork_keep::is_cover(&entry.path) && !previous.try_exists()? && !notes.lost(&entry.path) {
                     covers.push(entry.path.clone()); // fork: pulled sticks. Old, new or gone: the next sync writes it from the library.
