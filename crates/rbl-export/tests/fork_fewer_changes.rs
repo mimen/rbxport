@@ -1,7 +1,7 @@
 //! A sync changes no more on a stick than it has to, and still sees what
 //! happened to it since the last one.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rbl_anlz::cues::ExportCue;
 use rbl_export::{export_with_options, ExportOptions, ExportReport, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
@@ -153,4 +153,130 @@ fn a_song_that_went_missing_or_changed_or_leads_off_the_stick_is_still_noticed()
     let refused = sync(stick.path(), &tracks, |_, _| {}).unwrap_err().to_string();
     assert!(refused.contains("outside the USB"), "{refused}");
     assert_eq!(std::fs::read(away.join("Album/song 1.mp3")).unwrap(), right(1));
+}
+
+const JOURNAL: &str = ".rbxport-publication";
+
+fn copy_of(folder: &Path, to: &Path) {
+    assert!(std::process::Command::new("cp").arg("-Rp").arg(folder).arg(to).status().unwrap().success());
+}
+
+fn move_to(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::rename(from, to).unwrap();
+}
+
+/// Takes the last steps of the switch on `stick` back, so that it is as it was after `done` of them. With `half`,
+/// the next one had begun: the file it replaces is copied aside. Gives the number of steps.
+fn pull_back(stick: &Path, done: usize, half: bool) -> usize {
+    let journal = stick.join(JOURNAL);
+    let steps: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json")).unwrap()).unwrap();
+    for step in steps[done.min(steps.len())..].iter().rev() {
+        let path = step["path"].as_str().unwrap();
+        let (target, previous) = (stick.join(path), journal.join(".previous").join(path));
+        if step["present"].as_bool().unwrap() { move_to(&target, &journal.join(path)); }
+        if previous.exists() { move_to(&previous, &target); }
+    }
+    if let Some(next) = steps.get(done).filter(|next| half && !next["path"].as_str().unwrap().ends_with("manifest.json")) {
+        let path = next["path"].as_str().unwrap();
+        if stick.join(path).exists() { copy_of(&stick.join(path), &journal.join(".previous").join(path)); }
+    }
+    steps.len()
+}
+
+/// Another program's file at `path`: written now, some time after the sync.
+fn written_later(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+}
+
+/// Only `exportLibrary.db` and the cues are switched, so both sets have the same `export.pdb`.
+#[test]
+fn a_pull_while_one_library_is_switched_leaves_the_others_right() {
+    let (home, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (stick, seen) = (place.path().join("stick"), place.path().join("seen"));
+    std::fs::create_dir(&stick).unwrap();
+    let mut tracks = library(home.path());
+    sync(&stick, &tracks, |_, _| {}).unwrap();
+    let of = |stick: &Path| SAME.map(|name| std::fs::read(stick.join("PIONEER/rekordbox").join(name)).unwrap());
+    let held = of(&stick);
+    // Another program's own `export.pdb`, which a library with another title gives.
+    let theirs = {
+        let other = place.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let mut tracks = tracks.clone();
+        tracks[1].title = "Theirs".into();
+        sync(&other, &tracks, |_, _| {}).unwrap();
+        std::fs::read(other.join("PIONEER/rekordbox/export.pdb")).unwrap()
+    };
+    assert_ne!(theirs, held[0]);
+
+    change_a_cue(&mut tracks, 20_000);
+    let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
+    let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+    let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
+    export_with_options(&stick, &tracks, &[list], &[], &options, &mut |progress| {
+        if progress.stage == "finalizing" && !seen.exists() { copy_of(&stick, &seen); }
+    }).unwrap();
+    let record = std::fs::read_to_string(seen.join(JOURNAL).join("publication.json")).unwrap();
+    assert!(record.contains("exportLibrary.db\"") && SAME.iter().all(|name| !record.contains(name)), "{record}");
+
+    let steps = pull_back(&seen, usize::MAX, false);
+    for (done, half) in (0..=steps).flat_map(|done| [(done, false), (done, true)]) {
+        // What was written since matters no more halfway than between two steps.
+        for since in if half { &["nothing"][..] } else { &["nothing", "the same bytes", "other bytes"] }.iter().copied() {
+            let at = format!("pulled after {done} of {steps} steps, halfway into the next: {half}, then {since} written");
+            let pulled = place.path().join("pulled");
+            copy_of(&seen, &pulled);
+            pull_back(&pulled, done, half);
+            assert_eq!(of(&pulled), held, "{at}");
+            assert!(rbl_export::verify(&pulled).unwrap().is_ok(), "{at}: as it is pulled");
+            let pdb = pulled.join("PIONEER/rekordbox/export.pdb");
+            match since { "the same bytes" => written_later(&pdb, &held[0]), "other bytes" => written_later(&pdb, &theirs), _ => {} }
+            let result = sync(&pulled, &tracks, |_, _| {});
+            if since == "other bytes" {
+                // Said as for any stick another program changed, and their file is not written over.
+                let refused = result.unwrap_err().to_string();
+                assert!(refused.contains("'Theirs' changed on the USB. Import its changes before syncing"), "{at}: {refused}");
+                assert_eq!(std::fs::read(&pdb).unwrap(), theirs, "{at}");
+            } else {
+                result.unwrap_or_else(|error| panic!("{at}: {error}"));
+                assert_eq!(of(&pulled), held, "{at}");
+                assert!(rbl_export::verify(&pulled).unwrap().is_ok(), "{at}");
+                assert!(sync(&pulled, &tracks, |_, _| {}).unwrap().up_to_date, "{at}: with the new cue");
+            }
+            std::fs::remove_dir_all(&pulled).unwrap();
+        }
+    }
+}
+
+#[test]
+fn another_program_writing_a_library_during_the_sync_is_told_apart_by_its_bytes() {
+    let (home, stick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut tracks = library(home.path());
+    sync(stick.path(), &tracks, |_, _| {}).unwrap();
+    let libraries = stick.path().join("PIONEER/rekordbox");
+    let (pdb, database) = (libraries.join("export.pdb"), libraries.join("exportLibrary.db"));
+    let (held, before) = (std::fs::read(&pdb).unwrap(), std::fs::read(&database).unwrap());
+
+    // Other bytes: after the choice to leave the file alone, and before anything on the stick changes.
+    change_a_cue(&mut tracks, 20_000);
+    let mut other = held.clone();
+    let last = other.len() - 1;
+    other[last] ^= 0xff;
+    let refused = sync(stick.path(), &tracks, |at, _| if at == "publishing" { written_later(&pdb, &other); }).unwrap_err().to_string();
+    assert!(refused.contains("device changed during sync"), "{refused}");
+    assert_eq!((std::fs::read(&pdb).unwrap(), std::fs::read(&database).unwrap()), (other, before), "nothing was switched");
+
+    // The same bytes: nothing changed, so the sync goes on and their file stays, with its time.
+    written_later(&pdb, &held);
+    let mut theirs = None;
+    sync(stick.path(), &tracks, |at, _| if at == "publishing" {
+        written_later(&pdb, &held);
+        theirs = Some((node(&pdb), std::fs::metadata(&pdb).unwrap().modified().unwrap()));
+    }).unwrap();
+    assert_eq!(Some((node(&pdb), std::fs::metadata(&pdb).unwrap().modified().unwrap())), theirs);
+    assert!(rbl_export::verify(stick.path()).unwrap().is_ok());
+    assert!(sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date, "a new time alone is no change");
 }
