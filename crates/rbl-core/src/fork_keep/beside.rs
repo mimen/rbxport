@@ -32,7 +32,7 @@ use crate::fork_fast::{is_folder, left};
 /// A folder that waits for its real name, in the folder it is for. A number follows.
 const HERE: &str = ".rbxport-new-";
 /// In the journal, a list of the new folders in it that were made in the folder of the library they are for.
-const HOME: &str = ".at-home";
+pub(super) const HOME: &str = ".at-home";
 
 /// Whether a folder on this stick notes the one it is in, and keeps that when it moves.
 pub(super) fn needed(root: &Path) -> bool {
