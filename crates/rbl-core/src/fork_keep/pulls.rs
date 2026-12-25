@@ -572,6 +572,22 @@ fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
     assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0"]);
 }
 
+/// The record's folder is new on a stick whose first sync was pulled. Settling another program's
+/// changes needs it before the record does, and a half-made one could never hold a record.
+#[test]
+fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let folder = Path::new("PIONEER/rbxport");
+    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+    for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with("rewritten") && !pull.state.contains_key(folder)) {
+        tried += 1;
+        for (state, at) in follow(pull, &plan, false, true, &synced).next {
+            assert!(!matches!(state.get(folder), Some(Thing::Scrap(_))), "{} > {at}", pull.trail);
+        }
+    }
+    assert!(tried > 0, "no pull left libraries without a record's folder");
+}
+
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();
