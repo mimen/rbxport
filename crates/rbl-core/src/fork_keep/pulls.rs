@@ -908,6 +908,12 @@ fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
     pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
 }
 
+/// What settling another program's changes takes off the library goes to a folder of its own, file by file.
+#[test]
+fn a_file_that_settling_keeps_has_one_place_of_its_own_when_that_is_pulled_too() {
+    pulled_again(|plan| plan.name == "a sync", |pull| pull.trail.ends_with(", then both libraries rewritten") && pull.trail.contains(" rename to Contents/N"));
+}
+
 /// Without room for a copy of either, both are only renamed.
 #[test]
 fn a_song_and_a_cover_left_under_two_names_give_way_when_recovery_is_pulled_too() {
