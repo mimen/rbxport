@@ -60,7 +60,7 @@ fn plans() -> [Plan; 4] {
         ("PIONEER/rekordbox/exportLibrary.db", "old library"),
         ("PIONEER/rekordbox/exportLibrary.db-shm", "old shm"),
         ("PIONEER/rekordbox/exportLibrary.db-wal", "old wal"),
-        ("PIONEER/rekordbox/export.pdb", "old pdb"),
+        ("PIONEER/rekordbox/export.pdb", "old export pdb"),
         (RECORD, "old record"),
     ]);
     let new = files(&[
@@ -73,8 +73,8 @@ fn plans() -> [Plan; 4] {
         ("PIONEER/USBANLZ/P2/ANLZ0000.DAT", "cues of new"),
         (COVER, "cover"),
         ("PIONEER/rekordbox/exportLibrary.db", "new library"),
-        ("PIONEER/rekordbox/exportExt.pdb", "new ext"),
-        ("PIONEER/rekordbox/export.pdb", "new pdb"),
+        ("PIONEER/rekordbox/exportExt.pdb", "new export ext"),
+        ("PIONEER/rekordbox/export.pdb", "new export pdb"),
         (RECORD, "new record"),
     ]);
     let moves = vec![("Contents/A/before.mp3", "Contents/C/after.mp3")];
@@ -160,13 +160,39 @@ fn with_guests(state: &State, over: bool) -> Option<State> {
 /// The time a player gives what it writes, whose clock was never set.
 const NO_CLOCK: u64 = 1_000_000_000;
 
-/// `state` after another program wrote these libraries anew at `time`. `None` where it did so before, or one is not whole.
-fn rewritten(state: &State, libraries: &[&str], time: u64) -> Option<State> {
+/// What the exporter tells of a library or cue file, for the texts that stand for them here: whether it is the beginning
+/// of one. Another program's is whole, also when it is short: see [`rewritten`].
+fn is_cut(path: &Path, _: u64) -> bool {
+    let whole = ["old library", "new library", "old export pdb", "new export pdb", "new export ext", "old cues", "new cues", "cues of new"];
+    std::fs::read(path).is_ok_and(|bytes| bytes.len() > 3 && whole.iter().any(|text| text.len() > bytes.len() && text.as_bytes().starts_with(&bytes)))
+}
+
+/// The states a repair can leave that cuts one library or cue file down to half, where the journal has a whole one or a
+/// rollback takes the file away.
+fn cut(state: &State, plan: &Plan) -> Vec<(State, String)> {
+    let has = |path: &Path| bytes_at(state, path);
+    if has(&Path::new(JOURNAL).join("publication.json")).is_none() { return Vec::new(); }
+    let files = plan.new.keys().filter(|path| path.starts_with("PIONEER/rekordbox") || path.starts_with("PIONEER/USBANLZ"));
+    files.filter_map(|path| {
+        let Some(Thing::File { bytes, time }) = state.get(path) else { return None };
+        let waits = has(&Path::new(JOURNAL).join(path)).is_some();
+        let (old, kept) = (plan.old.get(path), has(&Path::new(JOURNAL).join(".previous").join(path)));
+        let whole = kept.as_ref() == old && if waits { old == Some(&**bytes) } else { plan.new.get(path) == Some(&**bytes) };
+        if !whole || state.values().any(|thing| *thing == Thing::SameFile(path.clone())) { return None; }
+        let mut with = state.clone();
+        with.insert(path.clone(), Thing::File { bytes: Arc::new(bytes[..bytes.len() / 2].to_vec()), time: *time });
+        Some((with, format!(", then {} cut to half", path.display())))
+    }).collect()
+}
+
+/// `state` after another program wrote these libraries anew at `time`, and made them `short` or not. `None` where it did
+/// so before, or one is not whole.
+fn rewritten(state: &State, libraries: &[&str], time: u64, short: bool) -> Option<State> {
     let mut with = state.clone();
     for library in libraries.iter().map(PathBuf::from) {
         let Some(Thing::File { bytes, .. }) = state.get(&library) else { return None };
         if bytes.starts_with(b"their ") || state.values().any(|thing| *thing == Thing::SameFile(library.clone())) { return None; }
-        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time });
+        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..if short { 3 } else { bytes.len() }]].concat()), time });
     }
     Some(with)
 }
@@ -422,6 +448,7 @@ impl Pull {
 
 /// Recovers the stick `pull` left and syncs it again, unless one just like it was in `synced`.
 fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<HashSet<u64>>) -> Found {
+    super::cut_is_told_by(is_cut);
     let mut found = Found::default();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -491,7 +518,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         Ok(()) => {
             let last = stick.state();
             found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, plan, Some(&left))).map(|why| format!("after the next sync, {why}")));
-            if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
+            if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new export pdb".to_vec()) {
                 found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
             }
             for path in last.keys().filter(|path| path.components().count() == 1 && ours(path)) {
@@ -517,7 +544,7 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
         // Refusing the sync for this could refuse the one that makes room. The libraries are copied before it starts.
         return Some("cues move aside when the stick has no room for a copy of them, as upstream has it for every file");
     }
-    if plan.full && why.contains(" (old ") && why.contains("lists Contents/A/before.mp3, which is None") {
+    if plan.full && why.contains(" (old") && why.contains("lists Contents/A/before.mp3, which is None") {
         // `fork_order::old_names` keeps the old name until the end whenever both copies fit.
         return Some("a renamed song has one name at a time when the stick has no room for a second copy");
     }
@@ -553,10 +580,13 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
         for library in LIBRARIES {
-            if let Some(state) = rewritten(&state, &[library], LATE) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
+            if let Some(state) = rewritten(&state, &[library], LATE, false) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
         }
-        let both = rewritten(&state, &LIBRARIES, LATE);
-        if let Some(state) = rewritten(&state, &LIBRARIES, NO_CLOCK) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten by a player without a clock"), told: Vec::new() }); }
+        let both = rewritten(&state, &LIBRARIES, LATE, false);
+        if let Some(state) = rewritten(&state, &LIBRARIES, NO_CLOCK, false) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten by a player without a clock"), told: Vec::new() }); }
+        for (time, by) in [(LATE, ""), (NO_CLOCK, " by a player without a clock")] {
+            if let Some(state) = rewritten(&state, &LIBRARIES, time, true) { pulls.push(Pull { state, trail: format!("{at}, then both libraries made shorter{by}"), told: Vec::new() }); }
+        }
         // rekordbox writes both as soon as it sees the stick, and it can add songs.
         if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
         for (over, what) in [(false, "songs added"), (true, "songs written over")] {
@@ -572,6 +602,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
         }
         if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved"), told: Vec::new() }); }
         pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
+        pulls.extend(cut(&state, plan).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
         pulls.push(Pull { state, trail: at, told: Vec::new() });
     }
     pulls
@@ -612,7 +643,7 @@ impl Tally {
         }
         let mut tally = Self { states: all.len(), seen: all.iter().map(|pull| mark(&pull.state)).collect(), ..Self::default() };
         // A player meets the stick as it was pulled.
-        for pull in all.iter().filter(|pull| !pull.trail.contains("repaired")) {
+        for pull in all.iter().filter(|pull| !["repaired", "cut to half"].iter().any(|how| pull.trail.contains(how))) {
             let Err(why) = plays(plan, |path| bytes_at(&pull.state, path)) else { continue };
             match known(plan, &why, &pull.trail) {
                 Some(reason) => *tally.limits.entry(format!("{why}, for {reason}")).or_default() += 1,
@@ -825,7 +856,7 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         for pull in pulled(&plan).iter().filter(|pull| pick(pull)) {
             let first = follow(pull, &plan, false, true, &synced);
             for (state, at) in first.next {
-                let theirs = rewritten(&state, &LIBRARIES, LATE).map(|state| (state, ", then both libraries rewritten"));
+                let theirs = rewritten(&state, &LIBRARIES, LATE, false).map(|state| (state, ", then both libraries rewritten"));
                 for (state, how) in mounted(&state).into_iter().chain(theirs).chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);

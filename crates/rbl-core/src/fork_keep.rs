@@ -15,9 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{ErrorKind, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir, Publication};
@@ -665,6 +665,7 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     let paths: Vec<&Path> = paths.collect();
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
+    drop_cut(root, journal, &paths)?;
     finish_partings(root, journal)?;
     part_kept(root, journal)?;
     for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
@@ -876,6 +877,59 @@ fn drop_emptied<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a
     Ok(())
 }
 
+/// Whether the library or the cue file at a path was cut, by what it says itself, where a sync had written this many
+/// bytes. Only `true` when that is certain: another program may have written a shorter one.
+pub type Cut = fn(&Path, u64) -> bool;
+
+static CUT: OnceLock<Cut> = OnceLock::new();
+
+/// Has recovery ask `cut`, since the libraries can't be read here. Without it no file counts as cut.
+pub fn cut_is_told_by(cut: Cut) {
+    let _ = CUT.set(cut);
+}
+
+/// Takes away what is left of a library or a cue file of ours that a repair of the stick cut, as [`drop_emptied`] does
+/// where nothing is left. An old one comes back from its copy. A new one can't, so the publication goes back.
+///
+/// Such a file reads as nothing the journal knows, and would be taken for another program's.
+fn drop_cut(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()> {
+    let known = Digests::of(journal)?;
+    for path in paths.iter().filter(|path| !path.starts_with("Contents") && !is_manifest(path)) {
+        let target = root.join(path);
+        if !readable(&target)? || !target.is_file() { continue; }
+        let (image, kept, free) = (journal.join(path), Some(previous(journal, path)?).filter(|kept| kept.is_file()), known.free.contains(&unspelled(path)));
+        if readable(&image)? {
+            // Two names of one place are parted, see [`part`]: removing one would free the other.
+            let cut = |whole: &Path| !one_place(&target, whole) && cut_from(&target, whole).unwrap_or(false);
+            if kept.as_deref().is_some_and(cut) || (free || kept.is_some()) && cut(&image) {
+                remove(&target)?;
+                left(target.parent())?;
+            }
+        } else if (kept.is_some() || free) && known.cut(path, &target)? && !kept.is_some_and(|kept| same_file_contents(&target, &kept).unwrap_or(false)) {
+            mark_rollback(journal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the file at `there` is the beginning of the one at `whole`, with nothing after it or only zeros.
+fn cut_from(there: &Path, whole: &Path) -> std::io::Result<bool> {
+    if !ends_early(there, whole.metadata()?.len())? { return Ok(false); }
+    let (there, whole) = (std::fs::read(there)?, std::fs::read(whole)?);
+    let end = there.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
+    Ok(there != whole && whole.starts_with(&there[..end]))
+}
+
+/// Whether the file at `there` is shorter than `size`, or as long and blank at its end.
+fn ends_early(there: &Path, size: u64) -> std::io::Result<bool> {
+    let (mut file, mut end) = (std::fs::File::open(there)?, [0; 64]);
+    let length = file.metadata()?.len();
+    if length != size || size < 64 { return Ok(length < size); }
+    file.seek(SeekFrom::End(-64))?;
+    file.read_exact(&mut end)?;
+    Ok(end.iter().all(|byte| *byte == 0))
+}
+
 /// Puts a sealed record back that a pull took off the stick. It is written
 /// after every other step, so [`lost`] would not look at it.
 pub(crate) fn settle_record<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
@@ -1074,9 +1128,17 @@ impl Digests {
             // The new one can have its name and still be in the journal, when a pull kept half of that rename.
             if let (true, Some(kept)) = (waits, &kept) { return Ok(!same_file_contents(&target, kept)? && !same_file_contents(&target, &image)?); }
             // It is in place, and recovery would put the previous one over it, or take it away.
-            if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
+            if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(!self.cut(path, &target)? && kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
         }
         Ok(late && !self.ours(root, journal, path, present)?)
+    }
+
+    /// Whether what was staged for `path`, and is at `target` now, was cut: see [`drop_cut`]. A repair leaves a file its
+    /// time, so a late one is another program's, whatever is wrong with it.
+    fn cut(&self, path: &Path, target: &Path) -> std::io::Result<bool> {
+        let (Some(size), Some(cut)) = (self.staged.0.get(&unspelled(path)).copied().flatten(), CUT.get()) else { return Ok(false) };
+        if path.starts_with("Contents") || target.metadata()?.modified()? > self.last + RESTLESS || !ends_early(target, size)? { return Ok(false); }
+        Ok(self.libraries.get(path).is_none_or(|known| digest(target).is_ok_and(|now| now != *known)) && cut(target, size))
     }
 
     /// Whether `target` is certainly not what was staged for `path`: a library that reads otherwise, or cues of another length.

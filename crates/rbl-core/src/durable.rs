@@ -2,7 +2,7 @@
 //! rename and the containing directory flushed afterwards on Unix.
 use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
-pub use crate::fork_keep::{back_without, recovery_pending, BackWithout}; // fork: pulled sticks
+pub use crate::fork_keep::{back_without, cut_is_told_by, recovery_pending, BackWithout}; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

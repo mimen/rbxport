@@ -167,7 +167,8 @@ pub fn walk(root: &Path, look: &mut dyn FnMut(String, &Path)) {
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap().flatten() {
-            if entry.file_name().to_string_lossy().starts_with("._") {
+            // What macOS puts on a disk of its own.
+            if entry.file_name().to_string_lossy().starts_with("._") || [".Trashes", ".fseventsd", ".Spotlight-V100", ".TemporaryItems"].iter().any(|name| entry.file_name() == *name) {
                 continue;
             }
             if entry.file_type().unwrap().is_dir() {
@@ -532,7 +533,7 @@ impl World {
         self.next
     }
 
-    fn write_audio(&mut self, at: usize) {
+    pub fn write_audio(&mut self, at: usize) {
         let song = &self.songs[at];
         // Few lengths, so another recording often has the very same size.
         let frames = 1500 + 200 * (song.recording as usize % 2);
