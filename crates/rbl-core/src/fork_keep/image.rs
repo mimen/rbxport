@@ -297,3 +297,27 @@ fn new_folders_in_two_spellings_are_one_on_a_real_stick() {
     }
     assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
 }
+
+/// What else writes to a stick makes its new folders in the stage itself: a backup that is put back, or the settings of a
+/// blank stick.
+#[test]
+fn new_folders_that_were_made_in_the_stage_are_where_they_belong_too() {
+    let image = Image::new(true);
+    let files = ["Contents/A/COVER.JPG", "Contents/A/ONE/SONG.MP3", "Contents/A/TWO/SONG.MP3", "PIONEER/DEVSET.DAT", "PIONEER/USBANLZ/P001/0001/ANLZ.DAT"];
+    {
+        let stick = image.mount();
+        std::fs::create_dir(stick.0.join("Contents")).unwrap();
+        let publication = Publication::new(&stick.0, JOURNAL).unwrap();
+        for file in files {
+            std::fs::create_dir_all(publication.stage().join(file).parent().unwrap()).unwrap();
+            std::fs::write(publication.stage().join(file), song(file)).unwrap();
+        }
+        publication.commit(&files.map(PathBuf::from)).unwrap();
+        for file in files { assert!(std::fs::read(stick.0.join(file)).unwrap() == song(file), "{file}"); }
+        for (folder, count) in [("Contents", 1), ("Contents/A", 3), ("PIONEER", 2)] {
+            let names: Vec<_> = std::fs::read_dir(stick.0.join(folder)).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| !name.starts_with("._")).collect();
+            assert_eq!(names.len(), count, "{folder}: {names:?}");
+        }
+    }
+    assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
+}
