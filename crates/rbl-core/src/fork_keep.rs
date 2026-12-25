@@ -1796,6 +1796,87 @@ mod tests {
         assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
     }
 
+    fn years_ago(path: &Path) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    }
+
+    /// Recovers as the exporter does, and says whether it saw another program's file.
+    fn recovered(root: &Path) -> bool {
+        let Err(error) = Publication::recover(root, ".journal") else { return false };
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root, ".journal", &root.join("kept")).unwrap();
+        true
+    }
+
+    /// The new library was in place when the stick was pulled. A player added to it, and then recovery has to go back.
+    #[test]
+    fn a_new_library_changed_by_a_player_with_a_wrong_clock_stays() {
+        for path in [LIBRARY, CUES] {
+            for marked in [false, true] {
+                let root = pulled(5, |root, journal| {
+                    // The record's name went back to the old one, which is half of its rename.
+                    std::fs::copy(journal.join(".previous").join(RECORD), root.join(RECORD)).unwrap();
+                    if marked { super::mark_rollback(journal).unwrap(); }
+                });
+                put(root.path(), path, b"written on a player");
+                years_ago(&root.path().join(path));
+                let seen = recovered(root.path());
+                assert_eq!(read(root.path(), path).as_deref(), Some(&b"written on a player"[..]), "{path}, marked {marked}, seen {seen}");
+                assert!(!root.path().join(".journal").exists());
+            }
+        }
+    }
+
+    /// Nothing was published yet under the name another program took, whatever time its file has.
+    #[test]
+    fn a_file_with_an_early_time_under_a_name_that_was_free_does_not_stop_recovery_for_good() {
+        for bytes in [&b"another song"[..], b"song"] {
+            let root = pulled(0, |_, _| {});
+            put(root.path(), SONG, bytes);
+            years_ago(&root.path().join(SONG));
+            recovered(root.path());
+            assert_eq!([SONG, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), [bytes, b"old library", b"old record", b"old song"].map(|bytes| Some(bytes.to_vec())));
+            assert!(!root.path().join(".journal").exists());
+        }
+    }
+
+    /// Every sync names the log of the database, to take away the one there is. A player can leave one where there was none.
+    #[test]
+    fn a_log_with_an_early_time_does_not_stop_recovery_for_good() {
+        const DATABASE: &str = "PIONEER/rekordbox/exportLibrary.db";
+        for (database, done) in [(false, true), (true, true), (false, false), (true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            for path in [DATABASE, RECORD] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            for path in [DATABASE, RECORD] { put(publication.stage(), path, b"new"); }
+            let log = format!("{DATABASE}-wal");
+            publication.commit_retained(&[log.as_str(), DATABASE, RECORD].map(PathBuf::from)).unwrap();
+            drop(publication);
+            let journal = root.path().join(".journal");
+            if !done {
+                for path in [RECORD, DATABASE] {
+                    std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                    std::fs::rename(root.path().join(path), journal.join(path)).unwrap();
+                    std::fs::copy(journal.join(".previous").join(path), root.path().join(path)).unwrap();
+                }
+                // A library is copied before the journal is there, the record only as it goes.
+                std::fs::remove_file(journal.join(".previous").join(RECORD)).unwrap();
+            }
+            put(root.path(), &log, b"written on a player");
+            years_ago(&root.path().join(&log));
+            if database {
+                put(root.path(), DATABASE, b"changed on a player");
+                years_ago(&root.path().join(DATABASE));
+            }
+            let said = format!("the database too: {database}, published: {done}");
+            assert!(recovered(root.path()), "{said}");
+            assert!(!journal.exists(), "{said}");
+            // A log belongs to the database it was written beside.
+            assert_eq!(read(root.path(), &log).is_some(), database, "{said}");
+            if database { assert_eq!(read(root.path(), DATABASE).as_deref(), Some(&b"changed on a player"[..]), "{said}"); }
+        }
+    }
+
     #[test]
     fn what_is_lost_is_said_also_when_its_note_cannot_go() {
         use std::os::unix::fs::PermissionsExt as _;
