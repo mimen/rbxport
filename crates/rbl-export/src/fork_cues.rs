@@ -1,4 +1,5 @@
-//! The cues of a song whose analysis files are gone, locked or damaged.
+//! The cues of a song whose analysis files are gone, locked or damaged, or
+//! that was never analysed.
 //!
 //! On a stick a song's cue points are in its analysis files and nowhere else.
 //! Upstream put the library's cues only into the files it could read, so a
@@ -77,7 +78,8 @@ pub(crate) fn was_not_there(warning: &ExportWarning, extension: &str) -> bool {
 /// Gives a song the files its cues need, with nothing else in them, and says
 /// what it goes without. `warning` is the report's last, maybe another song's.
 pub(crate) fn complete(track: &mut SourceTrack, warning: Option<&mut ExportWarning>) {
-    if track.analysis_source.is_none() || track.device.as_ref().is_some_and(|device| device.preserve) { return; }
+    // A song that was never analysed has cues too. One with analysis of its own in hand needs nothing.
+    if track.analysis_source.is_none() && !track.analysis.is_empty() || track.device.as_ref().is_some_and(|device| device.preserve) { return; }
     let has_cues = track.cues.as_ref().is_some_and(|cues| !cues.is_empty());
     let mut warning = warning.filter(|warning| warning.track_id == track.id && matches!(&*warning.reason, "analysis-kept" | "analysis-unavailable" | "analysis-partial"));
     if let Some(warning) = warning.as_deref_mut().filter(|warning| warning.reason != "analysis-partial") {
