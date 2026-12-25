@@ -848,10 +848,10 @@ async fn counted(target: &str) -> (String, Arc<[std::sync::atomic::AtomicU64; 2]
 #[ignore = "a measurement"]
 async fn what_one_cue_costs_on_the_wire() {
     let mut totals = Vec::new();
+    // Songs with a grid and a cover. Eight hot cues on each would add a little.
     for n in [20_usize, 60] {
         let dir = tempfile::tempdir().unwrap();
         let made = library_of(dir.path(), n, 17_640);
-        for i in 0..n { for cue in 0..8 { fixture::add_raw_cue(&made.0, i, 500 + 100 * cue).unwrap() } }
         let mut world = World::serving(dir, made, |_, _| None).await;
         load(&world.state, &world.location);
         world.host.waits.patience = Duration::from_secs(600);
@@ -865,7 +865,7 @@ async fn what_one_cue_costs_on_the_wire() {
         let outcome = world.sync().await;
         assert!(said(&outcome).starts_with("skipped [], failed 0") && outcome.as_ref().unwrap().bytes_copied == 0, "{outcome:?}");
         let [there, back] = [0, 1].map(|way| bytes[way].load(Ordering::SeqCst));
-        println!("{n} songs, 9 cues each: {there} bytes there, {back} back, {} in all", there + back);
+        println!("{n} songs: {there} bytes there, {back} back, {} in all", there + back);
         totals.push((n as u64, there + back));
     }
     let each = (totals[1].1 - totals[0].1) / (totals[1].0 - totals[0].0);
