@@ -393,6 +393,9 @@ async fn audio<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>,
     match ServeFile::new(path).oneshot(request).await {
         Ok(response) => {
             let mut response = response.map(Body::new);
+            if let Some(kind) = response.headers_mut().get_mut(header::CONTENT_TYPE) {
+                *kind = super::near::playable(kind.clone());
+            }
             if let Some(revision) = revision.and_then(|revision| header::HeaderValue::from_str(&revision).ok()) {
                 response.headers_mut().insert(super::near::REVISION, revision);
             }

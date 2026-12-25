@@ -331,6 +331,30 @@ async fn two_sticks_at_once_are_both_the_hosts_and_each_song_comes_once() {
     }
 }
 
+/// WebKit goes by the type where an address has no file name. These are the ones it played a real song of each kind with.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_song_has_a_type_that_plays() {
+    const KINDS: [(&str, &str); 9] = [("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("aac", "audio/aac"), ("flac", "audio/flac"), ("wav", "audio/wav"), ("aiff", "audio/aiff"), ("aif", "audio/aiff"), ("ogg", "audio/ogg"), ("opus", "audio/ogg")];
+    let songs: Vec<(String, &str)> = KINDS.iter().flat_map(|(kind, plays)| [((*kind).to_owned(), *plays), (kind.to_uppercase(), *plays)]).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let made = library_of(dir.path(), songs.len(), 10);
+    for (i, (kind, _)) in songs.iter().enumerate() {
+        let path = dir.path().join(format!("music/Kind {i}.{kind}"));
+        std::fs::write(&path, b"a song").unwrap();
+        fixture::point_at_audio(&made.0, i, path.to_str().unwrap(), 2).unwrap();
+    }
+    let world = World::serving(dir, made, |_, _| None).await;
+    load(&world.state, &world.location);
+    let mut wrong = Vec::new();
+    for (i, (kind, plays)) in songs.iter().enumerate() {
+        let answer = reqwest::get(format!("{}/audio/{}?token=t", world.host.base, fixture::track_id(i))).await.unwrap();
+        assert_eq!(answer.status(), reqwest::StatusCode::OK, "{kind}");
+        let said = answer.headers()["content-type"].to_str().unwrap().to_owned();
+        if said != *plays { wrong.push(format!("{kind}: {said}, not {plays}")) }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cover_changed_at_the_host_is_not_kept_for_good() {
     let world = World::new(|_, _| None).await;

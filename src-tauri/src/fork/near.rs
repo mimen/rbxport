@@ -207,7 +207,7 @@ impl Near {
         let size: u64 = text("content-range").and_then(|range| range.rsplit('/').next()?.parse().ok()).ok_or(Lost::Gone)?;
         let song = Song {
             size,
-            kind: response.headers().get(header::CONTENT_TYPE).cloned(),
+            kind: response.headers().get(header::CONTENT_TYPE).cloned().map(playable),
             revision: text(REVISION).unwrap_or_default(),
             file: Mutex::new(tempfile::tempfile().map_err(|_| Lost::Gone)?),
             held: Mutex::new(vec![false; usize::try_from(size.div_ceil(PIECE)).map_err(|_| Lost::Gone)?]),
@@ -285,6 +285,12 @@ impl Pieces {
             self.index += 1;
         }
     }
+}
+
+/// A song's address ends in its number, so WebKit goes by the type. It does
+/// not know `audio/m4a`, which is what `ServeFile` calls an M4A.
+pub fn playable(kind: HeaderValue) -> HeaderValue {
+    if kind == "audio/m4a" { HeaderValue::from_static("audio/mp4") } else { kind }
 }
 
 /// `bytes=from-to` or `bytes=from-`, the only forms a media element sends.
@@ -674,6 +680,17 @@ mod tests {
         *revision.lock() = "two".into();
         assert_eq!(read(&base, Some("bytes=200000-200009")).await.1, [2; 10]);
         assert_eq!(read(&base, None).await.1, vec![2_u8; 300_000]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_m4a_from_an_older_host_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.m4a");
+        std::fs::write(&song, vec![1_u8; 300_000]).unwrap();
+        let (target, _) = host(song, Arc::new(Mutex::new("one".to_owned()))).await;
+        let kind = |url: String| async move { reqwest::Client::new().get(url).header("range", "bytes=0-1").send().await.unwrap().headers()["content-type"].to_str().unwrap().to_owned() };
+        assert_eq!(kind(format!("http://{target}/audio/7?token=t")).await, "audio/m4a", "what such a host says");
+        assert_eq!(kind(format!("{}/audio/7?token=t", near(&target).await)).await, "audio/mp4");
     }
 
     #[tokio::test(flavor = "multi_thread")]
