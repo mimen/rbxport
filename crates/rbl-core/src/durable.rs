@@ -905,6 +905,7 @@ impl Publication {
     pub fn rollback_pending_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
         let _lock = lock_bound(root, bound)?;
         let journal = root.join(name);
+        Self::refuse_untold(root, &journal, true)?; // fork: pulled sticks
         fork_keep::mark_rollback(&journal)?; // fork: pulled sticks
         Self::rollback_at(root, &journal)
     }
@@ -1340,6 +1341,7 @@ impl Publication {
         if !journal.try_exists()? {
             return Ok(None);
         }
+        Self::refuse_untold(root, &journal, false)?; // fork: pulled sticks
         let record = journal.join("publication.json");
         let bytes = std::fs::read(&record).map_err(at("read the interrupted publication record", &record))?;
         let notes = fork_keep::Notes::of(&journal)?; // fork: pulled sticks
@@ -1351,7 +1353,7 @@ impl Publication {
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
-        let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
+        let (digests, moves) = (fork_keep::Digests::of(&journal)?.as_if_back(), Self::moves(&journal)?); // fork: pulled sticks
         fork_keep::refuse_changed_songs(root, &journal, &moves, "Relocated audio is ambiguous")?;
         fork_keep::begin(root, &journal, files(&entries), &moves)?;
         fork_keep::settle_record(root, &journal, files(&entries))?;
@@ -1373,7 +1375,7 @@ impl Publication {
         let theirs: Vec<bool> = entries
             .iter()
             .zip(&changed)
-            .map(|(entry, this)| base_of(entry).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
+            .map(|(entry, this)| base_of(entry).filter(|base| !digests.only_late(root, &journal, &entries[*base].path)).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
             .collect();
         let move_away = |path: &Path, under: &str| -> std::io::Result<()> {
             let to = keep.join(under).join(path);
@@ -1414,6 +1416,7 @@ impl Publication {
         // fork: pulled sticks. The record stays as it is. What the pull left halfway is settled first, and going back is a rollback like any other.
         fork_keep::note_theirs(&journal, &kept_paths, !forward, lists)?;
         if forward && !Self::half_done(root, &journal, &rest, &moves)? {
+            kept_paths.extend(fork_keep::keep_late(root, &journal, keep, digests, &steps(&rest, &moves), since)?); // fork: pulled sticks
             // Finish the rest as a run's own publication would.
             Self::finish(root, &journal, FinishMode::Publish)?;
             // A retained publication stops short of retiring its journal
@@ -1433,12 +1436,14 @@ impl Publication {
             Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
+        fork_keep::say(root, Vec::new())?; // fork: pulled sticks
         kept_paths.retain(|path| root.join(path).exists()); // fork: pulled sticks
         Ok(Some(kept_paths))
     }
 
     #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
     fn finish(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
+        if mode == FinishMode::Replay { Self::refuse_untold(root, journal, false)?; } // fork: pulled sticks
         let notes = fork_keep::Notes::of(journal)?; // fork: pulled sticks
         if notes.back { return Self::go_back(root, journal, mode); }
         let record = journal.join("publication.json");
@@ -1467,10 +1472,12 @@ impl Publication {
                 fork_keep::mark_rollback(journal)?;
                 return Self::go_back(root, journal, mode);
             }
-            return Err(std::io::Error::other(format!(
-                "Publication image was lost for {}; recovery data was retained",
-                String::from_utf8_lossy(&std::fs::read(incomplete)?)
-            )));
+            if mode != FinishMode::Replay || !fork_keep::gave_up_on_a_cover(journal, &incomplete)? { // fork: pulled sticks
+                return Err(std::io::Error::other(format!(
+                    "Publication image was lost for {}; recovery data was retained",
+                    String::from_utf8_lossy(&std::fs::read(incomplete)?)
+                )));
+            }
         }
         if mode == FinishMode::Replay {
             // fork: pulled sticks
@@ -1494,6 +1501,7 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
+        let mut covers = Vec::new(); // fork: pulled sticks. Those that may be the previous ones.
         let arrivals = fork_keep::Arrivals::new(root, journal, entries.iter().filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))))?;
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
@@ -1612,6 +1620,8 @@ impl Publication {
                         fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
+                } else if (mode != FinishMode::Publish || notes.settling()) && entry.had_target == Some(true) && fork_keep::is_cover(&entry.path) && !previous.try_exists()? && !notes.lost(&entry.path) {
+                    covers.push(entry.path.clone()); // fork: pulled sticks. Old, new or gone: the next sync writes it from the library.
                 } else if !target.try_exists()?
                     || (entry.had_target == Some(true) && !previous.try_exists()? && !notes.lost(&entry.path))
                 {
@@ -1672,10 +1682,12 @@ impl Publication {
             })?;
         }
         batch.flush()?; // fork: fast-write
+        fork_keep::before_saying(root, &covers)?; // fork: pulled sticks
         if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }
         check_rollback_journal_guards(root, &rollback_journals)?;
         // Retire the verification marker atomically with the recovery images.
-        Self::retire(root, journal)
+        Self::retire(root, journal)?;
+        if covers.is_empty() { Ok(()) } else { fork_keep::say(root, covers) } // fork: pulled sticks
     }
 
     /// fork: pulled sticks. Goes on going back, once it is sure that no other program has written since. What one did stays.
@@ -1701,6 +1713,17 @@ impl Publication {
         let steps = steps(entries, moves);
         let fits = fork_keep::settle(root, journal, &steps, moves, false)?;
         Ok(!fits || fork_keep::lost(root, journal, &steps)?)
+    }
+
+    /// fork: pulled sticks. Before anything is touched: see [`fork_keep::refuse_untold`].
+    fn refuse_untold(root: &Path, journal: &Path, back: bool) -> std::io::Result<()> {
+        let record = journal.join("publication.json");
+        let mut entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(&record).map_err(at("read the interrupted publication record", &record))?)?;
+        validate_paths(&entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>())?;
+        let notes = fork_keep::Notes::of(journal)?;
+        for entry in &mut entries { entry.path = publish_as(journal, entry); }
+        entries.retain(|entry| notes.due(&entry.path));
+        fork_keep::refuse_untold(root, journal, &steps(&entries, &Self::moves(journal)?), published_at(journal)?, back)
     }
 
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
