@@ -300,8 +300,26 @@ pub struct Session {
     over: AtomicBool,
 }
 
+/// The hosts sticks are being filled from now, one entry for each sync.
+static FILLING: Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
+
+/// Whether a stick is being filled from the host at `base`.
+pub fn filling(base: &str) -> bool {
+    FILLING.lock().iter().any(|host| host.trim_end_matches('/') == base)
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut filling = FILLING.lock();
+        if let Some(at) = filling.iter().position(|host| *host == self.host.base) {
+            filling.swap_remove(at);
+        }
+    }
+}
+
 impl Session {
     pub fn new(host: Host, cancel: Arc<AtomicBool>, stick: Box<dyn Fn() -> bool + Send + Sync>, tell: Box<dyn Fn(&Waiting<'_>) + Send + Sync>) -> Arc<Self> {
+        FILLING.lock().push(host.base.clone());
         Arc::new(Self {
             host, cancel, stick, tell,
             stop: Mutex::new(None), heard: Mutex::new(Instant::now()), started: Instant::now(),

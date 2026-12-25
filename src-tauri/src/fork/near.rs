@@ -20,6 +20,8 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
 
+use super::fetch;
+
 /// Songs are fetched and kept in pieces of this size.
 const PIECE: u64 = 64 * 1024;
 /// Warmed songs at once, few enough that the first ones finish soon on a slow line.
@@ -66,6 +68,10 @@ impl Song {
         file.seek(SeekFrom::Start(index * PIECE)).ok()?;
         file.read_exact(&mut bytes).ok()?;
         Some(bytes.into())
+    }
+
+    fn has(&self, index: u64) -> bool {
+        usize::try_from(index).is_ok_and(|index| self.held.lock().get(index) == Some(&true)) || self.unwritten.lock().iter().any(|(at, _)| *at == index)
     }
 
     fn keep(&self, index: u64, bytes: &[u8]) {
@@ -336,10 +342,26 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
         let Some((from, to)) = (if whole { song.size.checked_sub(1).map(|to| (0, to)) } else { range(request.headers(), song.size) }) else {
             return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", song.size))]).into_response();
         };
+        let mut to = to;
         // The first piece decides whether this is still the song that was warmed.
+        let mut failures = 0;
         let first = match song.piece(from / PIECE) {
-            Some(piece) => piece,
-            None => match near.hold(&key, &track, &token, from / PIECE, from / PIECE).await {
+            Some(piece) => {
+                // The answer ends where what is held ends, and the player asks for what it needs next. On an
+                // answer that stops coming it would first wait 50 ms.
+                if let Some(gap) = (from / PIECE..=to / PIECE).find(|index| !song.has(*index)).filter(|_| !whole) {
+                    to = gap * PIECE - 1;
+                }
+                piece
+            }
+            None => match loop {
+                match near.hold(&key, &track, &token, from / PIECE, from / PIECE).await {
+                    // Outlasts a line that breaks for a moment, as `play` does. A player that is refused asks 300 times a second.
+                    Err(Lost::Gone) if failures < 3 => failures += 1,
+                    came => break came,
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } {
                 Ok(song) => match song.piece(from / PIECE) {
                     Some(piece) => piece,
                     None => return unreachable(),
@@ -453,6 +475,10 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
     for track in asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
         let (near, token) = (Arc::clone(&near), asked.token.clone());
         tauri::async_runtime::spawn(async move {
+            // A stick that is being filled needs the line more.
+            while fetch::filling(&near.base) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             let Ok(_turn) = near.warm.acquire().await else { return };
             if near.warm_gen.load(Ordering::Relaxed) != generation {
                 return;
@@ -462,14 +488,15 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
             if near.warm_gen.load(Ordering::Relaxed) != generation {
                 return;
             }
-            // Sound begins after the tag, which holds the cover and can be long. An MP4's index may be at its end.
-            let after = song.piece(0).map_or(0, |head| sound_at(&head));
-            let index = after / PIECE;
-            if index > 0 && index * PIECE < song.size {
-                let _ = near.hold(&key, &track, &token, index, index).await;
-            } else if song.piece(0).is_some_and(|head| head.get(4..8) == Some(b"ftyp")) {
-                let end = song.size.saturating_sub(1) / PIECE;
-                let _ = near.hold(&key, &track, &token, end.saturating_sub(1), end).await;
+            let Some(head) = song.piece(0) else { return };
+            let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
+            // Sound begins after the tag, which holds the cover and can be long.
+            if (1..=last).contains(&sound) {
+                let _ = near.hold(&key, &track, &token, sound, sound).await;
+            }
+            let end = end_needed(&head);
+            if end > 0 {
+                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last).await;
             }
         });
     }
@@ -480,6 +507,16 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
 fn sound_at(head: &[u8]) -> u64 {
     match head {
         [b'I', b'D', b'3', _, _, _, a, b, c, d, ..] => 10 + [a, b, c, d].iter().fold(0, |size, byte| (size << 7) | u64::from(**byte & 0x7f)),
+        _ => 0,
+    }
+}
+
+/// How many of a song's last pieces a player looks at before it starts: a WAV
+/// or AIFF can have more after its sound, and an MP4 its index.
+fn end_needed(head: &[u8]) -> u64 {
+    match head {
+        [b'R', b'I', b'F', b'F', ..] | [b'R', b'F', b'6', b'4', ..] | [b'F', b'O', b'R', b'M', ..] => 1,
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => 2,
         _ => 0,
     }
 }
@@ -709,6 +746,139 @@ mod tests {
         let _ = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).send().await.unwrap().bytes().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(read(&base, None).await.1, vec![2_u8; 100_000]);
+    }
+
+    async fn warmed(base: &str) {
+        let warmed = reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(r#"{"tracks":["7"],"token":"t"}"#).send().await.unwrap();
+        assert_eq!(warmed.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// WebKit starts a WAV, AIFF or MP4 only once it has seen the end of the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_warm_song_has_what_a_player_needs_to_start() {
+        for (head, end) in [(&b"RIFF____WAVE"[..], 1), (b"FORM____AIFF", 1), (b"____ftypM4A ", 2), (b"ID3\x04\0\0\0\0\0\0", 0), (b"fLaC", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let song = dir.path().join("a.wav");
+            let mut bytes: Vec<u8> = (0..1_000_000_u32).map(|n| (n / 3) as u8).collect();
+            bytes[..head.len()].copy_from_slice(head);
+            std::fs::write(&song, &bytes).unwrap();
+            let (target, asked) = host(song, Arc::new(Mutex::new("one".into()))).await;
+            let base = near(&target).await;
+            warmed(&base).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let before = asked.load(Ordering::SeqCst);
+            assert_eq!(before, 1 + u64::from(end > 0), "{head:?}");
+            if end > 0 {
+                let from = (15 - end + 1) * 65_536;
+                assert_eq!(read(&base, Some(&format!("bytes={from}-"))).await.1, bytes[from..], "{head:?}");
+                assert!(asked.load(Ordering::SeqCst) <= before + 1, "at most asked whether it is still the song");
+            }
+        }
+    }
+
+    /// WebKit gives an open answer 50 ms to go on before it asks for the end of the song.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_ends_where_the_song_would_have_to_come_from_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.wav");
+        let bytes: Vec<u8> = b"RIFF".iter().copied().chain((4..1_000_000_u32).map(|n| (n / 3) as u8)).collect();
+        std::fs::write(&song, &bytes).unwrap();
+        let (target, _) = host(song, Arc::new(Mutex::new("one".into()))).await;
+        let base = near(&target).await;
+        warmed(&base).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let response = reqwest::Client::new().get(format!("{base}/audio/7?token=t")).header("range", "bytes=0-999999").send().await.unwrap();
+        assert_eq!((response.status(), response.headers()["content-range"].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, "bytes 0-65535/1000000"));
+        assert_eq!(response.bytes().await.unwrap(), bytes[..65_536]);
+        // From there on it goes in one answer.
+        assert_eq!(read(&base, Some("bytes=65536-999999")).await.1, bytes[65_536..]);
+        assert_eq!(read(&base, Some("bytes=0-999999")).await.1, bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_song_is_warmed_while_a_stick_is_filled() {
+        use super::super::fetch::{Host, Session, Waits};
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, vec![1_u8; 100_000]).unwrap();
+        let (target, asked) = host(song, Arc::new(Mutex::new("one".into()))).await;
+        let base = near(&target).await;
+        let host = Host { base: format!("http://{target}"), name: "m5.example.ts.net".into(), token: "t".into(), version: "v".into(), waits: Waits::default() };
+        let sync = Session::new(host, Arc::default(), Box::new(|| true), Box::new(|_| {}));
+        warmed(&base).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert_eq!(read(&near(&target).await, Some("bytes=0-9")).await.1, [1; 10], "what is played comes all the same");
+        let played = asked.load(Ordering::SeqCst);
+        drop(sync);
+        let since = Instant::now();
+        while asked.load(Ordering::SeqCst) == played && since.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(50)).await }
+        assert!(asked.load(Ordering::SeqCst) > played, "and the song is warmed after it");
+    }
+
+    /// A host that takes as long for its n-th question, and for its range, as `takes` says, and the ranges it was asked for.
+    async fn moody(song: PathBuf, revision: impl Fn(usize) -> &'static str + Send + Sync + 'static, takes: impl Fn(usize, &str) -> Duration + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (log, how) = (Arc::clone(&asked), Arc::new((revision, takes)));
+        let app = Router::new().route("/audio/{track}", get(move |request: Request| {
+            let (song, how) = (song.clone(), Arc::clone(&how));
+            let range = request.headers()["range"].to_str().unwrap()["bytes=".len()..].to_owned();
+            let n = { let mut log = log.lock(); log.push(range.clone()); log.len() - 1 };
+            async move {
+                tokio::time::sleep(how.1(n, &range)).await;
+                let revision = how.0(n);
+                if super::super::server::query_value(request.uri(), "rev").is_some_and(|rev| rev != revision) {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                let mut response = ServeFile::new(song.with_extension(revision)).oneshot(request).await.unwrap().map(Body::new);
+                response.headers_mut().insert(REVISION, HeaderValue::from_str(revision).unwrap());
+                response
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (target, asked)
+    }
+
+    /// A WAV of a million bytes, as recording `revision`.
+    fn wav(dir: &std::path::Path, revision: &str, fill: u8) -> (PathBuf, Vec<u8>) {
+        let bytes: Vec<u8> = b"RIFF".iter().copied().chain((4..1_000_000).map(|_| fill)).collect();
+        std::fs::write(dir.join("a").with_extension(revision), &bytes).unwrap();
+        (dir.join("a"), bytes)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_is_not_refused_while_the_line_breaks_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (host, _) = moody(song, |_| "one", |_, _| Duration::ZERO).await;
+        // The line to the host. While it is broken, every connection on it is closed.
+        let (breaks, broken) = tokio::sync::watch::channel(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move {
+            while let Ok((mut here, _)) = listener.accept().await {
+                let (host, mut broken) = (host.clone(), broken.clone());
+                tokio::spawn(async move {
+                    let mut there = tokio::net::TcpStream::connect(host).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        _ = broken.wait_for(|broken| *broken) => {}
+                        _ = tokio::io::copy_bidirectional(&mut here, &mut there) => {}
+                    }
+                });
+            }
+        });
+        // What is held has played, and the player asks for what comes next.
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        breaks.send(true).unwrap();
+        let next = tokio::spawn(async move { read(&base, Some("bytes=65536-131071")).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        breaks.send(false).unwrap();
+        let (status, got) = next.await.unwrap();
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(got, bytes[65_536..131_072]);
     }
 
     /// Plays of track 7, each with the name the page gives it.
