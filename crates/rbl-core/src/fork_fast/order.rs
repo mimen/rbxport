@@ -93,6 +93,9 @@ mod tests {
         ("Contents/Old/gone too.mp3", true, false),
     ];
 
+    /// The library right before the record.
+    const LAST: &str = "PIONEER/rekordbox/export.pdb";
+
     fn put(root: &Path, path: &str, text: &str) {
         std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
         std::fs::write(root.join(path), text).unwrap();
@@ -101,6 +104,7 @@ mod tests {
     #[test]
     fn every_step_that_relies_on_a_barrier_comes_right_after_one() {
         let root = tempfile::tempdir().unwrap();
+        let folder = |path: &str| number(root.path().join(path).parent().unwrap().metadata());
         for (path, before, _) in FILES { if before { put(root.path(), path, &format!("old {path}")); } }
         let publication = Publication::new(root.path(), ".journal").unwrap();
         for (path, _, after) in FILES { if after { put(publication.stage(), path, &format!("new {path}")); } }
@@ -129,6 +133,17 @@ mod tests {
             let at = find(&|did| *did == Did::Rename(to.clone()));
             assert!(settled(&log, at), "{path} goes ahead of a barrier: {:?}", &log[..=at]);
         }
+        // The old record goes aside without a barrier after the last library, so the drive may keep that first. It is
+        // no worse than the library alone being late: the old record is whole in the journal, no player reads it, and
+        // recovery finds the library's image still to be put in place. What must wait for the library is the new
+        // record. The barrier between the old one's way out and the new one covers both: the library's bytes are
+        // there since the stage's barrier, and its new name was handed to the drive before the old record moved.
+        let at = |path: &Path| find(&|did| *did == Did::Rename(path.to_owned()));
+        let (library, aside, new) = (at(&root.path().join(LAST)), at(&previous.join(RECORD)), at(&root.path().join(RECORD)));
+        assert!(library < aside && aside < new);
+        assert!(!log[library..aside].contains(&Did::Barrier), "one barrier for both: {:?}", &log[library..=new]);
+        assert!(log[library..aside].contains(&Did::Flush(folder(LAST))), "the library's name is with the drive before the old record moves");
+        assert!(settled(&log, new), "and there for certain before the new record");
         let sealed = log.iter().rposition(|did| *did == Did::Rename(root.path().join(RECORD))).unwrap();
         assert!(settled(&log, sealed), "the sealed record goes in place after its copy in the journal");
         let retire = find(&|did| *did == Did::Retire);

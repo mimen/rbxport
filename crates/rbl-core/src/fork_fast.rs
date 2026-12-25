@@ -203,6 +203,22 @@ impl DirBatch {
     }
 }
 
+/// The library that takes its place right before the old record is set aside. The barrier after that is for both.
+///
+/// `entries` are all steps of a publication, with whether each brings a file. Nothing when the record may
+/// already be aside, as in a journal that was begun before: then no such barrier would follow.
+pub(crate) fn before_record<'a>(root: &Path, journal: &Path, entries: impl Iterator<Item = (&'a Path, bool)>) -> Option<PathBuf> {
+    let mut before = None;
+    for (path, present) in entries {
+        if is_manifest(path) {
+            let set_aside = present && root.join(path).is_file() && !fork_keep::previous(journal, path).ok()?.exists();
+            return before.filter(|library| set_aside && is_catalog_or_record(library)).map(Path::to_owned);
+        }
+        before = present.then_some(path);
+    }
+    None
+}
+
 /// The old name of a file that was just renamed out of `folder` is off the stick.
 pub(crate) fn left(folder: Option<&Path>) -> io::Result<()> {
     folder.map_or(Ok(()), |folder| plain_sync_dirs(&[folder]))

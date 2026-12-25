@@ -1477,6 +1477,8 @@ impl Publication {
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
         let arrivals = fork_keep::Arrivals::new(entries.iter().filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))));
+        // fork: fast-write
+        let before_record = (mode == FinishMode::Publish).then(|| fork_fast::before_record(root, journal, entries.iter().map(|entry| (entry.path.as_path(), entry.present)))).flatten();
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
@@ -1591,6 +1593,7 @@ impl Publication {
                         }
                         rename(&image, &target).map_err(at("publish", &target))?;
                         fork_fast::left(image.parent())?; // fork: pulled sticks
+                        if before_record.as_ref() == Some(&entry.path) { return fork_fast::left(target.parent()); } // fork: fast-write
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
                 } else if !target.try_exists()?
