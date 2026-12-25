@@ -58,7 +58,13 @@ fn check(image: &Path, fs: &str, at: &Path) -> (&'static str, String, Option<(us
     let (_, said) = run("hdiutil", &["attach", "-nomount", "-noverify", "-noautofsck", image.to_str().unwrap()]);
     let device = said.lines().last().and_then(|line| line.split_whitespace().next()).filter(|device| device.starts_with("/dev/disk")).unwrap_or_else(|| panic!("no volume: {said}")).to_owned();
     let (raw, tool) = (device.replace("/dev/disk", "/dev/rdisk"), match fs { "ExFAT" => "fsck_exfat", "MS-DOS FAT32" => "fsck_msdos", _ => "fsck_hfs" });
-    let fsck = |how: &str| if tool == "fsck_hfs" { run(tool, &[how, "-f", &raw]) } else { run(tool, &[how, &raw]) };
+    // Apple's repair of an HFS+ volume can go round for ever.
+    let fsck = |how: &str| {
+        let mut args = vec!["-e", "alarm 60; exec @ARGV", tool, how];
+        if tool == "fsck_hfs" { args.push("-f"); }
+        args.push(&raw);
+        run("perl", &args)
+    };
     let (code, first) = fsck("-n");
     let found = if code == 0 { "sound" } else if (0..2).any(|_| fsck("-y").0 == 0) { "repaired" } else { "lost" };
     let songs = (found != "lost").then(|| {
@@ -83,7 +89,7 @@ fn songs(stick: &Path) -> Option<(usize, usize)> {
 /// What a Mac makes of a clone when it is put in: how it is mounted, and what is on it.
 fn put_in(image: &Path, at: &Path) -> String {
     std::fs::create_dir_all(at).unwrap();
-    let (code, said) = run("hdiutil", &["attach", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]);
+    let (code, said) = run("perl", &["-e", "alarm 90; exec @ARGV", "hdiutil", "attach", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]);
     let device = said.lines().find_map(|line| line.split_whitespace().next().filter(|word| word.starts_with("/dev/disk"))).map(str::to_owned);
     let mounts = run("mount", &[]).1;
     let mounted = mounts.lines().find(|line| line.contains(at.to_str().unwrap()));
