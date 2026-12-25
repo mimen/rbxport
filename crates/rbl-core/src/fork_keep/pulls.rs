@@ -659,3 +659,36 @@ fn a_stick_pulled_by_a_newer_version_is_recovered_or_refused() {
     eprintln!("WAYBACK read {} sticks", pulls.len());
     for (kind, (count, trail)) in told { eprintln!("WAYBACK {count:4} x {kind} | first at {trail}"); }
 }
+
+/// The sticks this version refuses for good, as it leaves them, for the newer version to recover: `burn/w-speed-back-new2`.
+#[test]
+fn what_is_left_of_a_refused_stick_is_written_for_the_newer_version() {
+    let plan = &plans()[0];
+    let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read("/tmp/rbx-way-back.json").unwrap()).unwrap();
+    let mut refused = Vec::new();
+    for pull in &pulls {
+        let new = LIBRARIES.iter().filter(|library| bytes_at(&pull.state, Path::new(library)).is_some_and(|bytes| bytes.starts_with(b"new"))).count();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mut stick = Stick::lay_out(&root, &pull.state);
+        (stick.room, stick.watch, stick.intent) = (room(plan, &pull.state), false, LATE + 1000);
+        let (said, stick) = on(stick, || {
+            let mut said = Vec::new();
+            for _ in 0..4 {
+                match recover(&root, plan, false, &mut false) {
+                    Ok(()) => return None,
+                    Err(error) => said.push(error.to_string()),
+                }
+            }
+            said.dedup();
+            Some(said)
+        });
+        let Some(said) = said else { continue };
+        let state = stick.state();
+        let mark = if state.contains_key(&Path::new(JOURNAL).join(".incomplete")) { "with .incomplete" } else { "without .incomplete" };
+        let same = if state == pull.state { "stick unchanged" } else { "stick changed" };
+        refused.push(Pull { state, trail: format!("{mark}, {same}, {new} of 2 switched | {} | {}", said.join(" THEN "), pull.trail) });
+    }
+    std::fs::write("/tmp/rbx-way-back-refused.json", serde_json::to_vec(&refused).unwrap()).unwrap();
+    eprintln!("WAYBACK read {} sticks, refused {} for good, {} of them with .incomplete", pulls.len(), refused.len(), refused.iter().filter(|pull| pull.trail.starts_with("with .")).count());
+}
