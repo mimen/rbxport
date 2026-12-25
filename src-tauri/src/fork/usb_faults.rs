@@ -969,3 +969,58 @@ async fn a_copy_damaged_on_this_macs_disk_never_reaches_a_stick() {
     let outcome = world.sync().await;
     world.as_the_host_would(&outcome, "from copies of which two were damaged").await;
 }
+
+/// All copies this client holds of the host's files.
+fn copies(world: &World) -> Vec<PathBuf> {
+    walkdir(&world.cache()).into_iter().filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.')).collect()
+}
+
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir).unwrap().flatten().flat_map(|entry| if entry.path().is_dir() { walkdir(&entry.path()) } else { vec![entry.path()] }).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_changed_cue_does_not_read_every_copy_through() {
+    let world = World::new(|_, _| None).await;
+    world.sync().await.unwrap();
+    fixture::add_raw_cue(&world.location, 1, 777).unwrap();
+    load(&world.state, &world.location);
+    fetch::tests::restarted();
+    let outcome = world.sync().await;
+    let looked = fetch::tests::looked_at(&world.cache());
+    println!("{} copies here, looked at: {looked:?}", copies(&world).len());
+    assert!(!looked.is_empty() && looked.iter().all(|path| path.parent().unwrap().ends_with("USBANLZ/001/00000001")), "only that song's analysis is read: {looked:?}");
+    world.as_the_host_would(&outcome, "a cue").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_from_the_released_app_are_proven_by_the_host_and_not_fetched_again() {
+    for older_host in [false, true] {
+        let fetched: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&fetched);
+        let mut world = World::new(move |_, request| {
+            let name = wanted(request)?.file_name()?.to_string_lossy().into_owned();
+            if request.method() == axum::http::Method::GET { log.lock().unwrap().push(name); }
+            // One that knows nothing of hashes answers as if none had been asked for.
+            (older_host && query_value(request.uri(), "hash").is_some()).then(|| StatusCode::OK.into_response())
+        }).await;
+        world.sync().await.unwrap();
+        for copy in copies(&world) { fetch::tests::unmark(&copy); }
+        fetch::tests::spoil(&world.cache().join(world.dir.path().join("music/Träck 1.wav").strip_prefix("/").unwrap()), 100_000);
+        fetch::tests::restarted();
+        fetched.lock().unwrap().clear();
+
+        // One cue more, for a stick that has the songs. Nothing here is touched for that.
+        fixture::add_raw_cue(&world.location, 1, 777).unwrap();
+        load(&world.state, &world.location);
+        world.sync().await.unwrap();
+        assert!(!fetched.lock().unwrap().iter().any(|name| name.ends_with(".wav")), "{fetched:?}");
+
+        // Then a new stick, which needs them all.
+        world.stick = tempfile::tempdir().unwrap();
+        let outcome = world.sync().await;
+        let again: Vec<_> = fetched.lock().unwrap().iter().filter(|name| name.ends_with(".wav")).cloned().collect();
+        if older_host { assert_eq!(again.len(), N, "{again:?}") } else { assert_eq!(again, ["Träck 1.wav"], "only the damaged one") }
+        world.as_the_host_would(&outcome, "from the released app's copies").await;
+    }
+}
