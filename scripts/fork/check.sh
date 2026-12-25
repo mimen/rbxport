@@ -19,6 +19,9 @@ managed_target=false
 # and churn 15-20 GiB per upstream sync under hourly Time Machine local snapshots (2026-12-21).
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+# The tests of our own crates run optimised, as those of the crates they use do (Cargo.toml). The pull models recover thousands
+# of sticks, and unoptimised they took most of an hour. Debug assertions and overflow checks stay on: they belong to the profile.
+export CARGO_PROFILE_DEV_OPT_LEVEL="${CARGO_PROFILE_DEV_OPT_LEVEL:-1}"
 
 prune_target_cache() {
   local dir="$1" cap_kb=6291456 # 6 GiB
