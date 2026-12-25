@@ -715,6 +715,11 @@ fn a_new_folder_left_under_two_names_gives_way_when_recovery_is_pulled_too() {
 }
 
 #[test]
+fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
+    pulled_again(true);
+}
+
+#[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();
     let deepest: usize = env("PULLS").map_or(1, |pulls| pulls.parse().unwrap());

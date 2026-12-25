@@ -1021,6 +1021,7 @@ impl Publication {
         let lock = lock(root)?;
         identity.check(root)?;
         let journal = root.join(name);
+        fork_keep::one_journal(root, &journal)?; // fork: pulled sticks
         match std::fs::symlink_metadata(&journal) {
             Ok(_) => return Err(std::io::Error::other("Sync this device to recover its interrupted export before changing its image.")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -1049,6 +1050,7 @@ impl Publication {
         if bound.is_none() { create_dir_all(root)?; }
         let lock = lock_bound(root, bound)?;
         let journal = root.join(name);
+        fork_keep::one_journal(root, &journal)?; // fork: pulled sticks
         if journal.try_exists()? {
             Self::finish(root, &journal, FinishMode::Replay)?;
         }
@@ -1278,8 +1280,9 @@ impl Publication {
     ) -> std::io::Result<()> {
         if let Some(volume) = bound { volume.check(root)?; }
         let journal = root.join(name);
-        if journal.try_exists()? {
+        if fork_keep::pending(&journal)? { // fork: pulled sticks
             let _lock = lock_bound(root, bound)?;
+            fork_keep::one_journal(root, &journal)?; // fork: pulled sticks
             if journal.try_exists()? { apply(&journal)?; }
         }
         Ok(())
@@ -1670,6 +1673,7 @@ impl Publication {
         fork_fast::order::note(|| fork_fast::order::Did::Retire); // fork: pulled sticks
         std::fs::rename(journal, &discarded)
             .map_err(at("finish publishing to", root))?;
+        let others = fork_keep::retire_others(root, journal, RETIRED_PREFIX)?; // fork: pulled sticks
         // Until retirement is durable, a crash may resurrect the journal, so
         // its images stay when this fails.
         sync_dir(root)?;
@@ -1677,6 +1681,7 @@ impl Publication {
         #[cfg(test)]
         fork_fast::order::note(|| fork_fast::order::Did::Delete); // fork: pulled sticks
         fork_keep::discard(root, &discarded);
+        others.iter().for_each(|other| fork_keep::discard(root, other)); // fork: pulled sticks
         Ok(())
     }
 }
