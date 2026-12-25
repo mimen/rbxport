@@ -267,6 +267,53 @@ async fn coloured_waveforms_that_fail_are_said_as_the_host_says_it() { a_file_th
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cover_that_fails_is_said_as_the_host_says_it() { a_file_that_fails("cover").await }
 
+/// Song 3 has a cue, and the host cannot give one of its analysis files or
+/// both. The stick has the cue all the same. If it had the song before the
+/// cue was set, it keeps the grid and the waveforms. If not, it is what the
+/// host would have made, and the same is said of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_whose_analysis_fails_at_the_host_keeps_its_cue() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut wrong = Vec::new();
+    for files in [&["DAT"][..], &["EXT"], &["DAT", "EXT"]] {
+        for gone in [true, false] {
+            for had in [false, true] {
+                let case = format!("{} {}, the stick {} it", files.join(" and "), if gone { "gone" } else { "locked" }, if had { "had" } else { "never had" });
+                let world = World::asleep(|_, _| None).await;
+                let analysis = world.dir.path().join("share/PIONEER/USBANLZ/003/00000003/ANLZ0000.DAT");
+                std::fs::write(analysis.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV3", 1, &[5; 600]).finish()).unwrap();
+                if had {
+                    load(&world.state, &world.location);
+                    world.sync().await.unwrap();
+                }
+                fixture::add_raw_cue(&world.location, 3, 1500).unwrap();
+                load(&world.state, &world.location);
+                for file in files {
+                    let path = analysis.with_extension(file);
+                    if gone { std::fs::remove_file(path).unwrap() } else { std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap() }
+                }
+                for round in ["first", "second"] {
+                    let outcome = world.sync().await;
+                    let record = rbl_export::Manifest::load(world.stick.path()).unwrap();
+                    let song = record.tracks.iter().find(|track| track.library_id == fixture::track_id(3).parse::<u64>().unwrap()).unwrap();
+                    let read = |file: &str| rbl_anlz::Anlz::read(&world.stick.path().join(song.anlz_dir.trim_start_matches('/')).join("ANLZ0000").with_extension(file)).ok();
+                    let times = |cues: Vec<rbl_anlz::CueEntry>| cues.iter().map(|cue| cue.time_ms).collect::<Vec<_>>();
+                    let (dat, ext) = (read("DAT"), read("EXT"));
+                    let cues = [dat.as_ref().map(|dat| times(dat.legacy_cue_entries())), ext.as_ref().map(|ext| times(ext.cue_entries()))];
+                    if cues != [Some(vec![1500]), Some(vec![1500])] { wrong.push(format!("{case}, {round} sync: the cues in DAT and EXT are {cues:?}, and it said {}", said(&outcome))); }
+                    let drawn = [dat.is_some_and(|dat| dat.waveform(b"PWAV").is_some() && dat.beat_grid().is_some_and(|beats| !beats.is_empty())), ext.is_some_and(|ext| ext.waveform(b"PWV3").is_some())];
+                    if had && drawn != [true, true] { wrong.push(format!("{case}, {round} sync: grid and waveforms there {drawn:?}, and it said {}", said(&outcome))); }
+                    if !had {
+                        let (there, twin) = world.twin().await;
+                        if said(&outcome) != said(&there) || held(world.stick.path()) != held(twin.path()) { wrong.push(format!("{case}, {round} sync: not the host's, {} here and {} there", said(&outcome), said(&there))); }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_works_at_every_step_and_leaves_no_library() {
     let (at, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
