@@ -7,6 +7,7 @@ pub mod durable;
 pub mod fork_close; // fork: pulled sticks
 mod fork_fast; // fork: fast-write
 mod fork_keep; // fork: pulled sticks
+pub mod fork_room; // fork: pulled sticks
 pub mod file_system;
 pub mod ids;
 pub mod mp4;
