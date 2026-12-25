@@ -86,6 +86,11 @@ pub(crate) fn new_folders(
     publication.stage_folders(songs.chain(cues).map(on_stick).chain(covers.into_iter().chain(["rbxport"]).map(|name| root.join(name))))
 }
 
+/// As [`new_folders`], for the files of one cover.
+pub(crate) fn cover_folders(publication: &Publication, files: &[(String, PathBuf)]) -> std::io::Result<()> {
+    publication.stage_folders(files.iter().filter_map(|(name, _)| on_stick(Path::new(name)).parent().map(Path::to_owned)))
+}
+
 /// As [`new_folders`], for the XDJ-R1's own files. They are always in `PIONEER`.
 pub(crate) fn new_r1_folders(publication: &Publication, tracks: &[crate::OneLibraryTrack]) -> std::io::Result<()> {
     let cues = tracks.iter().map(|track| on_stick(Path::new(&crate::analysis_directory(&track.audio_path, "PIONEER"))));
