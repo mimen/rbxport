@@ -86,6 +86,7 @@ futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 filetime = "0.2"
+flate2 = "1"
 
 [dev-dependencies]
 # Isolated in-memory transport for the backend error telemetry regression test.

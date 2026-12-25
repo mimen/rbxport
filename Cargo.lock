@@ -4348,6 +4348,7 @@ dependencies = [
  "drag",
  "filetime",
  "fs2",
+ "flate2",
  "futures-util",
  "http-body",
  "hyper",

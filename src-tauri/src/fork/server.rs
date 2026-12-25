@@ -38,7 +38,7 @@ use super::{compat, once};
 pub const VERSION_HEADER: &str = "x-rbxport-version";
 
 /// A stick's manifest names every track on it, so it can outgrow axum's 2 MB default.
-const STICK_FILES_LIMIT: usize = 256 * 1024 * 1024;
+pub(super) const STICK_FILES_LIMIT: usize = 256 * 1024 * 1024;
 
 pub struct Ctx<R: Runtime> {
     pub app: AppHandle<R>,
@@ -163,7 +163,7 @@ async fn compatible<R: Runtime>(
 }
 
 async fn version<R: Runtime>(State(ctx): State<Ctx<R>>) -> Response {
-    Json(json!({ "version": &*ctx.version, "compat": compat::COMPAT, "run": &*once::RUN })).into_response()
+    Json(json!({ "version": &*ctx.version, "compat": compat::COMPAT, "run": &*once::RUN, "gzip": true })).into_response()
 }
 
 async fn invoke<R: Runtime>(State(ctx): State<Ctx<R>>, Path(command): Path<String>, headers: HeaderMap, body: Bytes) -> Response {

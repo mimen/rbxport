@@ -787,3 +787,27 @@ async fn a_pulled_stick_is_said_in_plain_words_at_any_moment() {
         assert!(said.starts_with("The USB was disconnected during the sync."), "pulled at request {at}: {said}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_changed_cue_on_a_full_stick_costs_a_new_mac_little() {
+    let there = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::clone(&there);
+    let world = World::new(move |_, request| {
+        if request.uri().path() == "/usb/selection" {
+            sent.store(request.headers()["content-length"].to_str().unwrap().parse().unwrap(), Ordering::SeqCst);
+        }
+        None
+    }).await;
+    world.sync().await.unwrap();
+    fixture::add_raw_cue(&world.location, 1, 777).unwrap();
+    load(&world.state, &world.location);
+    let request = SelectionRequest { op: Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, delete_unlisted_music: false, stick: snapshot(world.stick.path(), true).unwrap(), probe: false, library_context: None };
+    let back = reqwest::Client::new().post(format!("{}/usb/selection", world.host.base)).bearer_auth("t").header("x-rbxport-compat", "1").header("accept-encoding", "gzip")
+        .body(serde_json::to_vec(&request).unwrap()).send().await.unwrap().bytes().await.unwrap().len();
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "a cue").await;
+    // The judge's stick holds 500 songs, and all that is sent may come to 5 MB.
+    let (there, back) = (there.load(Ordering::SeqCst) / N, back / N);
+    println!("{there} bytes there and {back} back for each song");
+    assert!((there + back) * 500 < 3_000_000, "{there} bytes there and {back} back for each song");
+}

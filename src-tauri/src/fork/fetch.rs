@@ -183,6 +183,17 @@ impl Host {
         }
     }
 
+    /// Whether the host says that it takes a stick's files packed (`gzip` in
+    /// its `/version`). One from before that does not, nor does one that is away.
+    pub fn takes_packed(&self, cancel: &AtomicBool) -> Result<bool, Stop> {
+        let asked = async {
+            let response = self.request(reqwest::Method::GET, "/version").ok()?.timeout(CONNECT).send().await.ok()?;
+            serde_json::from_slice::<Value>(&response.bytes().await.ok()?).ok()
+        };
+        let said = tauri::async_runtime::block_on(unless_cancelled(&|| cancel.load(Ordering::Relaxed), asked))?;
+        Ok(said.is_some_and(|said| said["gzip"] == true))
+    }
+
     /// Asks again through a dropped connection or a sleeping host until `PATIENCE` runs out.
     pub fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize, cancel: &AtomicBool) -> Result<T, Stop> {
         self.post_within(self.waits.patience, path, body, cancel)
@@ -199,7 +210,7 @@ impl Host {
             let mut loading: Option<Instant> = None;
             loop {
                 let asked = self.request(reqwest::Method::POST, path).map_err(failed)?
-                    .header("content-type", "application/json").body(body.clone());
+                    .header("content-type", "application/json").header("accept-encoding", "gzip").body(body.clone());
                 let whole = async {
                     let mut response = asked.send().await?;
                     let mut bytes = Vec::new();
@@ -207,6 +218,8 @@ impl Host {
                         bytes.extend_from_slice(&chunk);
                         answered.set(Instant::now());
                     }
+                    let packed = response.headers().get("content-encoding").is_some_and(|how| how == "gzip");
+                    let bytes = if packed { super::usb::unpacked(&bytes).unwrap_or_default() } else { bytes };
                     Ok::<_, reqwest::Error>((response.status(), bytes))
                 };
                 tokio::pin!(whole);
