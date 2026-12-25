@@ -657,6 +657,7 @@ pub struct Publication {
     stage: tempfile::TempDir,
     _lock: std::fs::File,
     root_handle: same_file::Handle,
+    pub(crate) written: fork_keep::Written, // fork: fast-write
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1033,6 +1034,7 @@ impl Publication {
                 .map_err(at("create a staging folder in", root))?,
             _lock: lock,
             root_handle: same_file::Handle::from_path(root)?,
+            written: fork_keep::Written::default(), // fork: fast-write
         })
     }
 
@@ -1066,6 +1068,7 @@ impl Publication {
                 .map_err(at("create a staging folder in", root))?,
             _lock: lock,
             root_handle: same_file::Handle::from_path(root)?,
+            written: fork_keep::Written::default(), // fork: fast-write
         })
     }
 
@@ -1206,7 +1209,7 @@ impl Publication {
         // fork: fast-write. In place. `barrier` below is for the whole stage.
         fork_fast::seal_stage(
             self.stage.path(),
-            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
+            &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty, &self.written)?, // fork: pulled sticks
         )?;
         check()?;
         // fork: pulled sticks. After the check, which may still fold a database's log in.
