@@ -24,7 +24,8 @@ struct Mounted(PathBuf);
 impl Mounted {
     fn new(image: &Path, at: PathBuf) -> Option<Self> {
         std::fs::create_dir_all(&at).unwrap();
-        hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]).then_some(Self(at))
+        let plain: &[&str] = if image.extension().is_some_and(|kind| kind == "raw") { &["-imagekey", "diskimage-class=CRawDiskImage"] } else { &[] };
+        hdiutil(&[&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap()], plain, &[image.to_str().unwrap()]].concat()).then_some(Self(at))
     }
 }
 impl Drop for Mounted {
@@ -251,14 +252,19 @@ fn check(image: &Path, repair: bool) -> (Option<i32>, String) {
     let attached = Command::new("hdiutil").args(["attach", "-nomount", "-noverify", "-noautofsck"]).arg(image).output().unwrap();
     let listing = String::from_utf8_lossy(&attached.stdout).into_owned();
     let device = listing.lines().rev().find_map(|line| line.split_whitespace().next()).expect("the image attaches").to_owned();
-    let raw = device.replace("/dev/disk", "/dev/rdisk");
-    let out = Command::new("perl").args(["-e", "alarm 60; exec @ARGV", "/sbin/fsck_msdos", if repair { "-y" } else { "-n" }, &raw]).output().unwrap();
+    let found = fsck(Path::new(&device.replace("/dev/disk", "/dev/rdisk")), repair);
     hdiutil(&["detach", "-quiet", "-force", &device]);
+    found
+}
+
+/// [`check`] of a device, or of a FAT32 partition in a plain file.
+fn fsck(at: &Path, repair: bool) -> (Option<i32>, String) {
+    let out = Command::new("perl").args(["-e", "alarm 60; exec @ARGV", "/sbin/fsck_msdos", if repair { "-y" } else { "-n" }]).arg(at).output().unwrap();
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The FAT32 stick in a sparse image's file, read as it is: nothing attaches it.
-struct Raw { file: std::fs::File, bands: BTreeMap<u64, u64>, band: u64, first: u64, block: u64, tables: Vec<u64>, table: Vec<u8> }
+struct Raw { file: std::fs::File, bands: BTreeMap<u64, u64>, band: u64, start: u64, size: u64, first: u64, block: u64, tables: Vec<u64>, table: Vec<u8> }
 
 impl Raw {
     fn of(image: &Path) -> Self {
@@ -270,8 +276,9 @@ impl Raw {
         let big = |at: usize| u64::from(u32::from_be_bytes(head[at..at + 4].try_into().unwrap()));
         let band = big(8) * 512;
         let bands = (0..1008).filter(|k| big(64 + 4 * k) != 0).map(|k| (big(64 + 4 * k) - 1, 4096 + k as u64 * band)).collect();
-        let mut raw = Self { file, bands, band, first: 0, block: 0, tables: Vec::new(), table: Vec::new() };
-        let start = u64::from(u32::from_le_bytes(raw.at(454, 4).try_into().unwrap())) * 512;
+        let mut raw = Self { file, bands, band, start: 0, size: 0, first: 0, block: 0, tables: Vec::new(), table: Vec::new() };
+        let [start, size] = [454, 458].map(|at| u64::from(u32::from_le_bytes(raw.at(at, 4).try_into().unwrap())) * 512);
+        (raw.start, raw.size) = (start, size);
         let boot = raw.at(start, 64);
         let two = |at: usize| u64::from(u16::from_le_bytes([boot[at], boot[at + 1]]));
         let table = u64::from(u32::from_le_bytes(boot[36..40].try_into().unwrap())) * 512;
@@ -291,6 +298,29 @@ impl Raw {
             if let Some(band) = self.bands.get(&(at / self.band)) { let _ = self.file.read_at(byte, band + at % self.band); }
         }
         bytes
+    }
+
+    /// Writes the partition to a plain file, with holes where it is empty.
+    fn partition(&self, to: &Path) {
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::File::create(to).unwrap();
+        file.set_len(self.size).unwrap();
+        for band in self.bands.keys() {
+            let (from, until) = ((band * self.band).max(self.start), ((band + 1) * self.band).min(self.start + self.size));
+            if from < until { file.write_all_at(&self.at(from, until - from), from - self.start).unwrap(); }
+        }
+    }
+
+    /// The folders of the library that are not whole, but for those that wait for their names.
+    fn torn(&self) -> Vec<String> {
+        let (mut torn, mut left) = (Vec::new(), vec![(String::new(), 2)]);
+        while let Some((above, place)) = left.pop() {
+            for (name, place) in self.folders(place).into_iter().filter(|(name, _)| !name.starts_with(".rbxport-")) {
+                let path = format!("{above}/{name}");
+                if self.made(place) == "whole" { left.push((path, place)) } else { torn.push(path) }
+            }
+        }
+        torn
     }
 
     /// The name and place of each folder in the one at `place`. None here is longer than a block.
@@ -421,13 +451,22 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
         for _ in 0..4 {
             scope.spawn(|| loop {
                 let Some((k, kind, moment, repaired)) = work.lock().unwrap().pop() else { return };
-                let (at, own) = (dir.path().join(format!("at{k}-{repaired}")), dir.path().join(format!("own{k}-{repaired}.sparseimage")));
-                std::fs::copy(&moment, &own).unwrap();
+                // No Mac mounts a stick here that has half a folder. As pulled that is only read, and repaired as a plain file.
+                let half = kind.contains("without");
+                let (at, own) = (dir.path().join(format!("at{k}-{repaired}")), dir.path().join(format!("own{k}-{repaired}.{}", if half { "raw" } else { "sparseimage" })));
+                if half { Raw::of(&moment).partition(&own) } else { std::fs::copy(&moment, &own).map(drop).unwrap() }
+                let test = |repair| if half { fsck(&own, repair) } else { check(&own, repair) };
                 let play = |pulled: &Mounted| as_a_player(&pulled.0, &generations);
                 let found = (|| -> Result<String, String> {
+                    if half && !repaired {
+                        let torn = Raw::of(&moment).torn();
+                        return if torn.is_empty() { Ok("read only, and all folders of the library are whole".into()) } else { Err(format!("half made: {torn:?}")) };
+                    }
                     if repaired {
-                        let (code, said) = check(&own, true);
+                        let (code, said) = test(true);
                         if code != Some(0) { return Err(format!("the repair ends with {code:?}: {said}")); }
+                        let (code, said) = test(false);
+                        if code != Some(0) { return Err(format!("the check after the repair ends with {code:?}: {said}")); }
                     }
                     let pulled = Mounted::new(&own, at.clone()).ok_or("would not mount")?;
                     if play(&pulled) != Ok(["old", "old"]) { return Err(format!("as pulled: {:?}", play(&pulled))); }
@@ -440,12 +479,13 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
                     let after = left();
                     if after.contains(&false) { return Err("a folder without a name is left".into()); }
                     drop(pulled);
-                    let (clean, _) = check(&own, false);
-                    let (code, said) = check(&own, true);
+                    let (clean, _) = test(false);
+                    let (code, said) = test(true);
                     if code != Some(0) { return Err(format!("the repair afterwards ends with {code:?}: {said}")); }
                     let mended = Mounted::new(&own, at.clone()).ok_or("would not mount once repaired")?;
                     if play(&mended) != Ok(["new", "new"]) { return Err(format!("after the next sync and a repair: {:?}, {said}", play(&mended))); }
                     let scraps = before.iter().filter(|scrap| **scrap).count();
+                    // What a repair makes of one without its list is a file of its name, and the next sync takes that away too.
                     Ok(format!("fine, {} waited, {scraps} of them scraps, {} still there, then the Mac's check ends with {clean:?}", before.len(), after.len()))
                 })();
                 if let (Err(_), Some(folder)) = (&found, std::env::var_os("KEEP_BROKEN")) { std::fs::copy(&moment, PathBuf::from(folder).join(format!("folders-{k}-{repaired}.sparseimage"))).unwrap(); }
