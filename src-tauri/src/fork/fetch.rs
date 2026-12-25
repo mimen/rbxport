@@ -528,6 +528,9 @@ pub fn register(files: &[HostFile], cancel: &AtomicBool, local: impl Fn(&Path) -
         })
     });
     for file in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Cancelled);
+        }
         let path = local(&file.path);
         let _claim = Claim::take(&path, &|| cancel.load(Ordering::Relaxed))?;
         if !fresh(&path, file) {
@@ -1116,6 +1119,16 @@ mod tests {
         over.store(true, Ordering::Relaxed);
         tidying.join().unwrap();
         let _ = std::fs::remove_dir_all(ours);
+    }
+
+    #[test]
+    fn cancel_works_while_a_large_selection_is_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, file) = song(dir.path(), 10);
+        let files: Vec<HostFile> = (0..500).map(|n| HostFile { path: format!("/host/{n}.mp3").into(), ..file.clone() }).collect();
+        let stop = register(&files, &AtomicBool::new(true), |path| dir.path().join(path.strip_prefix("/host").unwrap()), HostFile::revision);
+        let made = std::fs::read_dir(dir.path()).unwrap().count();
+        assert!(matches!(stop, Err(Stop::Cancelled)) && made < 10, "{made} files prepared after Cancel");
     }
 
     #[test]
