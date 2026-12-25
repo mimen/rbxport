@@ -90,6 +90,8 @@
 pub mod auto_gain;
 pub mod mapped_paths;
 mod relocation;
+#[path = "fork_date_created.rs"]
+mod fork_date_created; // fork: date-created
 pub use relocation::{rekordbox_folder_path, relocation_identity, relocation_path_key, TrackRelocation};
 
 use std::path::{Path, PathBuf};
@@ -4176,7 +4178,7 @@ impl Writer {
             TrackField::Key => self.touch_key(content, value),
             TrackField::Bpm => self.set_bpm(content, value),
             TrackField::DateCreated => {
-                crate::fork_date_created::check(value)?;
+                fork_date_created::check(value)?;
                 self.touch_content(content, "DateCreated", &Value::Text(value.to_owned()))
             }
         }
@@ -4252,7 +4254,7 @@ impl Writer {
             TrackField::Title => text("Title"),
             TrackField::Lyricist => text("Lyricist"),
             TrackField::DateCreated => {
-                if crate::fork_date_created::check(value).is_err() {
+                if fork_date_created::check(value).is_err() {
                     return Ok(false);
                 }
                 text("DateCreated")

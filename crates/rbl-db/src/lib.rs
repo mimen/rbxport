@@ -28,7 +28,6 @@ pub mod my_tag_comment;
 pub mod new_library;
 pub mod path_map;
 pub mod write;
-mod fork_date_created; // fork: date-created
 pub mod xml;
 mod schema;
 pub mod track_path;
