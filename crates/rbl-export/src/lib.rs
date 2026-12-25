@@ -19,6 +19,7 @@ pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
 mod fork_away; // fork: upstream fix
+mod fork_cues; // fork: upstream fix
 mod fork_cut; // fork: pulled sticks
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
@@ -2401,7 +2402,7 @@ fn export_cancellable_inner(
         } else if let Some(c) = analysis_reused {
             c.analysis_extensions.iter().map(|e| (e.clone(), Vec::new())).collect()
         } else {
-            let loaded = incremental::load_source_analysis(track);
+            let loaded = fork_cues::also_gone(incremental::load_source_analysis(track), carried, destination); // fork: upstream fix
             let missing = track.analysis_source.as_ref().is_some_and(|p| !p.is_file());
             let partial = loaded.as_ref().is_ok_and(incremental::SourceAnalysis::is_partial);
             if missing || partial || loaded.is_err() {
@@ -2462,7 +2463,7 @@ fn export_cancellable_inner(
                             && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
                                 if !matches { return Ok::<_, std::io::Error>(false); }
                                 let expected = render_export_analysis(track, &place.audio, conversion.is_some(), ext, bytes, stick_audio.as_deref())?;
-                                Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && old_bytes == &expected))
+                                Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && fork_cues::same_but_cues(old_bytes, &expected))) // fork: upstream fix
                             })?;
                         if matches { (kept, "analysis-kept") } else { (analysis.files, "analysis-partial") }
                     }
@@ -2474,6 +2475,7 @@ fn export_cancellable_inner(
                 files
             } else { loaded?.files }
         };
+        if analysis_reused.is_none() { fork_cues::complete(&mut hydrated, report.warnings.last_mut()); } // fork: upstream fix
         let track = &hydrated;
         // The DAT is required for a verified analysis reference. Clearing a
         // carried reference with an unusable DAT would delete its remaining

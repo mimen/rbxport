@@ -16,7 +16,7 @@ use rbl_audio::AudioError;
 use crate::incremental::{analysis_paths, asset_paths, FileRevision, Generation};
 use crate::manifest::ManifestTrack;
 use crate::prepared_audio::{AudioPreparation, ReadyAudio};
-use crate::{fork_sources, ExportError, ExportReport, ExportWarning, Manifest, Result, SourceTrack};
+use crate::{fork_cues, fork_sources, ExportError, ExportReport, ExportWarning, Manifest, Result, SourceTrack};
 
 type Inputs = BTreeMap<String, Option<FileRevision>>;
 
@@ -87,10 +87,9 @@ pub(crate) fn delivered(now: &Inputs, tracks: &[SourceTrack], report: &ExportRep
                     kept = true;
                     if !detail.is_some_and(is_broken) { was_not_there(&track.source_path); }
                 }
-                // With a detail that is not about the drive, a file is there and damaged.
-                "analysis-kept" | "analysis-unavailable" if !detail.is_some_and(|detail| detail.starts_with("Invalid ")) => {
-                    if let Some(base) = &track.analysis_source { was_not_there(&analysis_paths(base)[0].1); }
-                }
+                "analysis-kept" | "analysis-unavailable" | "analysis-partial" => for (extension, path) in track.analysis_source.iter().flat_map(|base| analysis_paths(base)) {
+                    if fork_cues::was_not_there(warning, extension) { was_not_there(&path); }
+                },
                 _ => {}
             }
         }
