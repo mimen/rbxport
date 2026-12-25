@@ -406,6 +406,61 @@ async fn audio<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>,
 }
 
 #[cfg(test)]
+async fn audio_released<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>, request: Request) -> Response {
+    if !library_track(&track) {
+        return refuse(StatusCode::BAD_REQUEST, "badRequest", "Not a library track id.");
+    }
+    let path = match ctx.app.state::<Arc<AppState>>().library() {
+        Ok(library) => library.audio_path_of(&track).map(PathBuf::from),
+        Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "notReady", "The host's library is not open."),
+    };
+    let Some(path) = path else {
+        return refuse(StatusCode::NOT_FOUND, "notFound", "No such track.");
+    };
+    match ServeFile::new(path).oneshot(request).await {
+        Ok(response) => response.map(Body::new),
+        Err(never) => match never {},
+    }
+}
+
+#[cfg(test)]
+async fn audio_base<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>, request: Request) -> Response {
+    if !library_track(&track) {
+        return refuse(StatusCode::BAD_REQUEST, "badRequest", "Not a library track id.");
+    }
+    let path = match ctx.app.state::<Arc<AppState>>().library() {
+        Ok(library) => library.audio_path_of(&track).map(PathBuf::from),
+        Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "notReady", "The host's library is not open."),
+    };
+    let Some(path) = path else {
+        return refuse(StatusCode::NOT_FOUND, "notFound", "No such track.");
+    };
+    // Which recording this is, so a client never joins the start of one to the rest of another.
+    let revision = rbl_export::incremental::revision_fresh(&path).ok().flatten().map(|now| super::fetch::tag(&now));
+    if query_value(request.uri(), "rev").is_some_and(|theirs| Some(theirs) != revision) {
+        return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
+    }
+    match ServeFile::new(path).oneshot(request).await {
+        Ok(response) => {
+            let mut response = response.map(Body::new);
+            if let Some(revision) = revision.and_then(|revision| header::HeaderValue::from_str(&revision).ok()) {
+                response.headers_mut().insert(super::near::REVISION, revision);
+            }
+            response
+        }
+        Err(never) => match never {},
+    }
+}
+
+/// A host whose songs are answered as 8b721b2e does, or as d07fb266.
+#[cfg(test)]
+pub fn older<R: Runtime>(ctx: Ctx<R>, released: bool) -> Router {
+    let songs = if released { get(audio_released::<R>) } else { get(audio_base::<R>) };
+    Router::new().route("/audio/{track}", songs).route_layer(middleware::from_fn_with_state(ctx.clone(), authorized::<R>))
+        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)).with_state(ctx)
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;

@@ -12,6 +12,15 @@ pub mod fetch;
 pub mod forward;
 pub mod idle;
 pub mod look;
+#[cfg(test)]
+#[allow(dead_code)]
+mod near_base;
+#[cfg(test)]
+#[allow(dead_code)]
+mod near_fix;
+#[cfg(test)]
+#[allow(dead_code)]
+mod near_grow;
 pub mod near;
 pub mod once;
 pub mod server;

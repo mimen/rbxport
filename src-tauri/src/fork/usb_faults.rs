@@ -1170,3 +1170,96 @@ async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
     println!("let go after {:?}", since.elapsed());
     assert!(!open(), "it reads on");
 }
+
+async fn serves(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
+    port
+}
+
+/// A real song of each kind through the code before and after, in WebKit.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn kinds_probe() {
+    let at = "/tmp/rbx-remote/job-kinds";
+    let mut files: Vec<PathBuf> = std::fs::read_dir(format!("{at}/songs")).unwrap().flatten().map(|entry| entry.path()).collect();
+    files.sort();
+    // Each twice: one nobody warmed, and one that was.
+    let n = files.len();
+    let dir = tempfile::tempdir().unwrap();
+    let made = library_of(dir.path(), 2 * n, 1_000);
+    for i in 0..2 * n {
+        let path = dir.path().join(format!("music/Song {i}.{}", files[i % n].extension().unwrap().to_str().unwrap()));
+        std::fs::copy(&files[i % n], &path).unwrap();
+        fixture::point_at_audio(&made.0, i, path.to_str().unwrap(), 2).unwrap();
+    }
+    let world = World::serving(dir, made, |_, _| None).await;
+    load(&world.state, &world.location);
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    std::mem::forget(stop);
+    let ctx = Ctx { app: world.app.handle().clone(), token: "t".into(), version: "v".into(), stop: stopped };
+    let new = world.host.base.rsplit(':').next().unwrap().to_owned();
+    let released = serves(super::super::server::older(ctx.clone(), true)).await;
+    let base = serves(super::super::server::older(ctx, false)).await;
+    let to = |port: &str| format!("127.0.0.1:{port}");
+    let clients = [
+        ("released".to_owned(), released.clone()),
+        ("d07fb266".to_owned(), serves(super::super::near_base::Near::new(&to(&base)).router()).await),
+        ("fixed".to_owned(), serves(super::super::near_fix::Near::new(&to(&new)).router()).await),
+        ("fixed+step3".to_owned(), serves(super::super::near::Near::new(&to(&new)).router()).await),
+        ("fixed,oldhost".to_owned(), serves(super::super::near_fix::Near::new(&to(&released)).router()).await),
+        ("released,newhost".to_owned(), new),
+    ].map(|(name, port)| format!("{name}={port}")).join(" ");
+    let names: Vec<String> = files.iter().enumerate().map(|(i, file)| format!("{}={}={}", file.file_name().unwrap().to_str().unwrap(), fixture::track_id(i), fixture::track_id(i + n))).collect();
+    let done = tokio::task::spawn_blocking(move || std::process::Command::new("python3").args([format!("{at}/run.py"), clients, names.join(" ")]).status().unwrap()).await.unwrap();
+    assert!(done.success());
+}
+
+/// Our host, two clients with the network in front of each, one that holds every song, and WebKit.
+async fn long_probe(at: &str) {
+    use std::io::{BufRead as _, Write as _};
+    for line in std::fs::read_to_string(format!("{at}/plan.txt")).unwrap().lines() {
+        let [kind, net, plays, seed] = line.split(' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let n = 2 * plays.parse::<usize>().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let made = library_of(dir.path(), n, 1_000);
+        for i in 0..n {
+            let path = dir.path().join(format!("music/Song {i}.{}", kind.rsplit('.').next().unwrap()));
+            std::fs::copy(format!("{at}/{kind}"), &path).unwrap();
+            fixture::point_at_audio(&made.0, i, path.to_str().unwrap(), 2).unwrap();
+        }
+        let world = World::serving(dir, made, |_, _| None).await;
+        load(&world.state, &world.location);
+        let ids: Vec<String> = (0..n).map(|i| fixture::track_id(i).to_string()).collect();
+        let host = world.host.base.rsplit(':').next().unwrap();
+        let mut probe = std::process::Command::new("python3").args([&format!("{at}/measure4.py"), host, kind, &ids.join(","), net, plays, seed, "2"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut said = std::io::BufReader::new(probe.stdout.take().unwrap()).lines();
+        // The last holds every song whole and has no network before it.
+        let ports = format!("{} {host}", said.next().unwrap().unwrap());
+        let mut near = Vec::new();
+        for (client, port) in ports.split(' ').enumerate() {
+            let target = format!("127.0.0.1:{port}");
+            near.push(serves(match client {
+                0 => super::super::near_fix::Near::new(&target).router(),
+                _ => super::super::near::Near::new(&target).router(),
+            }).await);
+        }
+        writeln!(probe.stdin.take().unwrap(), "{}", near.join(" ")).unwrap();
+        tokio::task::spawn_blocking(move || for line in said { println!("LAT {}", line.unwrap()) }).await.unwrap();
+        assert!(probe.wait().unwrap().success(), "{line}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn long_probe_one() { long_probe("/tmp/rbx-remote/job-long-1").await }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn long_probe_two() { long_probe("/tmp/rbx-remote/job-long-2").await }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn long_probe_three() { long_probe("/tmp/rbx-remote/job-long-3").await }
