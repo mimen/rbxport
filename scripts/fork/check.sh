@@ -42,6 +42,9 @@ if $managed_target; then
   trap 'prune_target_cache "$CARGO_TARGET_DIR"; du -sh "$CARGO_TARGET_DIR" 2>/dev/null || true' EXIT
 fi
 
+# Over ssh a Mac allows 256 open files, and the app crate's tests run hosts, clients and sticks side by side in one process.
+ulimit -n 2560 2>/dev/null || true
+
 pnpm install --frozen-lockfile
 pnpm lint
 pnpm typecheck
