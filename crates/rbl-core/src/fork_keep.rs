@@ -1228,10 +1228,13 @@ impl Digests {
     pub(crate) fn of(journal: &Path) -> std::io::Result<Self> {
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         let libraries = entries.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["digest"].as_str()?.to_owned()))).collect();
-        let seen = std::fs::read_dir(journal)?.flatten().find_map(|entry| entry.file_name().to_str()?.strip_prefix(SEEN)?.parse().ok());
+        let seen = std::fs::read_dir(journal)?.flatten().find_map(|entry| {
+            let noted = SystemTime::UNIX_EPOCH + Duration::from_secs(entry.file_name().to_str()?.strip_prefix(SEEN)?.parse().ok()?);
+            Some(entry.metadata().and_then(|meta| meta.modified()).map_or(noted, |there| in_this_zone(noted, there)))
+        });
         let free = entries.iter().filter(|entry| entry["had_target"] == false).filter_map(|entry| Some(unspelled(entry["path"].as_str()?.as_ref()))).collect();
         let older = entries.iter().all(|entry| entry["size"].is_null());
-        Ok(Self { libraries, staged: Staged::of(journal)?, free, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)), older, back: older && Notes::of(journal)?.back })
+        Ok(Self { libraries, staged: Staged::of(journal)?, free, last: seen.unwrap_or_else(|| last_change(journal)), older, back: older && Notes::of(journal)?.back })
     }
 
     /// Judges a journal of an older version as if its set went back, until it is certain that it goes on. One of ours needs no guess.
@@ -1242,11 +1245,15 @@ impl Digests {
 
     /// Keeps that time before recovery changes anything, for its own steps look like the publication's.
     pub(crate) fn note(&self, journal: &Path) -> std::io::Result<()> {
-        match note(journal, &format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs())) {
+        let name = format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs());
+        match note(journal, &name) {
             // It does without on a stick that has no room even for this.
-            Err(error) if error.kind() == ErrorKind::StorageFull => Ok(()),
-            other => other,
+            Err(error) if error.kind() == ErrorKind::StorageFull => return Ok(()),
+            other => other?,
         }
+        // Its own time says later which zone the name is from. Without that, a stick that stays in one zone lacks nothing.
+        let _ = std::fs::File::open(journal.join(name)).and_then(|file| file.set_modified(self.last));
+        Ok(())
     }
 
     /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
@@ -1319,6 +1326,15 @@ impl Digests {
         self.older && gone(&journal.join(path)) && previous(journal, path).is_ok_and(|old| gone(&old))
             && root.join(path).metadata().and_then(|meta| meta.modified()).is_ok_and(|time| time <= self.last + RESTLESS)
     }
+}
+
+/// What `noted` is where the note about it has the time `there`, which was the same. FAT says no time zone, so the times on a stick
+/// move by whole quarters of an hour with the zone of the Mac that reads them. Any other time is that of the note itself.
+fn in_this_zone(noted: SystemTime, there: SystemTime) -> SystemTime {
+    let (by, later) = there.duration_since(noted).map_or_else(|error| (error.duration(), false), |by| (by, true));
+    let quarters = (by.as_secs() + 450) / 900 * 900;
+    if quarters > 26 * 3600 || by.as_secs().abs_diff(quarters) > 2 { return noted; }
+    if later { noted + Duration::from_secs(quarters) } else { noted - Duration::from_secs(quarters) }
 }
 
 /// Each step of a publication changes a folder of the journal.
@@ -2887,6 +2903,30 @@ mod tests {
         put(root.path(), CUES, b"new cuez");
         written_ago(&root.path().join(CUES), 600);
         assert!(crate::durable::is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+    }
+
+    /// FAT has no time zones: a Mac in another one reads other times off the whole stick, but the time that recovery had written
+    /// down stayed. A library of another program then looked only late and was lost, or the sync's own cues looked like theirs.
+    #[test]
+    fn a_library_another_program_wrote_over_stays_in_another_time_zone() {
+        for noted in [false, true] { for quarters in [-32, -4, -3, 1, 4, 36] {
+            let root = pulled(6, |_, journal| { as_before(journal); super::mark_rollback(journal).unwrap() });
+            let (journal, case) = (root.path().join(".journal"), format!("noted: {noted}, {quarters} quarters of an hour"));
+            an_hour_ago(root.path());
+            if noted { super::Digests::of(&journal).unwrap().note(&journal).unwrap(); }
+            put(root.path(), LIBRARY, b"their new library");
+            written_ago(&root.path().join(LIBRARY), 600);
+            let mut names = vec![root.path().to_owned()];
+            super::list(root.path(), &mut names).unwrap();
+            for name in names {
+                let (time, by) = (name.metadata().unwrap().modified().unwrap(), std::time::Duration::from_secs(900 * u64::from(i32::unsigned_abs(quarters))));
+                std::fs::File::open(name).unwrap().set_modified(if quarters < 0 { time - by } else { time + by }).unwrap();
+            }
+            let said = Publication::recover(root.path(), ".journal").unwrap_err();
+            assert!(crate::durable::is_device_changed(&said) && said.to_string().contains(LIBRARY), "{case}: {said}");
+            Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+            assert_eq!([LIBRARY, CUES, RECORD].map(|path| read(root.path(), path).unwrap()), [&b"their new library"[..], b"old cues", b"old record"], "{case}");
+        } }
     }
 
     #[test]
