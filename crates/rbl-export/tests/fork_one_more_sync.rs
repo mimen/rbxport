@@ -10,13 +10,19 @@ use rbl_export::{ExportOptions, ExportReport, SourcePlaylist, SourceTrack, SyncN
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Gives a song a cover, in the sizes a library keeps.
+fn paint(folder: &Path, look: &str) {
+    for size in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] { std::fs::write(folder.join(size), format!("{look} {size}")).unwrap(); }
+}
+
 fn song(library: &Path, id: u32, artist: &str) -> SourceTrack {
     let folder = library.join(id.to_string());
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("song.wav"), audio(false, id, 1500 + id as usize)).unwrap();
+    paint(&folder, &format!("cover {id}"));
     for (ext, bytes) in analysis(id) { std::fs::write(folder.join(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
     SourceTrack {
-        id: u64::from(id), source_path: folder.join("song.wav"), title: format!("Song {id}"), artist: artist.into(), album: "Album".into(),
+        artwork: Some(folder.join("artwork.jpg")), id: u64::from(id), source_path: folder.join("song.wav"), title: format!("Song {id}"), artist: artist.into(), album: "Album".into(),
         analysis_source: Some(folder.join("ANLZ0000.DAT")), sample_rate: 44_100, duration_sec: 1, ..Default::default()
     }
 }
@@ -24,7 +30,8 @@ fn song(library: &Path, id: u32, artist: &str) -> SourceTrack {
 fn sync(stick: &Path, tracks: &[SourceTrack], look: &mut dyn FnMut(&str)) -> rbl_export::Result<ExportReport> {
     let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
     let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
-    let options = ExportOptions { sync: Some(&source), ..Default::default() };
+    // It leaves a WAV as it is.
+    let options = ExportOptions { sync: Some(&source), compatibility: Some(rbl_export::CompatibilityFormat::Wav), ..Default::default() };
     rbl_export::export_with_options(stick, tracks, &[list], &[], &options, &mut |p| look(p.stage))
 }
 
@@ -40,25 +47,33 @@ struct Case {
 }
 
 impl Case {
-    /// Three songs, of which one goes, one gets another artist and with it a new name, and one stays. A new one comes.
+    /// Three songs, of which one goes, one gets another artist and with it a new name, and one gets another cover. A new one comes.
     /// `done` is the stick with every change made and none verified, `twin` the one whose sync was not pulled.
     fn new() -> Self {
-        Self::with(|_| {})
+        Self::with(false, |_| {})
     }
 
-    /// As [`Self::new`], with something done to the stick between its two syncs.
-    fn with(between: impl FnOnce(&Path)) -> Self {
+    /// As [`Self::new`], with something done to the stick between its two syncs. The song that gets a new name is one
+    /// that has to be `converted`, or not.
+    fn with(converted: bool, between: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (library, stick) = (dir.path().join("library"), dir.path().join("stick"));
         std::fs::create_dir_all(&stick).unwrap();
-        let before = [song(&library, 1, "Ann"), song(&library, 2, "Ann"), song(&library, 3, "Ann")];
+        let mut before = [song(&library, 1, "Ann"), song(&library, 2, "Ann"), song(&library, 3, "Ann")];
+        if converted {
+            before[0].source_path.set_extension("aiff");
+            std::fs::write(&before[0].source_path, audio(true, 1, 96_000)).unwrap();
+        }
         sync(&stick, &before, &mut |_| {}).unwrap();
         assert!(tree(&stick).keys().all(|path| ["Contents/", "PIONEER/", ".rbxport-"].iter().any(|start| path.starts_with(start))), "nothing else is on the stick: {:?}", tree(&stick).keys());
         between(&stick);
+        paint(&library.join("2"), "another cover 2");
         let after = vec![SourceTrack { artist: "Zoe".into(), ..before[0].clone() }, before[1].clone(), song(&library, 4, "Bob")];
         copy_tree(&stick, &dir.path().join("before"));
         let done = dir.path().join("done");
         sync(&stick, &after, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
+        assert!(media(&stick).values().any(|bytes| bytes.starts_with(b"another cover 2")) && !media(&stick).values().any(|bytes| bytes.starts_with(b"cover 2")), "the cover changed");
+        assert_eq!(renamed(&stick).is_some_and(|path| path.to_string_lossy().to_lowercase().contains("-rbx-cdj-")), converted);
         std::fs::rename(&stick, dir.path().join("twin")).unwrap();
         Self { dir, before: before.to_vec(), after }
     }
@@ -155,11 +170,80 @@ fn plays(stick: &Path, tracks: &[SourceTrack]) {
     }
 }
 
+/// All times on the stick are an hour off, as those of a FAT32 stick are in another time zone.
+fn an_hour_off(stick: &Path) {
+    for path in tree(stick).into_keys() {
+        let file = std::fs::File::options().write(true).open(stick.join(path)).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(time - std::time::Duration::from_secs(3600)).unwrap();
+    }
+}
+
+/// The song with a new name, where a stick has it under that name.
+fn renamed(stick: &Path) -> Option<PathBuf> {
+    media(stick).into_keys().find(|path| path.to_lowercase().starts_with("contents/zoe/")).map(|path| stick.join(path))
+}
+
+/// Rekordbox writes a tag to that song and leaves its time as it was. It returns what the file has now.
+fn tagged(stick: &Path) -> Option<Vec<u8>> {
+    let song = renamed(stick)?;
+    let time = std::fs::metadata(&song).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&song).unwrap();
+    bytes.extend(b"LIST\x04\0\0\0INFO");
+    std::fs::write(&song, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&song).unwrap().set_modified(time).unwrap();
+    Some(bytes)
+}
+
 /// Recovery leaves the songs of both sets when it can't tell which of them a library lists that rekordbox changed
 /// after the pull. They may take room, and no more than that.
 #[test]
 fn songs_kept_for_a_library_rekordbox_changed_never_stand_in_the_way_of_a_later_sync() {
+    kept_for_a_changed_library(false, &|_| {}, &|_| {});
+}
+
+#[test]
+fn a_converted_song_kept_for_a_library_rekordbox_changed_never_stands_in_the_way_of_a_later_sync() {
+    kept_for_a_changed_library(true, &|_| {}, &|_| {});
+}
+
+#[test]
+fn songs_kept_for_a_library_rekordbox_changed_are_found_in_another_time_zone() {
+    kept_for_a_changed_library(false, &|_| {}, &an_hour_off);
+    kept_for_a_changed_library(false, &an_hour_off, &|_| {});
+}
+
+/// A file under the song's new name with another length is not our copy, whatever its time says.
+#[test]
+fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
     let case = Case::new();
+    let steps = changes(&case.at("done"));
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let last = steps.iter().position(|change| change.path.ends_with("manifest.json")).unwrap();
+    let mut seen = 0;
+    for at in first..=last + 1 {
+        let said = format!("pulled after change {at}");
+        let stick = case.at(&said);
+        copy_tree(&case.at("done"), &stick);
+        pull_back(&stick, at, false);
+        LIBRARIES.iter().for_each(|library| rekordbox_writes(&stick, library));
+        rbl_export::before_sync(&stick, None).unwrap();
+        let Some(theirs) = tagged(&stick) else { continue };
+        seen += 1;
+        for turn in 1..=3 {
+            match sync(&stick, &case.after, &mut |_| {}) {
+                Ok(report) => { eprintln!("{said}, sync {turn}: goes through"); assert!(report.verified); plays(&stick, &case.after); }
+                Err(error) => eprintln!("{said}, sync {turn}: {error}"),
+            }
+        }
+        assert!(tree(&stick).into_values().any(|bytes| bytes == theirs), "{said}: the tagged file is gone");
+    }
+    assert!(seen > 0, "no pull left the song under its new name");
+}
+
+/// `pulled` happens to the stick before recovery, `back` after it.
+fn kept_for_a_changed_library(converted: bool, pulled: &dyn Fn(&Path), back: &dyn Fn(&Path)) {
+    let case = Case::with(converted, |_| {});
     let steps = changes(&case.at("done"));
     let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
     let last = steps.iter().position(|change| change.path.ends_with("manifest.json")).unwrap();
@@ -172,6 +256,9 @@ fn songs_kept_for_a_library_rekordbox_changed_never_stand_in_the_way_of_a_later_
             copy_tree(&case.at("done"), &stick);
             pull_back(&stick, at, false);
             for library in libraries { rekordbox_writes(&stick, library); }
+            pulled(&stick);
+            rbl_export::before_sync(&stick, None).unwrap_or_else(|error| panic!("{said}, recovery: {error}"));
+            back(&stick);
             // Then the old set again, whose names what stayed may have taken, and the new one once more.
             for (tracks, set) in [(&case.after, "new"), (&case.before, "old"), (&case.after, "new")] {
                 let report = sync(&stick, tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{said}, {set} set: {error}"));
@@ -192,7 +279,7 @@ fn songs_kept_for_a_library_rekordbox_changed_never_stand_in_the_way_of_a_later_
 #[test]
 fn an_old_log_never_comes_back_beside_a_database_rekordbox_changed() {
     let logs = ["-wal", "-shm"].map(|end| format!("{}{end}", LIBRARIES[0]));
-    let case = Case::with(|stick| {
+    let case = Case::with(false, |stick| {
         write_in_log(stick, "update content set djPlayCount = 3");
         std::fs::write(stick.join(&logs[1]), b"old").unwrap();
     });
