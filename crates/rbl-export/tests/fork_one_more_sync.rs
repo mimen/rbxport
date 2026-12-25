@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod fork_common;
 
-use fork_common::{analysis, audio, changes, copy_tree, pull_back, tree, JOURNAL};
+use fork_common::{analysis, audio, changes, copy_tree, on_disk, pull_back, tree, JOURNAL};
 use rbl_export::{ExportOptions, ExportReport, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ impl Case {
         let stick = self.at(name);
         copy_tree(&self.at("done"), &stick);
         std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap();
-        let old = changes(&stick).into_iter().map(|change| change.path).find(|path| path.contains("Ann") && !self.at("twin").join(path).exists() && media(&self.at("before"))[path] == audio(false, 1, 1501)).unwrap();
+        let old = changes(&stick).into_iter().map(|change| change.path).find(|path| path.contains("Ann") && !self.at("twin").join(path).exists() && media(&self.at("before"))[&on_disk(path)] == audio(false, 1, 1501)).unwrap();
         std::fs::remove_file(stick.join(JOURNAL).join(".previous").join(&old)).unwrap();
         stick
     }
