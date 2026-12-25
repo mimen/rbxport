@@ -268,7 +268,9 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     there.retain(|path, _| guest_of(path).is_none());
     let moved: BTreeSet<PathBuf> = moves.iter().map(|(_, to)| PathBuf::from(to)).collect();
     let mut paths = Vec::new();
+    let spell = |path: &Path| if super::stick::SPELLED.get().is_some() && path == Path::new("Contents/N/Album/two.mp3") { PathBuf::from("Contents/n/Album/two.mp3") } else { path.to_owned() };
     for (path, bytes) in new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))) {
+        let path = &spell(path);
         std::fs::create_dir_all(publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
@@ -286,7 +288,7 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     publication.seal(Path::new(RECORD), &sealed(new))?;
     publication.finalize()?;
     // The exporter takes the folders away that this emptied.
-    for path in paths.iter().filter(|path| !new.contains_key(*path)) {
+    for path in paths.iter().filter(|path| !new.keys().any(|new| spell(new) == **path)) {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { if std::fs::remove_dir(root.join(folder)).is_err() { break; } }
     }
     Ok(())
@@ -1018,4 +1020,35 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     }
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
+}
+
+/// Try only: what a second pull and a repair leave of a folder that is let go with another program's song in it.
+#[test]
+fn try_a_folder_with_a_guest_and_two_pulls() {
+    for spelled in [None, Some(["Contents/n", "Contents/N"])] {
+    super::stick::SPELLED.set(spelled);
+    for mut plan in plans().into_iter().filter(|plan| plan.name == "a sync" || spelled.is_none() && plan.name == "a first sync") {
+        if spelled.is_some() { plan.name = "a sync of two spellings"; }
+        let synced = Mutex::new(HashSet::new());
+        let mut ends = BTreeMap::<(String, String), (usize, String)>::new();
+        for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then songs added") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+            let first = follow(pull, &plan, false, true, &synced);
+            let step = pull.trail.split_once(' ').unwrap().1.to_owned();
+            let entry = |end: &str| (step.clone(), end.to_owned());
+            ends.entry(entry("first")).or_insert((0, format!("{:?} said {:?}", first.wrong, first.said))).0 += 1;
+            if let Some((state, at)) = first.next.last() {
+                let names: Vec<String> = state.iter().filter_map(|(path, thing)| match thing { Thing::SameFolder(real) => Some(format!("{} = {}", path.display(), real.display())), _ => None }).collect();
+                ends.entry(entry("last state")).or_insert((0, format!("{at}: {names:?}, library {:?}", bytes_at(state, Path::new(LIBRARIES[0])).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())))).0 += 1;
+            }
+            for (state, at) in first.next {
+                for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                    let found = follow(&Pull::again(state, at.clone(), &at, &first.said), &plan, false, false, &synced);
+                    for why in found.wrong { ends.entry(entry(&format!("WRONG{how}: {why}"))).or_insert((0, at.clone())).0 += 1; }
+                }
+            }
+        }
+        for ((step, end), (count, at)) in ends { eprintln!("GUEST {}: {step}: {count} x {end} [{at}]", plan.name); }
+    }
+    }
+    super::stick::SPELLED.set(None);
 }
