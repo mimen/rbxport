@@ -725,3 +725,34 @@ async fn a_stick_filled_from_this_macs_own_library_meanwhile_is_not_touched_by_t
     assert_eq!(said(&here), said(&there));
     assert_eq!(held(world.stick.path()), held(own.path()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_whose_record_cannot_be_read_is_not_taken_for_an_empty_one() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (record, bad) = (Arc::new(parking_lot::Mutex::new(PathBuf::new())), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (path, once) = (Arc::clone(&record), Arc::clone(&bad));
+    let world = World::new(move |_, request| {
+        // It was one bad read. By the time the exporter reads it, the stick is fine again.
+        if request.uri().path() == "/usb/selection" && once.swap(false, Ordering::SeqCst) {
+            std::fs::set_permissions(&*path.lock(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        None
+    }).await;
+    let export = |track: usize| {
+        let args = serde_json::json!({ "tracks": [fixture::track_id(track)], "destination": world.stick.path() });
+        let (app, host, args) = (world.client.handle().clone(), world.host.clone(), serde_json::from_value::<ExportArgs>(args).unwrap());
+        tokio::task::spawn_blocking(move || export_one(&app, &host, args))
+    };
+    export(1).await.unwrap().unwrap();
+    *record.lock() = rbl_export::Manifest::path(world.stick.path());
+    std::fs::set_permissions(&*record.lock(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    bad.store(true, Ordering::SeqCst);
+    let second = export(2).await.unwrap();
+    std::fs::set_permissions(&*record.lock(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let there: HashSet<String> = contents(world.stick.path()).into_values().collect();
+    let first = blake3::hash(&std::fs::read(world.dir.path().join("music/Träck 1.wav")).unwrap()).to_string();
+    assert!(there.contains(&first), "the song that was on the stick is gone, and it said {}", said(&second));
+    assert!(second.is_err(), "{second:?}");
+    export(2).await.unwrap().unwrap();
+    assert_eq!(contents(world.stick.path()).keys().filter(|path| path.ends_with(".wav")).count(), 2);
+}

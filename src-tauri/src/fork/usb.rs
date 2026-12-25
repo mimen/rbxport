@@ -62,20 +62,43 @@ fn allowed_stick_file(path: &str) -> bool {
     })
 }
 
+/// Reads something of a stick that need not be there. What is there and cannot
+/// be read is tried again, and is then an error. Taken for missing, it would
+/// have the host choose as for an empty stick, and drop what this one holds.
+fn on_stick<T>(path: &Path, read: impl Fn(&Path) -> std::io::Result<T>) -> AppResult<Option<T>> {
+    let mut waits = [100, 400, 1000].into_iter();
+    loop {
+        match read(path) {
+            Ok(found) => return Ok(Some(found)),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
+            Err(e) => match waits.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => {
+                    return Err(AppError::new(ErrorKind::Internal, "The USB could not be read, and nothing was written to it. Sync again. If this comes back, check the USB with Disk Utility's First Aid.")
+                        .with_detail(format!("({}: {e})", path.display())));
+                }
+            },
+        }
+    }
+}
+
 /// What the host needs from the stick at `stick`.
-fn snapshot(stick: &Path) -> Vec<StickFile> {
+fn snapshot(stick: &Path) -> AppResult<Vec<StickFile>> {
     let mut files = Vec::new();
     for root in ROOTS {
         for record in RECORDS {
-            if let Ok(bytes) = std::fs::read(stick.join(root).join(record)) {
+            if let Some(bytes) = on_stick(&stick.join(root).join(record), |path| std::fs::read(path))? {
                 files.push(StickFile { path: format!("{root}/{record}"), base64: base64::engine::general_purpose::STANDARD.encode(bytes) });
             }
         }
-        if MARKERS.iter().any(|marker| stick.join(root).join(marker).exists()) {
-            files.push(StickFile { path: format!("{root}/{MARKER}"), base64: String::new() });
+        for marker in MARKERS {
+            if on_stick(&stick.join(root).join(marker), |path| std::fs::metadata(path))?.is_some() {
+                files.push(StickFile { path: format!("{root}/{MARKER}"), base64: String::new() });
+                break;
+            }
         }
     }
-    files
+    Ok(files)
 }
 
 /// The client's stick files laid out as a stick, for upstream's builders.
@@ -564,7 +587,9 @@ fn write_from_host<R: Runtime>(
         if reservation.catalog_revision.is_none() {
             rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
         }
-        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick), probe: converts, library_context: library_context.map(str::to_owned) };
+        let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick)?, probe: converts, library_context: library_context.map(str::to_owned) };
+        // One that was pulled meanwhile looked empty.
+        reservation.check(stick)?;
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
         let places = Places::new(&cache, &answer.files);
         let mut selection = answer.selection;
@@ -903,7 +928,7 @@ async fn state_of_stick(host: Host, path: String) -> AppResult<Value> {
             })?
         };
         // The screen waits for this one, so a host that is away is said at once.
-        let theirs: Value = host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(stick) }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)?;
+        let theirs: Value = host.post_within(std::time::Duration::ZERO, "/usb/sync-state", &serde_json::json!({ "stick": snapshot(stick)? }), &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error)?;
         for key in ["selected", "automatic"] {
             if let (Some(ours), Some(value)) = (state.get_mut(key), theirs.get(key)) {
                 ours.clone_from(value);
@@ -961,7 +986,7 @@ mod tests {
         std::fs::write(root.join("rbxport/manifest.json"), b"{\"m\":1}").unwrap();
         std::fs::write(stick.path().join("unrelated.mp3"), b"audio").unwrap();
 
-        let host = unpack(&snapshot(stick.path())).unwrap();
+        let host = unpack(&snapshot(stick.path()).unwrap()).unwrap();
         assert!(rbl_export::export_root(host.path()).ends_with(".PIONEER"));
         assert_eq!(std::fs::read(rbl_export::Manifest::path(host.path())).unwrap(), b"{\"m\":1}");
         assert!(!host.path().join("unrelated.mp3").exists());
@@ -1019,6 +1044,36 @@ mod tests {
         assert_eq!(kept_old(&warned("source-unavailable"), &tracks, |path| path == Path::new("/a.mp3")), None, "gone there or unreadable, and named in the report");
         // A damaged song that came and could not be converted. The report names it, there and here.
         assert_eq!(kept_old(&warned("update-failed"), &tracks, |_| true), None);
+    }
+
+    #[test]
+    fn what_a_stick_has_and_cannot_give_is_not_what_it_lacks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let lock = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        for root in ROOTS {
+            let stick = tempfile::tempdir().unwrap();
+            assert!(snapshot(stick.path()).unwrap().is_empty(), "an empty stick has nothing to read");
+            for folder in ["rbxport", "rekordbox"] { std::fs::create_dir_all(stick.path().join(root).join(folder)).unwrap() }
+            for name in RECORDS.iter().chain(&MARKERS) { std::fs::write(stick.path().join(root).join(name), b"{}").unwrap() }
+            assert_eq!(snapshot(stick.path()).unwrap().len(), RECORDS.len() + 1);
+            for name in RECORDS {
+                let path = stick.path().join(root).join(name);
+                lock(&path, 0o000);
+                let said = snapshot(stick.path()).unwrap_err();
+                assert!(said.message.contains("could not be read") && said.detail.unwrap().contains(name), "{root}/{name}");
+                lock(&path, 0o644);
+            }
+            // The databases, which say where the stick's library is, in a folder that does not open.
+            for name in RECORDS { std::fs::remove_file(stick.path().join(root).join(name)).unwrap() }
+            lock(&stick.path().join(root).join("rekordbox"), 0o000);
+            let said = snapshot(stick.path());
+            // One bad read is tried again.
+            let folder = stick.path().join(root).join("rekordbox");
+            std::thread::spawn({ let folder = folder.clone(); move || { std::thread::sleep(std::time::Duration::from_millis(300)); lock(&folder, 0o755) } });
+            let again = snapshot(stick.path());
+            assert!(said.is_err(), "{root}: a library that cannot be seen is no empty stick");
+            assert_eq!(again.unwrap().len(), 1, "{root}");
+        }
     }
 
     #[test]
