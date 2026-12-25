@@ -213,15 +213,17 @@ fn songs_kept_for_a_library_rekordbox_changed_are_found_in_another_time_zone() {
     kept_for_a_changed_library(false, &an_hour_off, &|_| {});
 }
 
-/// A file under the song's new name with another length is not our copy, whatever its time says.
+/// A file under the song's new name with another length is not our copy, whatever its time says. The sync leaves it as it
+/// is. Where a library lists it, the song counts as changed on the stick, as any that rekordbox edits.
 #[test]
 fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
     let case = Case::new();
     let steps = changes(&case.at("done"));
     let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
     let last = steps.iter().position(|change| change.path.ends_with("manifest.json")).unwrap();
-    let mut seen = 0;
-    for at in first..=last + 1 {
+    let (mut through, mut refused) = (0, 0);
+    // Once the record is the new one too, that song is like any other in it.
+    for at in first..=last {
         let said = format!("pulled after change {at}");
         let stick = case.at(&said);
         copy_tree(&case.at("done"), &stick);
@@ -229,16 +231,15 @@ fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
         LIBRARIES.iter().for_each(|library| rekordbox_writes(&stick, library));
         rbl_export::before_sync(&stick, None).unwrap();
         let Some(theirs) = tagged(&stick) else { continue };
-        seen += 1;
-        for turn in 1..=3 {
+        for turn in 1..=2 {
             match sync(&stick, &case.after, &mut |_| {}) {
-                Ok(report) => { eprintln!("{said}, sync {turn}: goes through"); assert!(report.verified); plays(&stick, &case.after); }
-                Err(error) => eprintln!("{said}, sync {turn}: {error}"),
+                Ok(report) => { assert!(report.verified, "{said}, sync {turn}"); plays(&stick, &case.after); through += 1; }
+                Err(error) => { assert!(error.to_string().contains("'Song 1' changed on the USB. Import its changes"), "{said}, sync {turn}: {error}"); refused += 1; }
             }
+            assert!(tree(&stick).into_values().any(|bytes| bytes == theirs), "{said}, sync {turn}: the tagged file is gone");
         }
-        assert!(tree(&stick).into_values().any(|bytes| bytes == theirs), "{said}: the tagged file is gone");
     }
-    assert!(seen > 0, "no pull left the song under its new name");
+    assert!(through > 0 && refused > 0, "{through} went through, {refused} were refused");
 }
 
 /// `pulled` happens to the stick before recovery, `back` after it.
