@@ -2214,7 +2214,7 @@ fn export_cancellable_inner(
             progress(&ExportProgress { stage: "copying", done: index, total: tracks.len(), title: track.title.clone(), unit: "tracks", ..Default::default() });
             let audio_dest = under(publication.stage(), &place.audio);
             if let Some(parent) = audio_dest.parent() {
-                rbl_core::durable::stage_folder(publication.stage(), parent) /* fork: pulled sticks */.map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
+                publication.stage_folder(parent) /* fork: pulled sticks */.map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
             }
             let written = if let Some(target) = conversion {
                 report.converted += 1;
@@ -2542,7 +2542,7 @@ fn export_cancellable_inner(
         if !track.analysis.is_empty() && !analysis_current {
             let anlz_dir = under(publication.stage(), &place.anlz_dir);
             let failed = context(format!("Could not write the analysis of '{}'", track.title));
-            rbl_core::durable::stage_folder(publication.stage(), &anlz_dir).map_err(&failed)?; // fork: pulled sticks
+            publication.stage_folder(&anlz_dir).map_err(&failed)?; // fork: pulled sticks
             for (extension, bytes) in analysis {
                 std::fs::write(anlz_dir.join(format!("{}.{extension}", place.anlz_name)), bytes).map_err(&failed)?;
                 report.analysis_files += 1;
@@ -2581,6 +2581,7 @@ fn export_cancellable_inner(
                 let reuse = previous.as_ref().and_then(|m| m.generation.as_ref())
                     .is_some_and(|g| g.artwork_recipes.get(&art_key) == Some(&stamp))
                     && variants.iter().all(|(name, _)| trusted.contains(name.trim_start_matches('/')));
+                if !reuse { fork_order::cover_folders(&publication, &variants)?; } // fork: pulled sticks
                 if !reuse { report.artwork_files += write_artwork(publication.stage(), destination, &variants)?; }
                 artwork_recipes.insert(art_key, stamp);
                 id
@@ -3634,7 +3635,7 @@ fn write_artwork(destination: &Path, existing: &Path, variants: &[(String, PathB
             continue;
         }
         if let Some(parent) = target.parent() {
-            rbl_core::durable::stage_folder(destination, parent)?; // fork: pulled sticks
+            std::fs::create_dir_all(parent)?;
         }
         match copy_staged(source, &target) {
             Ok(_) => written += 1,

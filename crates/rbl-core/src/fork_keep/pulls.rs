@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
 use super::beside::{self, is_unnamed_folder};
-use crate::durable::{back_without, is_device_changed, stage_folder, Publication};
+use crate::durable::{back_without, is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
@@ -291,7 +291,7 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     // The exporter knows all but some folders of covers before it stages the first song.
     publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| path.parent().unwrap().to_owned()))?;
     for (path, bytes) in staged {
-        stage_folder(publication.stage(), publication.stage().join(path).parent().unwrap())?;
+        publication.stage_folder(publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());
@@ -914,11 +914,14 @@ fn a_folder_that_waits_for_its_name_gives_way_when_recovery_is_pulled_too() {
     let to_library = |pull: &Pull| two(pull, &waits, &|path| !ours(path));
     let back = |pull: &Pull| two(pull, &|path| path.starts_with(JOURNAL), &|path| !ours(path));
     let scrap = |pull: &Pull| pull.state.iter().any(|(path, thing)| waits(path) && matches!(thing, Thing::Scrap(_)));
-    pulled_again(|plan| plan.fat && !plan.edit, to_stage);
+    // All others are the same, after a repair or another program. With those this takes eight minutes: without `plain` it
+    // passed whole on 2026-12-25 (commit ea6a141e).
+    let plain = |pick: &dyn Fn(&Pull) -> bool, pull: &Pull| !pull.trail.contains(", then ") && pick(pull);
+    pulled_again(|plan| plan.fat && !plan.edit, |pull| plain(&to_stage, pull));
     // Folders are made in the library before a first sync, and for a renamed song that the stick has no room for twice.
-    pulled_again(|plan| plan.fat && !plan.edit && (plan.old.is_empty() || plan.full), to_library);
-    pulled_again(|plan| plan.fat && !plan.edit, back);
-    pulled_again(|plan| plan.fat && !plan.edit, scrap);
+    pulled_again(|plan| plan.fat && !plan.edit && (plan.old.is_empty() || plan.full), |pull| plain(&to_library, pull));
+    pulled_again(|plan| plan.fat && !plan.edit, |pull| plain(&back, pull));
+    pulled_again(|plan| plan.fat && !plan.edit, |pull| plain(&scrap, pull));
 }
 
 /// Whether nothing but the pull happened to a folder that has two names, at the top of the stick or below.

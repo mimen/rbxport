@@ -2,7 +2,7 @@
 //! rename and the containing directory flushed afterwards on Unix.
 use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
-pub use crate::fork_keep::{back_without, cut_is_told_by, is_unnamed_folder, recovery_pending, stage_folder, BackWithout}; // fork: pulled sticks
+pub use crate::fork_keep::{back_without, cut_is_told_by, is_unnamed_folder, recovery_pending, BackWithout}; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1145,6 +1145,7 @@ impl Publication {
         self.check_root()?;
         validate_paths(paths)?;
         self.prepare_overlapping_moves(paths)?;
+        self.bring_home(paths)?; // fork: pulled sticks
         let moves = Self::moves(self.stage.path())?;
         let mut entries = Vec::with_capacity(paths.len());
         let mut images = Vec::new();

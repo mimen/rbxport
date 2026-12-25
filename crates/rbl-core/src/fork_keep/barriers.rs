@@ -101,7 +101,7 @@ fn on_fat_a_new_folder_is_on_the_drive_before_it_gets_its_name() {
     assert!(lead.iter().all(|folder| log[..moves].contains(&Did::Flush(number(folder.metadata())))));
     let names = |folder: &str| std::fs::read_dir(root.path().join(folder)).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
     assert_eq!((names("Contents"), names("PIONEER")), (BTreeSet::new(), ["rekordbox".to_owned()].into()), "a name is left");
-    let ((), log) = during(|| for folder in new { stage_folder(publication.stage(), &publication.stage().join(folder)).unwrap(); });
+    let ((), log) = during(|| for folder in new { publication.stage_folder(&publication.stage().join(folder)).unwrap(); });
     assert_eq!((renamed(&log), publication.stage().join(new[4]).is_dir()), (Vec::new(), true), "what is in them is made with the files");
 }
 
