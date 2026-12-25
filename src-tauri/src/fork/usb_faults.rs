@@ -903,12 +903,26 @@ async fn counted(target: &str) -> (String, Arc<[std::sync::atomic::AtomicU64; 2]
 #[ignore = "a measurement"]
 async fn what_one_cue_costs_on_the_wire() {
     let mut totals = Vec::new();
-    // Songs with a grid and a cover. Eight hot cues on each would add a little.
+    // Each song has the grid, waveforms and cues of a six-minute one, and a cover.
+    let noise = |length: usize, song: usize| (0..length).map(|n| (n.wrapping_mul(2_654_435_761).wrapping_add(song * 977) >> 13) as u8).collect::<Vec<_>>();
     for n in [20_usize, 60] {
         let dir = tempfile::tempdir().unwrap();
         let made = library_of(dir.path(), n, 17_640);
+        let beats: Vec<_> = (0..750_u32).map(|n| rbl_anlz::Beat { beat_number: (n % 4) as u16 + 1, tempo_x100: 12_500, time_ms: n * 480 }).collect();
+        for i in 0..n {
+            let analysis = made.0.share_root.join(format!("PIONEER/USBANLZ/{i:03}/0000{i:04}/ANLZ0000.DAT"));
+            std::fs::write(&analysis, rbl_anlz::AnlzBuilder::new().path("/x.wav").beat_grid(&beats).waveform_preview(b"PWAV", &noise(400, i)).waveform_preview(b"PWV2", &noise(100, i)).finish()).unwrap();
+            std::fs::write(analysis.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV3", 1, &noise(54_000, i)).waveform_scroll(b"PWV5", 2, &noise(108_000, i)).waveform_scroll(b"PWV4", 6, &noise(7_200, i)).finish()).unwrap();
+            std::fs::write(analysis.with_extension("2EX"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV7", 3, &noise(162_000, i)).waveform_scroll(b"PWV6", 3, &noise(3_600, i)).finish()).unwrap();
+        }
         let mut world = World::serving(dir, made, |_, _| None).await;
         load(&world.state, &world.location);
+        world.state.write(|library| {
+            for i in 0..n {
+                for (at, kind) in [1, 2, 3, 5, 6, 7, 8, 9, 0, 0, 0, 0].into_iter().enumerate() { library.add_cue(&fixture::track_id(i), kind, 1_000 + 29_000 * at as u32)?; }
+            }
+            Ok(())
+        }).unwrap();
         world.host.waits.patience = Duration::from_secs(600);
         world.sync().await.unwrap();
         fixture::add_raw_cue(&world.location, 1, 7777).unwrap();
