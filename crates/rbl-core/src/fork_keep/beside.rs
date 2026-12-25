@@ -20,7 +20,7 @@ use std::sync::PoisonError;
 
 use super::{barrier_in, finish_partings, free_name, inside, list, macos_own, part_from, place, refused, rename};
 use crate::durable::Publication;
-use crate::fork_fast::left;
+use crate::fork_fast::{is_folder, left};
 
 /// A folder that waits for its real name, in the folder it is for. A number follows.
 const HERE: &str = ".rbxport-new-";
@@ -80,8 +80,13 @@ fn lead<'a>(root: &Path, stage: &Path, folders: impl IntoIterator<Item = &'a Pat
 }
 
 /// The highest folder of `folder` that the stick does not have yet. All below it is new too, and arrives with it.
-fn highest_new<'a>(root: &Path, folder: &'a Path) -> Option<&'a Path> {
-    folder.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).last()
+fn highest_new<'a>(root: &Path, folder: &'a Path) -> std::io::Result<Option<&'a Path>> {
+    let mut new = None;
+    for dir in folder.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
+        if is_folder(&root.join(dir))? { break; }
+        new = Some(dir);
+    }
+    Ok(new)
 }
 
 /// Makes the folder `at` in the stage, which the stick does not have, with those `within` it: in the library first.
@@ -108,7 +113,8 @@ impl Publication {
     pub fn stage_folders(&self, folders: impl IntoIterator<Item = PathBuf>) -> std::io::Result<()> {
         let (root, stage) = (self.stage().parent().unwrap_or(Path::new(".")), self.stage());
         if !needed(root) { return Ok(()); }
-        let new: BTreeSet<PathBuf> = folders.into_iter().filter_map(|folder| highest_new(root, &folder).map(Path::to_owned)).filter(|new| !stage.join(new).is_dir()).collect();
+        let mut new = BTreeSet::new();
+        for folder in folders { new.extend(highest_new(root, &folder)?.filter(|new| !stage.join(new).is_dir()).map(Path::to_owned)); }
         if new.is_empty() { return Ok(()); }
         let above: BTreeSet<&Path> = new.iter().filter_map(|new| new.parent()).collect();
         lead(root, stage, above.iter().copied())?;
@@ -138,7 +144,9 @@ impl Publication {
         let (root, stage) = (self.stage().parent().unwrap_or(Path::new(".")), self.stage());
         if !needed(root) { return Ok(()); }
         let folders: BTreeSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
-        for new in folders.into_iter().filter_map(|folder| highest_new(root, folder)).collect::<BTreeSet<_>>() {
+        let mut new = BTreeSet::new();
+        for folder in folders { new.extend(highest_new(root, folder)?); }
+        for new in new {
             let staged = stage.join(new);
             // Nothing takes a folder out of a stage again, so no other can have the place of one that is noted.
             let known = place(&staged).is_some_and(|place| self.written.1.lock().unwrap_or_else(PoisonError::into_inner).contains(&place));

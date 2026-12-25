@@ -143,10 +143,9 @@ fn a_file_lost_for_a_moment_in_the_check_after_the_switch_costs_no_sync() {
     eprintln!("{} calls after the switch, {check} of them in the check, {} of those stop the sync", cases.len(), stopped.len());
     assert!(check > 50, "{check}");
     assert!(stopped.is_empty(), "{stopped:#?}");
-    for case in &cases {
-        assert_eq!((&case.now, &case.next), (&None, &None), "{} => {}", case.call, case.said);
-        assert!(!case.stopped || case.said.contains("lost track of a file while it"), "{} => {}", case.call, case.said);
-    }
+    let wrong = |case: &&Case| case.now.is_some() || case.next.is_some() || case.stopped && !case.said.contains("lost track of a file while it");
+    let wrong: Vec<_> = cases.iter().filter(wrong).map(|case| format!("{} => {}, {:?}, {:?}", case.call, case.said, case.now, case.next)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Wherever it happens, the sync stops or finishes without a wrong song, says so, and the next one brings everything.
