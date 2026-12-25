@@ -665,7 +665,6 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     let paths: Vec<&Path> = paths.collect();
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
-    drop_cut(root, journal, &paths)?;
     finish_partings(root, journal)?;
     part_kept(root, journal)?;
     for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
@@ -1128,7 +1127,7 @@ impl Digests {
             // The new one can have its name and still be in the journal, when a pull kept half of that rename.
             if let (true, Some(kept)) = (waits, &kept) { return Ok(!same_file_contents(&target, kept)? && !same_file_contents(&target, &image)?); }
             // It is in place, and recovery would put the previous one over it, or take it away.
-            if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(!self.cut(path, &target)? && kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
+            if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
         }
         Ok(late && !self.ours(root, journal, path, present)?)
     }
