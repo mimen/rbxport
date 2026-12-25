@@ -993,7 +993,7 @@ fn repair_took_it(plan: &Plan, before: &State, after: &State) -> Option<&'static
     let folder = plan.spelled?[1];
     let at = Path::new(folder);
     let two_names = before.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(real) if path == at && aside(real) && real.ends_with(at) || real == at && aside(path) && path.ends_with(at)));
-    let theirs = |path: &PathBuf| aside(path) && path.ends_with(guest(at));
+    let theirs = |path: &PathBuf| aside(path) && path.parent().is_some_and(|there| there.ends_with(at)) && guest_of(path).is_some_and(|given| given == at);
     (two_names && !after.contains_key(at) && after.keys().any(theirs)).then_some(folder)
 }
 
