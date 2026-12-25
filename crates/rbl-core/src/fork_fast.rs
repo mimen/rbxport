@@ -1,8 +1,8 @@
 //! Fast, pull-safe directory and staging barrier batching for USB exports.
 //!
 //! 1. `flush_staged` and `seal_stage`: flush every staged file and directory
-//!    with `fsync` one after another, and then issue a single drive-cache
-//!    barrier instead of calling `F_FULLFSYNC` on every file.
+//!    with `fsync` one after another. `barrier` then issues a single
+//!    drive-cache barrier instead of calling `F_FULLFSYNC` on every file.
 //! 2. `DirBatch`: during `Publication::finish`, flushes each folder change
 //!    with a plain `fsync` before the next, and issues one drive-cache barrier
 //!    per run of `New` or `Removed` entries, before any catalog is touched.
@@ -13,6 +13,9 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::durable::{at, flush, plain_sync, sync_dir, unsupported};
+
+#[cfg(test)]
+pub(crate) mod order;
 
 /// Whether `path` is the rbxport manifest (never read by a CDJ/player).
 pub(crate) fn is_manifest(path: &Path) -> bool {
@@ -86,7 +89,7 @@ fn plain_sync_dirs(dirs: &[impl AsRef<Path>]) -> io::Result<()> {
 pub(crate) const VERIFY: &str = ".verification-required";
 
 /// Flushes every staged file and directory with a blocking `fsync`, one after
-/// another. The drive-cache barrier for all of them is [`seal_stage`]'s.
+/// another. The drive-cache barrier for all of them is [`barrier`].
 ///
 /// Kept single-threaded to avoid macOS FSKit lock contention on FAT32/exFAT.
 /// Any real I/O error on a file fails immediately, naming that file, as the
@@ -100,16 +103,21 @@ pub(crate) fn flush_staged(stage: &Path, images: &[PathBuf], directories: &[Path
     plain_sync_dirs(&directories)
 }
 
-/// Writes the record of what the stage brings, and puts the whole stage on the
-/// stick for certain: the barrier follows the last `fsync` of anything in it.
-/// The stage gets the journal's name only after this.
+/// Writes the record of what the stage brings, and flushes it like the rest.
 pub(crate) fn seal_stage(stage: &Path, record: &[u8]) -> io::Result<()> {
     let path = stage.join("publication.json");
     let mut file = std::fs::File::create(&path)?;
     file.write_all(record)?;
     plain_sync(&file).map_err(at("flush", &path))?;
-    plain_sync_dirs(&[stage])?;
-    flush(&file).map_err(at("flush", &path))
+    plain_sync_dirs(&[stage])
+}
+
+/// Puts the whole stage on the stick for certain, the kept libraries too. It
+/// comes after the last `fsync` of anything in it, and right before the stage
+/// gets the journal's name: a journal is never there without what it names.
+pub(crate) fn barrier(stage: &Path) -> io::Result<()> {
+    let path = stage.join("publication.json");
+    std::fs::OpenOptions::new().write(true).open(&path).and_then(|file| flush(&file)).map_err(at("flush", &path))
 }
 
 /// Puts each change of a folder on the stick before the next begins, and one
@@ -208,6 +216,7 @@ mod tests {
         )
         .unwrap();
         seal_stage(root.path(), b"[]").unwrap();
+        barrier(root.path()).unwrap();
         assert_eq!(std::fs::read(root.path().join("publication.json")).unwrap(), b"[]");
         let err = flush_staged(root.path(), &[PathBuf::from("missing")], &[PathBuf::new()]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

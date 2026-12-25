@@ -60,6 +60,8 @@ pub fn sync_dir(path: &Path) -> std::io::Result<()> {
 /// SQLite treats every `F_FULLFSYNC` failure (#525). Every other error
 /// stays, and so does an EIO from the `fsync`.
 pub fn flush(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    fork_fast::order::note(|| fork_fast::order::Did::Barrier); // fork: pulled sticks
     flush_with(file, std::fs::File::sync_all)
 }
 
@@ -248,6 +250,8 @@ pub(crate) /* fork: pulled sticks */ fn in_stored_form(path: &Path, operation: i
 /// in when it was given in another; see [`name_forms`]. `to` is created
 /// under the name given.
 pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    fork_fast::order::note(|| fork_fast::order::Did::Rename(to.to_owned())); // fork: pulled sticks
     in_stored_form(from, |from| std::fs::rename(from, to))
 }
 
@@ -348,12 +352,16 @@ pub fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
 /// `fsync` without the drive-cache barrier [`flush`] adds.
 #[cfg(all(unix, target_vendor = "apple"))]
 pub(crate) fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    fork_fast::order::note(|| fork_fast::order::Did::Flush(fork_fast::order::number(file.metadata()))); // fork: pulled sticks
     rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(std::io::Error::from)
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 pub(crate) fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
-    flush(file)
+    #[cfg(test)]
+    fork_fast::order::note(|| fork_fast::order::Did::Flush(fork_fast::order::number(file.metadata()))); // fork: pulled sticks
+    flush_with(file, std::fs::File::sync_all)
 }
 
 #[cfg(not(unix))]
@@ -1174,7 +1182,7 @@ impl Publication {
         // The images recorded in intent are exactly those synchronized.
         let staged_synced = sync(self, &images, &directories)?;
         if !staged_synced {
-            // fork: fast-write. Batch per-file fsync; `seal_stage` below issues the drive barrier.
+            // fork: fast-write. Batch per-file fsync; `barrier` below is for the whole stage.
             fork_fast::flush_staged(self.stage.path(), &images, &directories)?;
         }
         self.check_root()?;
@@ -1191,7 +1199,7 @@ impl Publication {
                 return Err(std::io::Error::other("Staged relocation changed before intent").into());
             }
         }
-        // fork: fast-write. In place, with one barrier for the whole stage.
+        // fork: fast-write. In place. `barrier` below is for the whole stage.
         fork_fast::seal_stage(
             self.stage.path(),
             &fork_keep::with_digests(self.stage.path(), &serde_json::to_vec(&entries).map_err(std::io::Error::from)?, &empty)?, // fork: pulled sticks
@@ -1199,12 +1207,15 @@ impl Publication {
         check()?;
         // fork: pulled sticks. After the check, which may still fold a database's log in.
         fork_keep::keep_libraries(&self.root, self.stage.path(), entries.iter().filter(|entry| entry.present && entry.had_target == Some(true) && !moves.contains_key(&entry.path)).map(|entry| entry.path.as_path()))?;
+        fork_fast::barrier(self.stage.path())?; // fork: fast-write
         self.check_root()?;
         // The barriers and input check take time. Recheck reserved absences
         // just before the journal becomes visible to recovery.
         for path in paths.iter().filter(|path| expected_absent.contains(*path) && !is_appledouble(path)) {
             self.check_absent(path)?;
         }
+        #[cfg(test)]
+        fork_fast::order::note(|| fork_fast::order::Did::Journal(fork_fast::order::all_in(self.stage.path()))); // fork: pulled sticks
         std::fs::rename(self.stage.path(), &self.journal).map_err(at("start publishing to", &self.root))?;
         sync_dir(&self.root)?;
         // This publisher still holds the lock and can apply its own intent
@@ -1647,12 +1658,16 @@ impl Publication {
         // Remove the commit intent atomically BEFORE deleting its images.
         // A crash during cleanup must never replay a missing image as deletion.
         let discarded = fork_keep::free_name(root, RETIRED_PREFIX)?; // fork: pulled sticks
+        #[cfg(test)]
+        fork_fast::order::note(|| fork_fast::order::Did::Retire); // fork: pulled sticks
         std::fs::rename(journal, &discarded)
             .map_err(at("finish publishing to", root))?;
         // Until retirement is durable, a crash may resurrect the journal, so
         // its images stay when this fails.
         sync_dir(root)?;
         // Whatever this leaves, the next publication clears.
+        #[cfg(test)]
+        fork_fast::order::note(|| fork_fast::order::Did::Delete); // fork: pulled sticks
         fork_keep::discard(root, &discarded);
         Ok(())
     }
