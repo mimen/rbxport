@@ -89,6 +89,8 @@ fn stage(root: &Path, stage: &Path, folders: impl IntoIterator<Item = PathBuf>) 
     let above: BTreeSet<&Path> = new.iter().filter_map(|new| new.parent()).collect();
     lead(root, stage, above.iter().copied())?;
     for new in &new {
+        // FAT takes some names for one, and nothing brought these into one spelling.
+        if stage.join(new).is_dir() { continue; }
         let here = free_name(&root.join(new.parent().unwrap_or(Path::new(""))), HERE)?;
         std::fs::create_dir(&here)?;
         // Whole before it moves. Else a pull could leave both its names as scraps, which nothing tells for one place.
