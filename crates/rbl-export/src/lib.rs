@@ -26,6 +26,7 @@ mod fork_recover; // fork: pulled sticks
 mod fork_same; // fork: fast-write
 pub use fork_recover::before_sync; // fork: pulled sticks
 pub mod fork_sources; // fork: remote-usb
+mod fork_stale; // fork: stale files
 mod fork_window; // fork: fast-write
 pub mod manifest;
 pub mod incremental;
@@ -1519,7 +1520,7 @@ pub fn export_cancellable(
     progress: &mut dyn FnMut(&ExportProgress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExportReport> {
-    fork_away::again(|| export_cancellable_inner(destination, tracks, playlists, my_tags, options, progress, cancelled)) // fork: upstream fix
+    fork_stale::told(progress, |progress| fork_away::again(|| export_cancellable_inner(destination, tracks, playlists, my_tags, options, progress, cancelled))) // fork: stale files, upstream fix
         .map_err(|error| if cancelled() { ExportError::Cancelled } else { error })
 }
 
@@ -3131,10 +3132,11 @@ fn export_cancellable_inner(
         ..Default::default()
     });
     let validate = (|| -> Result<()> {
-        publication.check_root()?;
+        let waits = &mut fork_stale::waits(); // fork: stale files
+        fork_stale::looking(waits, || Ok(publication.check_root()?))?; // fork: stale files
         incremental::recheck();
         save_phase("published_verify", || -> Result<()> {
-            let check = fork_record::holding(destination, record, || verification::verify_databases(destination))?; // fork: fast-write
+            let check = fork_record::holding(destination, record, || fork_stale::verify_databases(waits, destination, root_name))?; // fork: fast-write, stale files
             if !check.is_ok() || check.tracks != report.tracks {
                 return Err(ExportError::Conflict(format!("Published generation did not verify: {}", verification_failure(&check))));
             }
@@ -3153,15 +3155,14 @@ fn export_cancellable_inner(
             if let (Some(g), Some(structure)) = (&mut manifest.generation, structure) { g.structure = structure; }
             let host_structure = fork_sources::structure(&manifest); // fork: remote-usb
             if let Some(g) = &mut manifest.generation {
-                g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
+                g.outputs = fork_stale::looking(waits, || Ok(incremental::output_revisions(destination, &manifest.tracks)?))?; // fork: stale files
                 for path in retained_artwork.paths() {
-                    let file = checked_under(destination, path)?;
-                    let revision = incremental::copy_revision(&file)?.ok_or_else(|| {
+                    let revision = fork_stale::looking(waits, || Ok(incremental::copy_revision(&checked_under(destination, path)?)?))?.ok_or_else(|| { // fork: stale files
                         ExportError::Conflict(format!("Artwork disappeared before the export finished: {path}"))
                     })?;
                     g.outputs.insert(path.trim_start_matches('/').to_owned(), Some(revision));
                 }
-                g.databases = incremental::databases(destination)?;
+                g.databases = fork_stale::looking(waits, || incremental::databases(destination))?; // fork: stale files
                 if let (Some(epoch), Some(rewrite)) = (&g.history_epoch, history_rewrite) {
                     let image = history_witness::CatalogImage::from_signatures(root_name, &g.databases);
                     g.history_ordinal_rewrite = rewrite.seal(image.as_ref(), epoch, host_structure.as_ref().unwrap_or(&g.structure)); // fork: remote-usb
@@ -3172,8 +3173,8 @@ fn export_cancellable_inner(
                 if unseen.catalogs { g.databases.clear(); }
             }
             let bytes = serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?; // fork: remote-usb
-            publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;
-            Ok(())
+            publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)
+                .map_err(|error| fork_stale::during("wrote the record of this sync")(error.into())) // fork: stale files
         })
     })();
     if let Err(error) = validate {
@@ -3632,7 +3633,7 @@ fn write_artwork(destination: &Path, existing: &Path, variants: &[(String, PathB
         match copy_staged(source, &target) {
             Ok(_) => written += 1,
             Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(fork_stale::at(&target)(e).into()), // fork: stale files
         }
     }
     Ok(written)
