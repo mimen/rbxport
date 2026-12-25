@@ -1431,6 +1431,7 @@ impl Publication {
             Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
+        fork_keep::say(root, Vec::new())?; // fork: pulled sticks
         kept_paths.retain(|path| root.join(path).exists()); // fork: pulled sticks
         Ok(Some(kept_paths))
     }
@@ -1460,15 +1461,18 @@ impl Publication {
         let incomplete = journal.join(".incomplete");
         if incomplete.try_exists()? {
             // fork: pulled sticks. An older version stopped at this file for good. A journal that doesn't say what was there stays.
-            if mode == FinishMode::Replay && entries.iter().all(|entry| entry.had_target.is_some()) && fork_keep::old_one_is_here(root, journal, &incomplete)? {
+            let cover = mode == FinishMode::Replay && fork_keep::gave_up_on_a_cover(journal, &incomplete)?;
+            if !cover && mode == FinishMode::Replay && entries.iter().all(|entry| entry.had_target.is_some()) && fork_keep::old_one_is_here(root, journal, &incomplete)? {
                 fork_keep::Digests::of(journal)?.note(journal)?;
                 fork_keep::mark_rollback(journal)?;
                 return Self::go_back(root, journal, mode);
             }
-            return Err(std::io::Error::other(format!(
-                "Publication image was lost for {}; recovery data was retained",
-                String::from_utf8_lossy(&std::fs::read(incomplete)?)
-            )));
+            if !cover { // fork: pulled sticks
+                return Err(std::io::Error::other(format!(
+                    "Publication image was lost for {}; recovery data was retained",
+                    String::from_utf8_lossy(&std::fs::read(incomplete)?)
+                )));
+            }
         }
         if mode == FinishMode::Replay {
             // fork: pulled sticks
@@ -1492,6 +1496,7 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
+        let mut covers = Vec::new(); // fork: pulled sticks. Those that may be the previous ones.
         let arrivals = fork_keep::Arrivals::new(entries.iter().filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))));
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
@@ -1610,6 +1615,8 @@ impl Publication {
                         fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
                     }
+                } else if (mode != FinishMode::Publish || notes.settling()) && entry.had_target == Some(true) && fork_keep::is_cover(&entry.path) && !previous.try_exists()? && !notes.lost(&entry.path) {
+                    covers.push(entry.path.clone()); // fork: pulled sticks. Old, new or gone: the next sync writes it from the library.
                 } else if !target.try_exists()?
                     || (entry.had_target == Some(true) && !previous.try_exists()? && !notes.lost(&entry.path))
                 {
@@ -1670,10 +1677,12 @@ impl Publication {
             })?;
         }
         batch.flush()?; // fork: fast-write
+        fork_keep::before_saying(root, &covers)?; // fork: pulled sticks
         if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }
         check_rollback_journal_guards(root, &rollback_journals)?;
         // Retire the verification marker atomically with the recovery images.
-        Self::retire(root, journal)
+        Self::retire(root, journal)?;
+        if covers.is_empty() { Ok(()) } else { fork_keep::say(root, covers) } // fork: pulled sticks
     }
 
     /// fork: pulled sticks. Goes on going back, once it is sure that no other program has written since. What one did stays.
@@ -1698,7 +1707,7 @@ impl Publication {
         if fork_keep::Notes::of(journal)?.back { return Ok(true); }
         let steps = steps(entries, moves);
         let fits = fork_keep::settle(root, journal, &steps, moves, false)?;
-        Ok(!fits || fork_keep::lost(root, journal, &steps)?)
+        Ok(!fits || fork_keep::lost(root, journal, &steps)? || fork_keep::any_untold(root, journal, &steps)?)
     }
 
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
