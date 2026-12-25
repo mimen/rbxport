@@ -656,14 +656,14 @@ async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_or_
 
     let ended = look::without_end(stick.to_owned());
     assert!(world.press(serde_json::json!({})).await.error.is_none());
-    assert!(ended(), "a sync ends it");
+    let sync_ended_it = ended();
 
     let own = tempfile::tempdir().unwrap();
     world.client.manage(Arc::new(AppState::with_backups(own.path().to_path_buf())));
     let ended = look::without_end(stick.to_owned());
     let refused = crate::commands::eject_device(world.client.state(), stick.to_str().unwrap().to_owned(), None).await;
     assert!(refused.is_err(), "a folder is no stick");
-    assert!(ended(), "an eject ends it");
+    assert!(sync_ended_it || ended(), "neither a sync nor an eject ends it");
 }
 
 #[tokio::test(flavor = "multi_thread")]

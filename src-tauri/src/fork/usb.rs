@@ -883,7 +883,6 @@ fn sync_devices<R: Runtime>(app: &AppHandle<R>, host: &Host, args: &SyncArgs) ->
         }
         unique.push(destination);
     }
-    let _quiet = super::look::quiet();
     let reservations: Vec<_> = args
         .destinations
         .iter()
@@ -940,7 +939,6 @@ fn export_one<R: Runtime>(app: &AppHandle<R>, host: &Host, a: ExportArgs) -> App
     let (reviewed, library_context) = a.binding.map_or_else(Default::default, |b| {
         (Reviewed { volume_id: Some(b.volume_id), catalog_revision: Some(b.catalog_revision) }, Some(b.library_context))
     });
-    let _quiet = super::look::quiet();
     let mut reservation = reserve_reviewed(app, stick, reviewed)?;
     reservation.xdj_r1_support = a.xdj_r1_support.unwrap_or(false);
     let op = match (a.playlist, a.tracks) {
