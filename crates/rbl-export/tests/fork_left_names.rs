@@ -1,9 +1,9 @@
 //! A name a song leaves goes to no other song in the same sync, so a stick
 //! pulled part-way never plays one song under another's title. The new song
 //! gets a numbered name, and the one that moves needs no copy from upstream.
-//! These stand in for seven upstream tests that expect the name to be used
-//! again and that `scripts/fork/check.sh` skips. They assert the rest of what
-//! those did:
+//! The same goes for the number of a cover. These stand in for eight upstream
+//! tests that expect the name or number to be used again in the same sync and
+//! that `scripts/fork/check.sh` skips. They assert the rest of what those did:
 //!
 //! - `ordinary_single_move.rs`, all four: `ordinary_move_before_source_replacement_standard`
 //!   and `_hidden`, `ordinary_source_replacement_before_move_standard` and `_hidden`
@@ -11,6 +11,7 @@
 //!   `ordinary_overlapping_relocations_are_included_in_temporary_staging_space` and
 //!   `converted_relocations_reserve_the_device_image_not_the_source_size`
 //! - `safety.rs`: `relocating_audio_can_replace_its_old_path_in_either_publication_order`
+//! - `sync.rs`: `a_new_cover_takes_the_id_a_removed_cover_left`
 #![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -235,5 +236,61 @@ fn stopping_while_the_moved_song_is_copied_leaves_the_stick_as_it_was() {
         assert!(disjoint.verified);
         assert_eq!((disjoint.bytes_copied, disjoint.reused), (0, 2), "ordinary moves copy nothing");
         assert_eq!(std::fs::read(root.join("Contents/M/Album/same.mp3")).unwrap(), vec![1; 128]);
+    }
+}
+
+/// The number is free one sync later, so numbers do not grow without end.
+#[test]
+fn a_new_cover_takes_a_removed_covers_number_one_sync_later() {
+    let (sources, usb) = (tempfile::tempdir().unwrap(), common::stick());
+    let root = usb.path();
+    let library = library();
+    let options = ExportOptions { sync: Some(&library), ..Default::default() };
+    let covered = |id: u64| {
+        let mut track = song(sources.path(), id, "A", &format!("{id}.mp3"), 128);
+        let image = track.source_path.with_file_name("artwork.jpg");
+        std::fs::write(&image, vec![id as u8; 512]).unwrap();
+        track.artwork = Some(image);
+        track
+    };
+    let mut tracks = vec![covered(1), covered(2), covered(3)];
+    sync(root, &tracks, &options);
+    let number = |number: u32| ["", "_m"].iter().flat_map(|size| ["a", "b"].map(|letter| root.join(format!("PIONEER/Artwork/00001/{letter}{number}{size}.jpg")))).collect::<Vec<_>>();
+    let shows = |of: u32, song: u8| number(of).iter().all(|file| std::fs::read(file).is_ok_and(|bytes| bytes == vec![song; 512]));
+    assert!(shows(1, 1) && shows(2, 2) && shows(3, 3));
+
+    tracks.remove(1);
+    tracks.insert(0, covered(9));
+    let second = sync(root, &tracks, &options);
+    assert_eq!(second.artwork_files, 4, "only the new cover is written");
+    assert!(shows(1, 1) && shows(3, 3) && shows(4, 9), "the new cover waits with the number the old library shows for another song");
+    assert!(number(2).iter().all(|file| !file.exists()), "the removed cover is off the stick");
+
+    tracks.push(covered(10));
+    let third = sync(root, &tracks, &options);
+    assert_eq!(third.artwork_files, 4, "only the new cover is written");
+    assert!(shows(1, 1) && shows(2, 10) && shows(3, 3) && shows(4, 9), "the freed number is used again");
+    assert!(number(5).iter().all(|file| !file.exists()));
+    assert!(rbl_export::verify(root).unwrap().is_ok());
+}
+
+/// So is a name, whether its song moved away or was removed.
+#[test]
+fn a_new_song_takes_a_left_name_one_sync_later() {
+    for removed in [true, false] {
+        let (sources, usb) = (tempfile::tempdir().unwrap(), common::stick());
+        let root = usb.path();
+        let library = library();
+        let options = ExportOptions { sync: Some(&library), ..Default::default() };
+        let mut tracks = vec![song(sources.path(), 1, "A", "same.mp3", 128)];
+        sync(root, &tracks, &options);
+        if removed { tracks.clear(); } else { tracks[0].artist = "Z".into(); }
+        tracks.push(song(sources.path(), 2, "A", "same.mp3", 128));
+        sync(root, &tracks, &options);
+        tracks.push(song(sources.path(), 3, "A", "same.mp3", 128));
+        assert_eq!(sync(root, &tracks, &options).bytes_copied, 128, "only the new song is copied");
+        let mut want = vec![(2, "/Contents/A/Album/same-2.mp3".to_owned(), vec![2; 128]), (3, "/Contents/A/Album/same.mp3".to_owned(), vec![3; 128])];
+        if !removed { want.push((1, "/Contents/Z/Album/same.mp3".to_owned(), vec![1; 128])); }
+        lists(root, &want);
     }
 }

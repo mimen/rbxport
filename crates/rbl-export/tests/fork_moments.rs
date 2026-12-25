@@ -122,6 +122,19 @@ fn an_old_library_never_shows_the_cover_that_took_a_number() {
     }
 }
 
+/// `Ann` and `ANN` are one folder on a stick, under the spelling that came
+/// first. Both songs are there under the name the libraries have.
+#[test]
+fn songs_of_an_artist_in_two_spellings_open_by_their_names() {
+    let desk = Desk::new();
+    let songs = [desk.song(1, "Ann", "a.wav"), desk.song(2, "ANN", "b.wav"), desk.song(3, "ANN", "a.wav")];
+    desk.watched(&songs).unwrap();
+    let plays = desk.plays();
+    assert_eq!(plays.iter().map(|song| song.2).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(plays[1].1.starts_with("/Contents/ANN/"), "{plays:?}");
+    assert!(rbl_export::verify(&desk.stick()).unwrap().is_ok());
+}
+
 /// Upstream's #626, for a cover two songs share: it is not written again.
 #[test]
 fn a_cover_keeps_its_number_when_one_of_its_songs_goes() {

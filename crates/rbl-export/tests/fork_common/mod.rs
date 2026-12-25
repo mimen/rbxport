@@ -179,9 +179,26 @@ pub fn walk(root: &Path, look: &mut dyn FnMut(String, &Path)) {
     }
 }
 
+/// The one name two spellings of a song's file have where the disk takes them
+/// for one, as a Mac's does and every stick. `Ann` and `ANN` are one folder
+/// there, under the spelling that came first. Linux keeps them apart.
+pub fn on_disk(path: &str) -> String {
+    static ONE_NAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let one_name = *ONE_NAME.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Ann"), b"").unwrap();
+        dir.path().join("ANN").exists()
+    });
+    match path.find("Contents/").filter(|_| one_name) {
+        Some(at) => { use unicode_normalization::UnicodeNormalization as _; path[..at + 9].chars().chain(path[at + 9..].nfc().collect::<String>().to_lowercase().chars()).collect() }
+        None => path.to_owned(),
+    }
+}
+
+/// Every file, by its name as [`on_disk`] has it.
 pub fn tree(root: &Path) -> Tree {
     let mut files = Tree::new();
-    walk(root, &mut |name, path| { files.insert(name, std::fs::read(path).unwrap()); });
+    walk(root, &mut |name, path| { files.insert(on_disk(&name), std::fs::read(path).unwrap()); });
     files
 }
 
@@ -226,7 +243,11 @@ pub fn changes(stick: &Path) -> Vec<Change> {
 /// their own analysis, and one that is new finds the new ones. `stick` is as it
 /// is with every change made and the journal still there.
 pub fn every_moment(before: &Tree, stick: &Path) -> Result<(), String> {
-    let changes = changes(stick);
+    let mut changes = changes(stick);
+    for change in &mut changes {
+        change.path = on_disk(&change.path);
+        change.from = change.from.as_deref().map(on_disk);
+    }
     let after = tree(stick);
     let root = if after.keys().any(|k| k.starts_with(".PIONEER/")) { ".PIONEER" } else { "PIONEER" };
     let mut now = before.clone();
@@ -243,7 +264,7 @@ pub fn every_moment(before: &Tree, stick: &Path) -> Result<(), String> {
         Ok([tree.get(&pdb).map_or(Ok(Vec::new()), |b| legacy(b))?, tree.get(&one).map_or(Ok(Vec::new()), |b| Ok::<_, String>(one_library(b, tree.get(&log).map(Vec::as_slice))?.0))?])
     };
     let (old_rows, new_rows) = (rows(&old)?, rows(&after)?);
-    let relative = |path: &str| path.trim_start_matches('/').to_owned();
+    let relative = |path: &str| on_disk(path.trim_start_matches('/'));
     let look = |now: &Tree, at: usize, step: &str| -> Result<(), String> {
         for (which, library) in [&pdb, &one].into_iter().enumerate() {
             let is_new = now.get(library) != old.get(library);
@@ -701,9 +722,10 @@ impl World {
     /// Reads both libraries and every song back.
     pub fn check(&self, stick: &Path) -> Result<(), String> {
         let files = tree(stick);
-        let of = |path: &str| files.get(path.trim_start_matches('/'));
-        let old = legacy(of("PIONEER/rekordbox/export.pdb").ok_or("no export.pdb")?)?;
-        let (new, cues) = one_library(of("PIONEER/rekordbox/exportLibrary.db").ok_or("no exportLibrary.db")?, of("PIONEER/rekordbox/exportLibrary.db-wal").map(Vec::as_slice))?;
+        // Opened by the name the libraries have, as a player does it.
+        let of = |path: &str| std::fs::read(stick.join(path.trim_start_matches('/'))).ok();
+        let old = legacy(&of("PIONEER/rekordbox/export.pdb").ok_or("no export.pdb")?)?;
+        let (new, cues) = one_library(&of("PIONEER/rekordbox/exportLibrary.db").ok_or("no exportLibrary.db")?, of("PIONEER/rekordbox/exportLibrary.db-wal").as_deref())?;
         let sorted = |rows: &[Row]| { let mut rows = rows.to_vec(); rows.sort(); rows };
         if sorted(&old) != sorted(&new) {
             return Err(format!("the libraries differ: {old:#?} and {new:#?}"));
@@ -719,7 +741,7 @@ impl World {
             let id: u64 = row.title[5..].parse().unwrap();
             let held = &self.held[&id];
             let sound = of(&row.path).ok_or(format!("{} has no file at {}", row.title, row.path))?;
-            let plays = recording(sound).map_err(|e| format!("{}: {e}", row.title))?;
+            let plays = recording(&sound).map_err(|e| format!("{}: {e}", row.title))?;
             if plays != held.recording {
                 return Err(format!("{} plays recording {plays}, not {}", row.title, held.recording));
             }
@@ -733,7 +755,7 @@ impl World {
             } else {
                 for ext in ["DAT", "EXT"] {
                     let path = row.analysis.replace(".DAT", &format!(".{ext}"));
-                    let (made_for, beat, cue) = heard(of(&path).ok_or(format!("{} has no {ext}", row.title))?)?;
+                    let (made_for, beat, cue) = heard(&of(&path).ok_or(format!("{} has no {ext}", row.title))?)?;
                     if made_for != row.path || beat != Some(held.beat) || cue != Some(held.cue) {
                         return Err(format!("{} at {} has the {ext} of {made_for}, beat {beat:?} and cue {cue:?}, not {held:?}", row.title, row.path));
                     }
@@ -742,7 +764,7 @@ impl World {
                     return Err(format!("{} has cues {:?} in the library, not {}", row.title, cues.get(&row.id), held.cue));
                 }
             }
-            let picture = if row.cover.is_empty() { None } else { Some(String::from_utf8_lossy(of(&row.cover).ok_or(format!("{} has no cover at {}", row.title, row.cover))?).into_owned()) };
+            let picture = if row.cover.is_empty() { None } else { Some(String::from_utf8_lossy(&of(&row.cover).ok_or(format!("{} has no cover at {}", row.title, row.cover))?).into_owned()) };
             if picture != held.cover.map(|cover| format!("cover {cover} s")) {
                 return Err(format!("{} shows {picture:?}, not cover {:?}", row.title, held.cover));
             }
@@ -752,7 +774,7 @@ impl World {
                 return Err(format!("the DJ's own {path} is not as it was"));
             }
         }
-        let known: BTreeSet<_> = new.iter().flat_map(|row| [row.path.clone(), row.analysis.clone(), row.analysis.replace(".DAT", ".EXT")]).map(|path| path.trim_start_matches('/').to_owned()).collect();
+        let known: BTreeSet<_> = new.iter().flat_map(|row| [row.path.clone(), row.analysis.clone(), row.analysis.replace(".DAT", ".EXT")]).map(|path| on_disk(path.trim_start_matches('/'))).collect();
         for path in files.keys() {
             let ours = path.starts_with("Contents/") || path.contains("/USBANLZ/");
             // The writers' lock file stays on every stick.
