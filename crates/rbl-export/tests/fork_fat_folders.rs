@@ -1,5 +1,5 @@
 //! On FAT32 each new folder is made in the library first and costs several flushes (`rbl_core`'s `fork_keep/beside.rs`). So a
-//! sync makes them all in one go.
+//! sync makes them all in one go, and no more of them than it needs.
 #![cfg(target_os = "macos")]
 #![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
@@ -79,4 +79,24 @@ fn the_folders_for_new_cues_are_all_there_before_the_first_song() {
     let all = all.into_inner();
     assert!(all.len() > 4, "{all:?}");
     assert_eq!(first, Some(all));
+}
+
+/// The XDJ-R1 gets nothing for a song it can't play, so it needs no folder for that either.
+#[test]
+fn a_song_that_the_xdj_r1_cannot_play_gets_no_folder_with_every_sync() {
+    let stick = Stick::new();
+    let library = stick.dir.path().join("library");
+    let mut tracks: Vec<_> = (1..=4).map(|i| song(&library, i)).collect();
+    // Without cues of its own the library has no folder for it.
+    let flac = tracks[3].source_path.with_extension("flac");
+    std::fs::rename(&tracks[3].source_path, &flac).unwrap();
+    (tracks[3].source_path, tracks[3].analysis_source) = (flac, None);
+    let report = sync(&stick, &tracks, true, &mut |_| {}, &|| false).unwrap();
+    assert!(report.verified && report.warnings.iter().any(|warning| warning.reason == "r1-format-excluded"), "{report:?}");
+    let [(_, cues), _] = fork_common::analysis(777);
+    std::fs::write(tracks[0].analysis_source.as_ref().unwrap(), cues).unwrap();
+    let brought = RefCell::new(BTreeSet::new());
+    let report = sync(&stick, &tracks, true, &mut |_| {}, &|| { brought.borrow_mut().extend(stick.brought()); false }).unwrap();
+    assert!(report.verified && !report.up_to_date, "{report:?}");
+    assert_eq!(brought.into_inner(), BTreeSet::new());
 }

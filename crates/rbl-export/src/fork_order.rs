@@ -93,11 +93,23 @@ pub(crate) fn cover_folders(publication: &Publication, files: &[(String, PathBuf
     publication.stage_folders(files.iter().filter_map(|(name, _)| on_stick(Path::new(name)).parent().map(Path::to_owned)))
 }
 
-/// As [`new_folders`], for the XDJ-R1's own files. They are always in `PIONEER`.
-pub(crate) fn new_r1_folders(publication: &Publication, tracks: &[crate::OneLibraryTrack]) -> std::io::Result<()> {
-    let cues = tracks.iter().map(|track| on_stick(Path::new(&crate::analysis_directory(&track.audio_path, "PIONEER"))));
-    let covers = tracks.iter().filter(|track| track.image_id != 0).filter_map(|track| Path::new(&crate::artwork_path(track.image_id, "a", false)).parent().map(on_stick));
-    publication.stage_folders(cues.chain(covers).chain([PathBuf::from("PIONEER/DBH")]))
+/// As [`new_folders`], for the XDJ-R1's own files. They are always in `PIONEER`. A song that it can't play gets none
+/// (`r1::stage`), which is asked only where a folder would be new.
+pub(crate) fn new_r1_folders(publication: &Publication, tracks: &[crate::OneLibraryTrack], cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
+    let places = [publication.stage(), publication.stage().parent().unwrap_or(Path::new("."))];
+    let plays = |track: &crate::OneLibraryTrack| {
+        let audio = on_stick(Path::new(&track.audio_path));
+        // One that is still under its old name isn't found, and one that doesn't read ends the sync later.
+        places.iter().map(|place| place.join(&audio)).find(|file| file.is_file()).is_none_or(|file| !matches!(rbl_audio::legacy::inspect(&file, cancelled), Ok(None)))
+    };
+    let new = |folder: &Path| !places.iter().any(|place| place.join(folder).is_dir());
+    let folders = tracks.iter().flat_map(|track| {
+        let cover = (track.image_id != 0).then(|| crate::artwork_path(track.image_id, "a", false));
+        let folders = [Some(on_stick(Path::new(&crate::analysis_directory(&track.audio_path, "PIONEER")))), cover.and_then(|cover| Path::new(&cover).parent().map(on_stick))];
+        let new: Vec<PathBuf> = folders.into_iter().flatten().filter(|folder| new(folder)).collect();
+        if new.is_empty() || plays(track) { new } else { Vec::new() }
+    });
+    publication.stage_folders(folders.chain([PathBuf::from("PIONEER/DBH")]))
 }
 
 /// A path of the libraries, from the top of the stick.

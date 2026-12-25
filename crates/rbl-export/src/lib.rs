@@ -2884,7 +2884,7 @@ fn export_cancellable_inner(
     report.one_library = true;
     let sync_core_advanced = sync_core_write::stage(destination, &db_dir, &staged_db)?;
     let r1_files = if xdj_r1_support {
-        fork_order::new_r1_folders(&publication, &one_library_tracks)?; // fork: pulled sticks
+        fork_order::new_r1_folders(&publication, &one_library_tracks, cancelled)?; // fork: pulled sticks
         r1::stage(publication.stage(), destination, root_name, &one_library_tracks, tracks, &artists, &albums, playlists,
             &playlist_ids, &export_ids, previous.as_ref(), &mut report.warnings, cancelled)?
     } else { BTreeMap::new() };
