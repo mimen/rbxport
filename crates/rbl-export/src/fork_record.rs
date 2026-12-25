@@ -59,9 +59,13 @@ pub(crate) fn read(destination: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// The read failed, whatever a second try made of it.
+/// The read failed, whatever a second try made of it. It says nothing of what
+/// changed: an interrupted sync may have been finished first. One that never
+/// reads again, over a bad block, refuses every sync, and only an empty stick
+/// takes one: a disk check mends no block, and to go on without the record
+/// drops the songs from Export Track.
 #[derive(Debug, thiserror::Error)]
-#[error("The USB's record of its last sync could not be read, so this sync stopped before it changed anything. Sync again. If this comes back, check the USB with Disk Utility's First Aid. ({0})")]
+#[error("The USB's record of its last sync could not be read, so RBXport stopped there. Sync again. If this comes back, format the USB, which erases everything on it, and sync again. ({0})")]
 struct Unread(#[source] std::io::Error);
 
 impl Manifest {

@@ -94,7 +94,7 @@ fn on_stick<T>(path: &Path, read: impl Fn(&Path) -> std::io::Result<T>) -> AppRe
             Err(e) => match waits.next() {
                 Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
                 None => {
-                    return Err(AppError::new(ErrorKind::Internal, "The USB could not be read, and nothing was written to it. Sync again. If this comes back, check the USB with Disk Utility's First Aid.")
+                    return Err(AppError::new(ErrorKind::Internal, "A file on the USB could not be read, so RBXport stopped there. Sync again. If this comes back, format the USB, which erases everything on it, and sync again.")
                         .with_detail(format!("({}: {e})", path.display())));
                 }
             },

@@ -904,7 +904,7 @@ async fn a_record_that_never_reads_is_told_with_the_way_out() {
     for (way, said) in &told { println!("{way}: {said:?}"); }
     assert_eq!(contents(world.stick.path()), before, "none of them changed the stick");
     for (way, said) in &told {
-        assert!(said.as_ref().is_some_and(|said| said.contains("did not run") && said.contains("format the USB, which erases everything on it")), "{way}: {said:?}");
+        assert!(said.as_ref().is_some_and(|said| said.contains("could not be read, so RBXport stopped there") && said.contains("format the USB, which erases everything on it")), "{way}: {said:?}");
     }
     // What a format leaves.
     for entry in std::fs::read_dir(world.stick.path()).unwrap().flatten() {

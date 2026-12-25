@@ -31,12 +31,16 @@ const ALL: &[Broken] = &[
 
 fn spoil(stick: &Path, how: Broken) {
     let record = stick.join(RECORD);
-    std::fs::remove_file(&record).unwrap();
+    let whole = record.with_file_name("whole.json");
+    std::fs::rename(&record, &whole).unwrap();
     match how {
         #[cfg(target_os = "macos")]
         Broken::BadBlock => bad_block(&record),
         Broken::Folder => std::fs::create_dir(&record).unwrap(),
     }
+    // A block goes bad without anybody writing to the file.
+    assert!(std::process::Command::new("touch").arg("-r").arg(&whole).arg(&record).status().unwrap().success());
+    std::fs::remove_file(&whole).unwrap();
     assert!(std::fs::read(&record).is_err() && record.exists());
 }
 
@@ -103,7 +107,7 @@ impl Desk {
 #[test]
 fn only_an_empty_stick_mends_a_record_that_never_reads() {
     for &how in ALL {
-        let mut desk = Desk::new();
+        let desk = Desk::new();
         let volume = VolumeIdentity::capture(&desk.stick).unwrap();
         let backup = catalogs::backup_quiescent(&desk.stick, &desk.backups, "stick", &volume).unwrap();
         spoil(&desk.stick, how);
@@ -135,9 +139,7 @@ fn only_an_empty_stick_mends_a_record_that_never_reads() {
         // A format leaves nothing.
         std::fs::remove_dir_all(&desk.stick).unwrap();
         std::fs::create_dir(&desk.stick).unwrap();
-        assert!(desk.sync(false).unwrap().verified);
-        desk.world.synced();
-        desk.world.check(&desk.stick).unwrap();
+        assert!(desk.sync(false).unwrap().verified && desk.sync(false).unwrap().up_to_date && rbl_export::verify(&desk.stick).unwrap().is_ok(), "{how:?}: an empty stick takes a sync");
         for (name, said) in told {
             if name.contains("sync") || name == "full check" {
                 assert!(said.as_ref().is_err_and(|said| said.contains("format the USB, which erases everything on it")), "{how:?}, {name}: {said:?}");
