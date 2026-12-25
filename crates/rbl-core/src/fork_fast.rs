@@ -13,6 +13,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::durable::{at, flush, plain_sync, sync_dir, unsupported};
+use crate::fork_keep;
 
 #[cfg(test)]
 pub(crate) mod order;
@@ -112,7 +113,43 @@ pub(crate) fn seal_stage(stage: &Path, record: &[u8]) -> io::Result<()> {
     plain_sync_dirs(&[stage])
 }
 
-/// Puts the whole stage on the stick for certain, the kept libraries too. It
+/// Copies the files a publication replaces into its stage, before anything on
+/// the stick changes. The [`barrier`] that follows is then for them too, and no
+/// file is replaced while its copy may not be whole.
+///
+/// Without room a library stops the sync here (`fork_keep::keep_libraries`).
+/// Cues and covers are left for their turn: refusing them could refuse the
+/// sync that makes room.
+pub(crate) fn keep_replaced<'a>(root: &Path, stage: &Path, replaced: impl Iterator<Item = &'a Path>) -> io::Result<()> {
+    let (libraries, others): (Vec<_>, Vec<_>) = replaced.partition(|path| is_catalog_or_record(path));
+    fork_keep::keep_libraries(root, stage, libraries.into_iter())?;
+    if !fits(root, &others) { return Ok(()); }
+    for path in others {
+        if !fork_keep::copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? { break; }
+    }
+    Ok(())
+}
+
+/// Whether the stick has room for a copy of all `paths`, and to spare for what
+/// the publication still makes: its folders, and the finished record twice.
+fn fits(root: &Path, paths: &[&Path]) -> bool {
+    const SPARE: u64 = 64 * 1024 * 1024;
+    if paths.is_empty() { return true; }
+    let Ok(stick) = fs2::statvfs(root) else { return false };
+    let unit = stick.allocation_granularity().max(4096);
+    let size = paths.iter().filter_map(|path| root.join(path).metadata().ok()).map(|meta| meta.len().div_ceil(unit).saturating_mul(unit)).fold(SPARE, u64::saturating_add);
+    stick.available_space() >= size
+}
+
+/// Copies a file that is replaced next, with a drive barrier after it. Only
+/// one [`keep_replaced`] left for its turn comes here, or a journal from before that.
+pub(crate) fn copy_now(from: &Path, to: &Path) -> io::Result<bool> {
+    if !fork_keep::copy(from, to)? { return Ok(false); }
+    fork_keep::barrier_at(to)?;
+    Ok(true)
+}
+
+/// Puts the whole stage on the stick for certain, the kept files too. It
 /// comes after the last `fsync` of anything in it, and right before the stage
 /// gets the journal's name: a journal is never there without what it names.
 pub(crate) fn barrier(stage: &Path) -> io::Result<()> {
