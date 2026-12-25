@@ -327,6 +327,40 @@ fn new_folders_that_were_made_in_the_stage_are_where_they_belong_too() {
     assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
 }
 
+/// A repair of a pulled stick makes a folder in the journal say that it is there. Then it can't move whole any more.
+#[test]
+fn a_new_folder_that_a_repair_met_in_the_journal_is_where_it_belongs_too() {
+    let image = Image::new(true);
+    let astray = || image.astray(image.layout().3, "").into_iter().map(|said| said.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>();
+    {
+        let stick = image.mount();
+        for path in OLD {
+            std::fs::create_dir_all(stick.0.join(path).parent().unwrap()).unwrap();
+            std::fs::write(stick.0.join(path), song(path)).unwrap();
+        }
+        let publication = Publication::new(&stick.0, JOURNAL).unwrap();
+        publication.stage_folders([PathBuf::from("C/NEW")]).unwrap();
+        for path in NEW {
+            std::fs::create_dir_all(publication.stage().join(path).parent().unwrap()).unwrap();
+            std::fs::write(publication.stage().join(path), song(path)).unwrap();
+        }
+        publication.commit_retained(&NEW.map(PathBuf::from)).unwrap();
+        for path in ["B/SONG.MP3", "C/LAST.MP3", "C/NEW"] { std::fs::rename(stick.0.join(path), stick.0.join(JOURNAL).join(path)).unwrap(); }
+    }
+    assert_eq!(astray(), ["JOURNAL/C/NEW"]);
+    let image_file = image.path();
+    run("/sbin/fsck_msdos", &["-y", image_file.to_str().unwrap()]);
+    assert_eq!(astray(), Vec::<String>::new(), "after the repair");
+    {
+        let stick = image.mount();
+        Publication::recover(&stick.0, JOURNAL).unwrap();
+        if Publication::validation_pending(&stick.0, JOURNAL) { Publication::finalize_pending(&stick.0, JOURNAL).unwrap(); }
+        for path in OLD.iter().chain(&NEW) { assert!(std::fs::read(stick.0.join(path)).unwrap() == song(path), "{path}"); }
+        assert!(!stick.0.join(JOURNAL).exists());
+    }
+    assert_eq!(astray(), Vec::<String>::new(), "after recovery");
+}
+
 /// Bringing them there takes room for as many folders once more. A stick can fill up at any of them, and the error then
 /// leaves it as it was.
 #[test]
