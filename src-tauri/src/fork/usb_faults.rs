@@ -642,7 +642,7 @@ async fn a_stick_set_to_be_backed_up_is_not_ejected_without() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_or_ejected() {
+async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_ejected_or_formatted() {
     use super::super::look;
     let world = World::new(|_, _| None).await;
     assert!(world.press(serde_json::json!({})).await.error.is_none());
@@ -664,6 +664,11 @@ async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_or_
     let refused = crate::commands::eject_device(world.client.state(), stick.to_str().unwrap().to_owned(), None).await;
     assert!(refused.is_err(), "a folder is no stick");
     assert!(ended(), "an eject ends it");
+
+    let ended = look::without_end(stick.to_owned());
+    let refused = crate::commands::format_device(stick.to_str().unwrap().to_owned(), crate::commands::FormatLayout::Fat32).await;
+    assert!(refused.is_err(), "a folder is no stick, so nothing is erased");
+    assert!(ended(), "a format ends it before it looks for the stick");
 }
 
 #[tokio::test(flavor = "multi_thread")]
