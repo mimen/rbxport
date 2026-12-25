@@ -1279,8 +1279,11 @@ mod tests {
         pub fn library(dir: &Path) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) { library_of(dir, N, 352_800) }
 
         /// The same with `n` songs of `length` bytes each.
-        pub fn library_of(dir: &Path, n: usize, length: u32) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
-            let location = fixture::build(dir, Shape { tracks: n, playlists: 1, tracks_per_playlist: n, history_sessions: 0, start_usn: 1000 }).unwrap();
+        pub fn library_of(dir: &Path, n: usize, length: u32) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) { library_listing(dir, n, n, length) }
+
+        /// The same with only the first `listed` songs in the playlist.
+        pub fn library_listing(dir: &Path, n: usize, listed: usize, length: u32) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
+            let location = fixture::build(dir, Shape { tracks: n, playlists: 1, tracks_per_playlist: listed, history_sessions: 0, start_usn: 1000 }).unwrap();
             for i in 0..n {
                 let path = dir.join(format!("music/Träck {i}.wav"));
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();

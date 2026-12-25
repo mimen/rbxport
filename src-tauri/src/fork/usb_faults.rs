@@ -1194,3 +1194,78 @@ async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
     println!("let go after {:?}", since.elapsed());
     assert!(!open(), "it reads on");
 }
+
+/// A stick with a playlist and one song by Export Track, and then its record is no longer the one a sync wrote. What the
+/// next sync makes of that song, and what it says of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_by_export_track_and_a_damaged_record() {
+    use rbl_export::device_library::{read, Format};
+    let dir = tempfile::tempdir().unwrap();
+    let library = super::tests::whole::library_listing(dir.path(), N, 3, 352_800);
+    let world = World::serving(dir, library, |_, _| None).await;
+    load(&world.state, &world.location);
+    let song = blake3::hash(&std::fs::read(world.dir.path().join("music/Träck 4.wav")).unwrap()).to_string();
+    let stick = world.stick.path().to_path_buf();
+    // The library's own Mac: the playlist, or a song by Export Track.
+    let own = |track: Option<usize>, delete: bool| {
+        let (app, state, stick) = (world.app.handle().clone(), Arc::clone(&world.state), stick.clone());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let (library, share) = (state.library().unwrap(), state.share_root());
+                let volume = rbl_core::durable::VolumeIdentity::capture(&stick).unwrap();
+                let chosen = match track {
+                    Some(track) => crate::commands::track_export_selection(&state, &library, &share, &stick, &volume, &[fixture::track_id(track)]),
+                    None => ExportSelection::from_playlists(&state, &library, &share, &[fixture::playlist_id(0)], false)?
+                        .for_stick_inspected(&state, &library, &share, &stick, delete, Some(&volume)).map(std::borrow::Cow::into_owned),
+                }?;
+                let reservation = reserve_export(&app, &stick, None).unwrap();
+                write_export_registered(&app, &stick, &chosen, None, None, &reservation)
+            }).await.unwrap()
+        }
+    };
+    let id: u64 = fixture::track_id(4).parse().unwrap();
+    let there = |stick: &Path| {
+        let record = rbl_export::Manifest::load(stick);
+        let recorded = record.as_ref().map_or("no record".to_owned(), |record| match record.tracks.iter().find(|track| track.library_id == id) {
+            Some(track) => format!("recorded, loose {}, preserved {:?}", record.loose.contains(&id), track.preserved),
+            None => format!("not recorded as the library's, {} songs recorded", record.tracks.len()),
+        });
+        let listed = [Format::DeviceLibrary, Format::OneLibrary].map(|format| read(stick, format).map_or(0, |library| library.tracks.len()));
+        let audio = contents(stick).values().filter(|file| **file == song).count();
+        format!("song's files {audio}, songs in the two libraries {listed:?}, {recorded}")
+    };
+    for from in ["own Mac", "another Mac"] {
+        for delete in [false, true] {
+            for damage in ["nothing", "empty", "garbage", "cut off", "missing"] {
+                for entry in std::fs::read_dir(&stick).unwrap().flatten() {
+                    if entry.path().is_dir() { std::fs::remove_dir_all(entry.path()).unwrap(); } else { std::fs::remove_file(entry.path()).unwrap(); }
+                }
+                own(None, false).await.unwrap();
+                own(Some(4), false).await.unwrap();
+                let before = there(&stick);
+                assert!(before.starts_with("song's files 1, songs in the two libraries [4, 4]"), "{before}");
+                let record = rbl_export::Manifest::path(&stick);
+                let bytes = std::fs::read(&record).unwrap();
+                match damage {
+                    "empty" => std::fs::write(&record, b"").unwrap(),
+                    "garbage" => std::fs::write(&record, vec![0x5a; bytes.len()]).unwrap(),
+                    "cut off" => std::fs::write(&record, &bytes[..bytes.len() / 2]).unwrap(),
+                    "missing" => std::fs::remove_file(&record).unwrap(),
+                    _ => {}
+                }
+                let mut told = Vec::new();
+                for _ in 0..2 {
+                    let done = if from == "own Mac" { own(None, delete).await.map_err(|error| error.message) } else {
+                        let done = world.press(serde_json::json!({ "deleteUnlistedMusic": delete })).await;
+                        done.report.ok_or(done.error.unwrap_or_default())
+                    };
+                    told.push(match done {
+                        Ok(r) => format!("up to date {}, removed {}, added {}, kept {}, skipped {:?}, failed {:?}, warned {:?} => {}", r.up_to_date, r.removed, r.tracks_added, r.kept_existing, r.skipped, r.failed, r.warnings.iter().map(|w| (w.title.as_str(), w.reason.as_str())).collect::<Vec<_>>(), there(&stick)),
+                        Err(error) => format!("refuses: {error} => {}", there(&stick)),
+                    });
+                }
+                eprintln!("LOOSE {from} | delete unlisted {delete} | record {damage} | before: {before} | first: {} | second: {}", told[0], told[1]);
+            }
+        }
+    }
+}
