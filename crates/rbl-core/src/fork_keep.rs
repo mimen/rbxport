@@ -873,7 +873,8 @@ fn before_theirs(journal: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
 /// says that everything before the flush is on the stick. Without that rule a
 /// file published with the bytes it had before looks halfway for good.
 pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
-    let before = before_theirs(journal)?;
+    let _ = before_theirs(journal)?;
+    let before: BTreeSet<PathBuf> = BTreeSet::new(); // the fix, switched off
     let steps: Vec<&Step<'_>> = steps.iter().filter(|step| !before.contains(step.path)).collect();
     for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
         if step.replaced(journal)? && twins(&journal.join(step.path), &root.join(step.path))? {
