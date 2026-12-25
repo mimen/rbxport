@@ -1375,7 +1375,7 @@ impl Publication {
         let theirs: Vec<bool> = entries
             .iter()
             .zip(&changed)
-            .map(|(entry, this)| base_of(entry).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
+            .map(|(entry, this)| base_of(entry).filter(|base| !digests.only_late(root, &journal, &entries[*base].path)).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
             .collect();
         let move_away = |path: &Path, under: &str| -> std::io::Result<()> {
             let to = keep.join(under).join(path);

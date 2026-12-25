@@ -1220,11 +1220,26 @@ impl Digests {
     /// were, or later than macOS makes them.
     fn ours(&self, root: &Path, journal: &Path, path: &Path, present: bool) -> std::io::Result<bool> {
         if !present || journal.join(path).try_exists()? { return Ok(false); }
-        if is_catalog_or_record(path) {
-            return Ok(self.libraries.get(path).is_some_and(|known| digest(&root.join(path)).is_ok_and(|now| now == *known)));
-        }
         let target = root.join(path);
+        if is_catalog_or_record(path) {
+            if let Some(known) = self.libraries.get(path) { return Ok(digest(&target).is_ok_and(|now| now == *known)); }
+            // An older journal can't say what a library reads as. macOS 15 makes all files of a sync a little late, and then the new
+            // library stayed when the rest went back.
+            let told = self.free.contains(&unspelled(path)) || readable(&previous(journal, path)?)?;
+            return Ok(told && target.metadata()?.modified()? <= self.last + RESTLESS);
+        }
         Ok(!self.staged.theirs(path, &target, self.last).unwrap_or(target.metadata()?.modified()? > self.last + RESTLESS))
+    }
+}
+
+impl Digests {
+    /// Whether the library at `path` is only late, as macOS 15 makes the new one, where an older journal lost the previous one.
+    /// The log beside it is the previous one's then: with that, the new library doesn't open.
+    pub(crate) fn only_late(&self, root: &Path, journal: &Path, path: &Path) -> bool {
+        let older = self.staged.0.get(&unspelled(path)).is_some_and(Option::is_none);
+        let gone = |file: &Path| readable(file).is_ok_and(|there| !there);
+        older && gone(&journal.join(path)) && previous(journal, path).is_ok_and(|old| gone(&old))
+            && root.join(path).metadata().and_then(|meta| meta.modified()).is_ok_and(|time| time <= self.last + RESTLESS)
     }
 }
 
@@ -2744,6 +2759,43 @@ mod tests {
         for path in [SONG, CUES, SAME, LIBRARY] { std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(soon).unwrap(); }
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    /// The new library has a late time, and so it stayed as another program's: among the old set, or with the old one's log beside
+    /// it, which then doesn't open ("database disk image is malformed").
+    #[test]
+    fn a_library_with_a_late_time_goes_with_its_set_in_an_older_journal() {
+        const DATABASE: &str = "PIONEER/rekordbox/exportLibrary.db";
+        const LOG: &str = "PIONEER/rekordbox/exportLibrary.db-wal";
+        const NEW: &str = "PIONEER/rekordbox/exportExt.pdb";
+        for back in [false, true] { for late in [12, 600] { for lost in [false, true] {
+            if back && lost { continue; } // Refused.
+            let root = tempfile::tempdir().unwrap();
+            for path in [CUES, DATABASE, LOG, RECORD] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            for path in [CUES, NEW, DATABASE, RECORD] { put(publication.stage(), path, b"new one"); }
+            publication.commit_retained(&[CUES, NEW, DATABASE, LOG, RECORD].map(PathBuf::from)).unwrap();
+            drop(publication);
+            let journal = root.path().join(".journal");
+            as_before(&journal);
+            // The pull came before the log left.
+            std::fs::rename(journal.join(".previous").join(LOG), root.path().join(LOG)).unwrap();
+            if back { std::fs::write(journal.join(".rollback"), b"1").unwrap(); }
+            if lost { std::fs::remove_file(journal.join(".previous").join(DATABASE)).unwrap(); }
+            for path in [CUES, NEW, DATABASE, RECORD] {
+                let time = std::time::SystemTime::now() + std::time::Duration::from_secs(late);
+                std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(time).unwrap();
+            }
+            let said = Publication::recover(root.path(), ".journal");
+            let now = || [CUES, NEW, DATABASE, LOG, RECORD].map(|path| read(root.path(), path).map(|bytes| bytes == b"old"));
+            if late == 12 {
+                if lost { Publication::set_aside(root.path(), ".journal", &root.path().join("PIONEER/rbxport/recovered-1")).unwrap(); } else { said.unwrap(); }
+                let _ = Publication::finalize_pending(root.path(), ".journal");
+                assert_eq!(now(), if back { [Some(true), None, Some(true), Some(true), Some(true)] } else { [Some(false), Some(false), Some(false), None, Some(false)] }, "back: {back}, lost: {lost}");
+            } else {
+                assert!(crate::durable::is_device_changed(&said.unwrap_err()), "that late it is another program's");
+            }
+        } } }
     }
 
     #[test]
