@@ -779,13 +779,18 @@ pub(super) fn batch(
         } else {
             let in_place_path = in_place_paths.get(index).and_then(Option::as_deref);
             let adopted_path = adopted_paths.get(index).and_then(Option::as_deref);
+            // fork: pulled sticks. A song that recovery left under the name it should have stays there.
+            let taken = |audio: &str| { let key = audio_reservation_key(audio); managed_paths.contains_key(&key) || audio_reservations.contains_key(&key) };
+            let there = super::fork_recover::under_new_name(destination, old, &place.audio, &taken, cancelled);
+            let old = there.as_ref().or(old);
+            let kept_path = there.as_ref().filter(|there| there.conversion.is_empty()).map(|there| there.audio.as_str());
             prepare(
                 destination,
                 track,
                 ids.get(index).copied().unwrap_or(0),
                 place,
                 old,
-                in_place_path.or(adopted_path),
+                in_place_path.or(adopted_path).or(kept_path), // fork: pulled sticks
                 &managed_paths,
                 root_name,
                 xdj_r1_support.then_some(destination),
