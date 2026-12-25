@@ -603,6 +603,21 @@ fn write_from_host<R: Runtime>(
     converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
+    write_in_tries(app, host, stick, op, delete_unlisted_music, reservation, library_context, converts, write).map_err(|error| pulled(stick, error))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_in_tries<R: Runtime>(
+    app: &AppHandle<R>,
+    host: &Host,
+    stick: &Path,
+    op: &Op,
+    delete_unlisted_music: bool,
+    reservation: &ExportReservation<R>,
+    library_context: Option<&str>,
+    converts: bool,
+    write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
+) -> AppResult<ExportReportDto> {
     // The exporter's own begins later, and a Mac that sleeps while songs are still coming stops the sync.
     let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is filling {}", stick.display()));
     let cache = fetch::cache().join(&host.name);
@@ -699,7 +714,7 @@ fn write_from_host<R: Runtime>(
     };
     // On its own time: the stick is done, and Cancel wants an answer.
     std::thread::spawn(fetch::prune);
-    result.map_err(|error| pulled(stick, error))
+    result
 }
 
 /// A stick that went away between two steps fails the next one with the system's words for a missing file.
