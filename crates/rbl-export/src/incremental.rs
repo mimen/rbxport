@@ -553,7 +553,7 @@ fn load_analysis_with(track: &SourceTrack, read: impl FnMut(&Path) -> std::io::R
 #[derive(Default)]
 pub(crate) struct SourceAnalysis {
     pub files: Vec<(String, Vec<u8>)>,
-    malformed_companions: Vec<(&'static str, String)>,
+    pub(crate) malformed_companions: Vec<(&'static str, String)>, // fork: upstream fix
 }
 
 impl SourceAnalysis {
