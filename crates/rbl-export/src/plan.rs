@@ -29,7 +29,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
-    let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
+    let mut previous = Manifest::load_to_write(destination)?.filter(|m| !m.superseded_by(destination, db_id)); // fork: upstream fix
     crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases_at(destination, crate::export_root_name_with(destination, options.root)?)?;
     let generation_matches = incremental::generation_matches(previous.as_ref(), &signatures);
