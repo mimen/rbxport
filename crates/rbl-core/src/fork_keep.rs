@@ -41,14 +41,39 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
 /// name is gone. A player that gets the stick then has no library at all, so
 /// for want of these few megabytes the sync does not start.
 pub(crate) fn keep_libraries<'a>(root: &Path, stage: &Path, replaced: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
+    let mut note = String::from(KEPT);
     for path in replaced.filter(|path| is_catalog_or_record(path) && !is_manifest(path)) {
         if !copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? {
             return Err(std::io::Error::new(ErrorKind::StorageFull, format!(
                 "The stick has no room to keep {} until the new one is in place. Its songs and libraries are as they were. Free some space on it and sync again", path.display()
             )));
         }
+        note += &format!("-{}{}", named_after(path), reads_as(&root.join(path))?);
     }
-    Ok(())
+    if note == KEPT { return Ok(()); }
+    // What the copies read as is told by the name of an empty file, which is there whole or not at all.
+    plain_sync(&std::fs::File::create(stage.join(note))?)?;
+    left(Some(stage))
+}
+
+/// The digest of a file, short enough for a name.
+fn reads_as(path: &Path) -> std::io::Result<String> {
+    Ok(named_after(Path::new(&digest(path)?)))
+}
+
+/// Drops a copy of an old library that is not what was copied. Not every drive
+/// writes in the order it is asked to, and such a copy must never be put back.
+fn drop_torn(journal: &Path, path: &Path) -> std::io::Result<()> {
+    let (copy, name) = (journal.join(".previous").join(path), named_after(path));
+    let noted = std::fs::read_dir(journal)?.flatten().find_map(|entry| {
+        entry.file_name().to_str()?.strip_prefix(KEPT)?.split('-').find_map(|one| one.strip_prefix(&*name).map(str::to_owned))
+    });
+    let Some(noted) = noted else { return Ok(()) };
+    if !readable(&copy)? || noted == reads_as(&copy)? { return Ok(()); }
+    // The old library may still be in use, and is then copied again. Else it is lost.
+    if !readable(&journal.join(path))? { note_lost(journal, path)?; }
+    remove(&copy)?;
+    left(copy.parent())
 }
 
 /// The name [`copy`] gives a file until it is whole. Always the same for one
@@ -161,6 +186,8 @@ const SPARE: &str = ".spare-";
 const WHOLE: &str = ".whole-";
 /// Notes of previous files the stick lost.
 const LOST: &str = ".lost-";
+/// What the copies of the old libraries read as.
+const KEPT: &str = ".kept";
 /// Which two names are being parted, and where both end up.
 const PARTING: &str = ".parting-";
 const TWICE: &str = ".twice-";
@@ -597,6 +624,7 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
     let paths: Vec<&Path> = paths.collect();
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
     finish_partings(root, journal)?;
+    for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
     part_made(root, journal, &paths, moves)?;
     part_folders(root, journal, Path::new(""))
 }
@@ -1504,6 +1532,38 @@ mod tests {
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"old cues".to_vec()), Some(b"song".to_vec())]);
         assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
+    }
+
+    /// Has the copy of the old library hold only half of it, as a drive can leave it that writes in its own order.
+    fn tear(journal: &Path) {
+        let copy = journal.join(".previous").join(LIBRARY);
+        let time = copy.metadata().unwrap().modified().unwrap();
+        std::fs::write(&copy, b"old l\0\0\0\0\0\0").unwrap();
+        std::fs::File::options().write(true).open(&copy).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_torn_copy_of_the_old_library_is_made_again_from_the_one_in_use() {
+        let root = pulled(2, |_, journal| tear(journal));
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!([LIBRARY, CUES, GONE].map(|path| read(root.path(), path)), [Some(b"old library".to_vec()), Some(b"old cues".to_vec()), Some(b"old song".to_vec())]);
+    }
+
+    #[test]
+    fn a_torn_copy_of_the_old_library_is_never_put_back() {
+        let root = pulled(6, |_, journal| tear(journal));
+        let error = Publication::rollback_pending(root.path(), ".journal").unwrap_err();
+        assert!(error.to_string().starts_with(&format!("The previous library is back, without {LIBRARY}.")), "{error}");
+        // The new library stays, whole, with the old cues and songs, and the person is told by the error above.
+        assert_eq!([LIBRARY, CUES, GONE, SONG].map(|path| read(root.path(), path)), [Some(b"new library".to_vec()), Some(b"old cues".to_vec()), Some(b"old song".to_vec()), None]);
+        assert!(!root.path().join(".journal").exists(), "nothing is left to stop the next sync");
+        // Nor does it stop a publication that goes on.
+        let root = pulled(6, |_, journal| tear(journal));
+        Publication::recover(root.path(), ".journal").unwrap();
+        Publication::finalize_pending(root.path(), ".journal").unwrap();
+        assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
     }
 
     const RENAMED: &str = "Contents/b/renamed.mp3";
