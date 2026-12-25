@@ -1155,9 +1155,11 @@ pub(crate) enum Lists {
 /// program read it. The same goes for a new library while a rollback puts the
 /// old one back, until it has noted that it did.
 pub(crate) fn lists(root: &Path, journal: &Path, steps: &[Step<'_>], theirs: &[PathBuf]) -> std::io::Result<Option<Lists>> {
-    let notes = Notes::of(journal)?;
+    let (notes, staged) = (Notes::of(journal)?, Staged::of(journal)?);
     let begun: Vec<bool> = steps.iter().map(|step| Ok(step.present && step.begun(root, journal)?)).collect::<std::io::Result<_>>()?;
-    let waits: Vec<bool> = steps.iter().zip(&begun).map(|(step, begun)| step.present && !begun).collect();
+    // An older version flushed nothing between the steps, so there one with two names says nothing of those that follow.
+    let twice = |step: &Step<'_>| Ok::<_, std::io::Error>(cfg!(target_os = "macos") && staged.0.get(&unspelled(step.path)).is_some_and(Option::is_none) && doubled(&root.join(step.path), &journal.join(step.path))?);
+    let waits: Vec<bool> = steps.iter().zip(&begun).map(|(step, begun)| Ok(step.present && !begun && !twice(step)?)).collect::<std::io::Result<_>>()?;
     let mut lost = Vec::new();
     for (step, begun) in steps.iter().zip(&begun) { lost.push(*begun && !readable(&root.join(step.path))?); }
     let mut found = None;
@@ -2303,6 +2305,29 @@ mod tests {
             assert_ne!(place(), before, "{path}");
             assert_eq!([SONG, SAME, LIBRARY].map(|path| read(root.path(), path)), [(); 3].map(|()| Some(b"new".to_vec())), "{path}");
             assert!(!root.path().join(".rbxport-retired-old").exists(), "{path}");
+        }
+    }
+
+    /// A file that waits in the journal says that a later library was not switched yet. One with two names only looks as if it
+    /// waits. v1.14.1 flushed nothing in between, so there recovery took the new library for the old one, and the songs it lists went.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_with_two_names_does_not_say_what_a_library_lists_in_an_older_journal() {
+        for (older, waits, want) in [(false, true, super::Lists::Old), (true, true, super::Lists::Old), (true, false, super::Lists::Either)] {
+            let root = tempfile::tempdir().unwrap();
+            for path in [CUES, RECORD, LIBRARY] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            for path in [SONG, CUES, RECORD, LIBRARY] { put(publication.stage(), path, b"new one"); }
+            publication.commit_retained(&[SONG, CUES, RECORD, LIBRARY].map(PathBuf::from)).unwrap();
+            drop(publication);
+            let journal = root.path().join(".journal");
+            if older { as_before(&journal); }
+            std::fs::create_dir_all(journal.join(SONG).parent().unwrap()).unwrap();
+            std::fs::hard_link(root.path().join(SONG), journal.join(SONG)).unwrap();
+            if waits { std::fs::remove_file(root.path().join(SONG)).unwrap(); }
+            let paths = [SONG, CUES, RECORD, LIBRARY].map(PathBuf::from);
+            let steps: Vec<super::Step<'_>> = paths.iter().map(|path| super::Step { path, present: true, had_target: Some(path != Path::new(SONG)), from: None }).collect();
+            assert_eq!(super::lists(root.path(), &journal, &steps, &[LIBRARY.into()]).unwrap(), Some(want), "older: {older}, waits: {waits}");
         }
     }
 
