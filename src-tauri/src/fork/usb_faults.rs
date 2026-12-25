@@ -781,6 +781,33 @@ async fn a_stick_is_looked_at_once_it_is_shown_and_no_more_when_it_is_synced_eje
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stick_is_looked_at_while_the_host_thinks_and_no_more_once_songs_are_asked_for() {
+    use super::super::look;
+    let (stick, asked) = (Arc::new(std::sync::OnceLock::<PathBuf>::new()), Arc::new(parking_lot::Mutex::new(Vec::new())));
+    let (at, songs) = (Arc::clone(&stick), Arc::clone(&asked));
+    let world = World::new(move |_, request| {
+        if wanted(request).is_some() { songs.lock().extend(at.get().and_then(|stick| look::last_meanwhile(stick))); }
+        (request.uri().path() == "/usb/selection").then(|| SLOW.into_response())
+    }).await;
+    assert!(world.press(serde_json::json!({})).await.error.is_none());
+    stick.set(world.stick.path().to_path_buf()).unwrap();
+    // Another test's sync or eject can end the look before it is through.
+    for seed in 150..155 {
+        asked.lock().clear();
+        wav(&world.dir.path().join("music/Träck 2.wav"), seed);
+        load(&world.state, &world.location);
+        let there = look::files(world.stick.path()).iter().filter(|file| file.exists()).count();
+        assert!(there > N, "each song and more");
+        assert!(world.press(serde_json::json!({})).await.error.is_none());
+        let asked = asked.lock();
+        assert!(!asked.is_empty(), "the new recording is asked for");
+        assert!(asked.iter().all(|(_, ended)| *ended), "the exporter has begun, and the look goes on");
+        if asked[0].0 >= there { return; }
+    }
+    panic!("the look never got through while the host was thinking");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_the_host_could_not_read_once_comes_with_the_next_sync() {
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let disk = Arc::clone(&failing);

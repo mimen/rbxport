@@ -5,13 +5,15 @@
 //! stick the first look at each file takes long. What macOS then knows it
 //! keeps for some twenty seconds, and most of what the driver read for it a
 //! good deal longer. So all of them are looked at once as soon as the Sync
-//! Manager shows a stick, while a person still picks playlists. The sync
-//! makes every look of its own all the same.
+//! Manager shows a stick, while a person still picks playlists, and once more
+//! while a sync waits for the host ([`meanwhile`]). The sync makes every look
+//! of its own all the same.
 //!
 //! A look only asks for a file's size and times. It opens nothing, so it never
 //! holds a stick that is to be ejected, and writes nothing. Which files there
-//! are is read from our record before it begins, with what the Sync Manager
-//! reads of a stick anyway.
+//! are is read from our record. For the Sync Manager that is done before the
+//! look begins, with what it reads of a stick anyway. A sync has the stick to
+//! itself, so there the look reads the record on its own time.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +40,19 @@ pub fn at(files: Vec<PathBuf>) {
 #[must_use]
 pub fn quiet() -> Quiet {
     LOOKS.quiet()
+}
+
+/// Looks at the files of `stick` until the answer is dropped, which a sync does before it begins to write.
+///
+/// Only for a sync that has reserved the stick. Nobody can eject or format it then, so the sync's own [`quiet`] does
+/// not keep this look from beginning. Any later one ends it, though.
+#[must_use]
+pub fn meanwhile(stick: &Path) -> Meanwhile {
+    let of = stick.to_owned();
+    let look = LOOKS.start(std::iter::once_with(move || files(&of)).flatten(), true);
+    #[cfg(test)]
+    MEANWHILE.lock().extend(look.clone().map(|look| (stick.to_owned(), look)));
+    Meanwhile(LOOKS.clone(), look)
 }
 
 /// What our record on `stick` names, in the order the exporter goes through it. Nothing without one.
@@ -69,10 +84,15 @@ struct Looks(Arc<(Mutex<State>, Condvar)>);
 
 impl Looks {
     fn begin(&self, files: impl Iterator<Item = PathBuf> + Send + 'static) -> Option<Arc<Look>> {
+        self.start(files, false)
+    }
+
+    /// `in_sync`: also while a sync is under way.
+    fn start(&self, files: impl Iterator<Item = PathBuf> + Send + 'static, in_sync: bool) -> Option<Arc<Look>> {
         let look = Arc::new(Look::default());
         {
             let mut state = self.0.0.lock();
-            if state.busy > 0 { return None; }
+            if state.busy > 0 && !in_sync { return None; }
             state.looks.push(Arc::clone(&look));
         }
         // Dropped with the thread's work, also when there is no thread to be had.
@@ -91,13 +111,22 @@ impl Looks {
     }
 
     fn quiet(&self) -> Quiet {
+        let looks = {
+            let mut state = self.0.0.lock();
+            state.busy += 1;
+            state.looks.clone()
+        };
+        self.end(&looks);
+        Quiet(self.clone())
+    }
+
+    /// Ends `looks`, and waits for the file each is at.
+    fn end(&self, looks: &[Arc<Look>]) {
+        for look in looks { look.stop.store(true, Ordering::Relaxed); }
         let (state, ended) = &*self.0;
         let mut state = state.lock();
-        state.busy += 1;
-        for look in &state.looks { look.stop.store(true, Ordering::Relaxed); }
         let until = Instant::now() + PATIENCE;
-        while !state.looks.is_empty() && !ended.wait_until(&mut state, until).timed_out() {}
-        Quiet(self.clone())
+        while state.looks.iter().any(|look| looks.iter().any(|one| Arc::ptr_eq(one, look))) && !ended.wait_until(&mut state, until).timed_out() {}
     }
 }
 
@@ -120,9 +149,31 @@ impl Drop for Quiet {
     }
 }
 
+/// A look for as long as a sync waits. See [`meanwhile`].
+pub struct Meanwhile(Looks, Option<Arc<Look>>);
+
+impl Drop for Meanwhile {
+    fn drop(&mut self) {
+        self.0.end(self.1.as_slice());
+    }
+}
+
 /// The files [`at`] was called for.
 #[cfg(test)]
 pub(super) static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The looks [`meanwhile`] began, each with its stick.
+#[cfg(test)]
+static MEANWHILE: Mutex<Vec<(PathBuf, Arc<Look>)>> = Mutex::new(Vec::new());
+
+/// How many files the last look that a sync of `stick` began has found, and whether that sync has ended it.
+#[cfg(test)]
+pub(super) fn last_meanwhile(stick: &Path) -> Option<(usize, bool)> {
+    let looks = MEANWHILE.lock();
+    let (_, look) = looks.iter().rev().find(|(of, _)| of == stick)?;
+    let under_way = LOOKS.0.0.lock().looks.iter().any(|other| Arc::ptr_eq(look, other));
+    Some((look.seen.load(Ordering::Relaxed), look.stop.load(Ordering::Relaxed) && !under_way))
+}
 
 /// A look at `file` over and over in what the whole app shares, for a test that something ends it.
 #[cfg(test)]
@@ -193,13 +244,59 @@ mod tests {
         assert!(ended(&looks));
     }
 
+    /// A look for a sync that waits, at `/` over and over.
+    fn waiting(looks: &Looks) -> (Meanwhile, Arc<Look>) {
+        let look = looks.start(std::iter::repeat(PathBuf::from("/")), true).unwrap();
+        (Meanwhile(looks.clone(), Some(Arc::clone(&look))), look)
+    }
+
+    #[test]
+    fn a_sync_that_waits_looks_on_and_ends_that_look_alone() {
+        let looks = Looks::default();
+        let under_way = |look: &Arc<Look>| looks.0.0.lock().looks.iter().any(|other| Arc::ptr_eq(look, other));
+        let sync = looks.quiet();
+        let ((first, one), (second, other)) = (waiting(&looks), waiting(&looks));
+        let before = one.seen.load(Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_secs(10);
+        while one.seen.load(Ordering::Relaxed) == before && Instant::now() < until { std::thread::sleep(Duration::from_millis(1)); }
+        assert!(one.seen.load(Ordering::Relaxed) > before, "it goes on during the sync");
+        drop(first);
+        assert!(!under_way(&one), "it has ended when the wait is over");
+        assert!(under_way(&other) && !other.stop.load(Ordering::Relaxed), "the other stick's goes on");
+        // An eject of any stick.
+        let eject = looks.quiet();
+        assert!(!under_way(&other));
+        drop((second, eject, sync));
+    }
+
+    #[test]
+    fn an_eject_does_not_wait_for_a_look_that_began_after_it() {
+        let looks = Looks::default();
+        let (answer, file) = std::sync::mpsc::channel();
+        let slow = looks.begin(std::iter::once_with(move || file.recv().unwrap())).unwrap();
+        let eject = std::thread::spawn({ let looks = looks.clone(); move || drop(looks.quiet()) });
+        while !slow.stop.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(1)); }
+        let (sync, look) = waiting(&looks);
+        let begun = Instant::now();
+        answer.send(PathBuf::from("/")).unwrap();
+        eject.join().unwrap();
+        assert!(begun.elapsed() < PATIENCE, "only for the one it has ended");
+        assert!(!look.stop.load(Ordering::Relaxed));
+        drop(sync);
+        assert!(ended(&looks));
+    }
+
     #[test]
     fn a_stick_that_does_not_answer_holds_up_nothing_for_long() {
         let looks = Looks::default();
-        let stuck = std::iter::once_with(|| { std::thread::sleep(Duration::from_secs(30)); PathBuf::from("/") });
-        looks.begin(stuck).unwrap();
+        let stuck = || std::iter::once_with(|| { std::thread::sleep(Duration::from_secs(30)); PathBuf::from("/") });
+        looks.begin(stuck()).unwrap();
         let begun = Instant::now();
         drop(looks.quiet());
+        assert!(begun.elapsed() < PATIENCE + Duration::from_secs(3));
+        let look = looks.start(stuck(), true);
+        let begun = Instant::now();
+        drop(Meanwhile(looks.clone(), look));
         assert!(begun.elapsed() < PATIENCE + Duration::from_secs(3));
     }
 

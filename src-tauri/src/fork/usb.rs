@@ -660,6 +660,7 @@ fn write_in_tries<R: Runtime>(
         let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick, packs)?, probe: converts, library_context: library_context.map(str::to_owned) };
         // One that was pulled meanwhile looked empty.
         reservation.check(stick)?;
+        let looking = super::look::meanwhile(stick);
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
         let places = Places::new(&cache, &answer.files);
         let mut selection = answer.selection;
@@ -717,6 +718,8 @@ fn write_in_tries<R: Runtime>(
             }),
         );
         fetch::keep(&replaced);
+        // The exporter has the stick for itself.
+        drop(looking);
         let written = fetch::exporting(&session, ahead, || {
             let report = write(&selection)?;
             match kept_old(&report.warnings, &selection.tracks, |path| revisions.contains_key(path) && !fetch::unreadable(path)) {
