@@ -32,6 +32,25 @@ pub(crate) fn is_catalog_or_record(path: &Path) -> bool {
     library && names.count() == 1 || is_manifest(path)
 }
 
+/// Whether `path` is a folder. A stick can lose track of one for a moment (rbl-export's `fork_stale.rs`), and std then says
+/// there is none. That is asked once more, and is an error if it is still so.
+pub(crate) fn is_folder(path: &Path) -> io::Result<bool> {
+    let lost = |error: &io::Error| error.kind() == io::ErrorKind::StaleNetworkFileHandle;
+    match std::fs::metadata(path).or_else(|error| if lost(&error) { std::fs::metadata(path) } else { Err(error) }) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(error) if lost(&error) => Err(at("look at", path)(error)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// As std's, which says "File exists" of a folder that the stick lost track of.
+pub(crate) fn make_dir_all(path: &Path) -> io::Result<()> {
+    match std::fs::create_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => if is_folder(path)? { Ok(()) } else { Err(error) },
+        done => done,
+    }
+}
+
 /// Atomic file write using `plain_sync` (no `F_FULLFSYNC`), for internal
 /// journal files immediately followed by a full drive-cache barrier.
 pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -39,7 +58,7 @@ pub(crate) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    make_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     plain_sync(temp.as_file())?;
