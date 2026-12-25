@@ -48,8 +48,26 @@ struct Plan {
     edit: bool,
     /// Each folder notes the one it was made in.
     fat: bool,
-    /// Left in the stage, and nothing the publication knows of. The folder it is in can't move whole then.
-    stray: Option<&'static str>,
+    /// A folder as the publication spells it for [`Self::OTHER`], and as the stick has it: tags write an artist in more
+    /// than one way. That song is then not known as new in there, and the folder can't move whole.
+    spelled: Option<[&'static str; 2]>,
+}
+
+impl Plan {
+    const OTHER: &str = "Contents/N/Album/two.mp3";
+
+    /// Until this goes out of scope, the stick is one of this plan's kind.
+    fn kind(&self) -> (beside::tests::Until, super::stick::Until) {
+        (beside::tests::on_fat(self.fat), super::stick::spelled(self.spelled))
+    }
+
+    /// `path` as the publication has it.
+    fn spell(&self, path: &Path) -> PathBuf {
+        match self.spelled {
+            Some([other, here]) if path == Path::new(Self::OTHER) => Self::OTHER.replace(here, other).into(),
+            _ => path.to_owned(),
+        }
+    }
 }
 
 fn files(list: &[(&str, &str)]) -> Files {
@@ -92,13 +110,13 @@ fn plans() -> Vec<Plan> {
     [false, true].into_iter().flat_map(|fat| {
         let (old, new, moves, plan) = (old.clone(), new.clone(), moves.clone(), |name: &str| if fat { format!("{name}{ON_FAT}") } else { name.to_owned() });
         [
-            Plan { name: plan("a sync"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false, fat, stray: None },
-            Plan { name: plan("a sync without room"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: true, edit: false, fat, stray: None },
-            Plan { name: plan("a first sync"), old: Files::new(), new: new.clone(), moves: Vec::new(), full: false, edit: false, fat, stray: None },
-            Plan { name: plan("an edit"), old: old.clone(), new: edited.clone(), moves: Vec::new(), full: false, edit: true, fat, stray: None },
-            Plan { name: plan("a sync with a file left over"), old, new, moves, full: false, edit: false, fat, stray: Some("Contents/N/stray.mp3") },
+            Plan { name: plan("a sync"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false, fat, spelled: None },
+            Plan { name: plan("a sync without room"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: true, edit: false, fat, spelled: None },
+            Plan { name: plan("a first sync"), old: Files::new(), new: new.clone(), moves: Vec::new(), full: false, edit: false, fat, spelled: None },
+            Plan { name: plan("an edit"), old: old.clone(), new: edited.clone(), moves: Vec::new(), full: false, edit: true, fat, spelled: None },
+            Plan { name: plan("a sync of two spellings"), old, new, moves, full: false, edit: false, fat, spelled: Some(["Contents/n", "Contents/N"]) },
         ]
-    }).filter(|plan| plan.fat || plan.stray.is_none()).collect()
+    }).filter(|plan| plan.fat || plan.spelled.is_none()).collect()
 }
 
 /// Added to the name of a plan where each new folder is made in the folder it is for (`beside.rs`).
@@ -252,7 +270,7 @@ fn guests_gone(before: &State, after: &State) -> Vec<String> {
 
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
-    let _fat = beside::tests::on_fat(plan.fat);
+    let _kind = plan.kind();
     let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
     if !plan.edit { publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new))?; }
@@ -263,14 +281,14 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     let mut paths = Vec::new();
     let staged: Vec<_> = new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))).collect();
     // The exporter knows all but some folders of covers before it stages the first song.
-    publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| path.parent().unwrap().to_owned()))?;
+    publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| plan.spell(path).parent().unwrap().to_owned()))?;
     for (path, bytes) in staged {
+        let path = &plan.spell(path);
         publication.stage_folder(publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());
     }
-    if let Some(stray) = plan.stray.map(|stray| publication.stage().join(stray)).filter(|stray| stray.parent().is_some_and(Path::is_dir)) { std::fs::write(stray, b"stray")?; }
     for (from, to) in moves {
         publication.stage_move(Path::new(from), Path::new(to))?;
         paths.push(to.into());
@@ -283,7 +301,7 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     publication.seal(Path::new(RECORD), &sealed(new))?;
     publication.finalize()?;
     // The exporter takes the folders away that this emptied.
-    for path in paths.iter().filter(|path| !new.contains_key(*path)) {
+    for path in paths.iter().filter(|path| !new.keys().any(|new| plan.spell(new) == **path)) {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { if std::fs::remove_dir(root.join(folder)).is_err() { break; } }
     }
     Ok(())
@@ -319,7 +337,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
 /// What the exporter does before it looks at a stick (`recover_checked`).
 /// `refuse` has its check of the new set fail.
 fn recover(root: &Path, plan: &Plan, refuse: bool, asked: &mut bool) -> std::io::Result<()> {
-    let _fat = beside::tests::on_fat(plan.fat);
+    let _kind = plan.kind();
     match Publication::recover(root, JOURNAL) {
         Err(error) if is_device_changed(&error) => {
             // The exporter names it by the time, so a scrap under one name is no reason to stop. One above them all is.
@@ -526,6 +544,8 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
                     found.wrong.push(format!("the next sync leaves {name}"));
                 }
             }
+            // Its files would go with the next repair.
+            for (path, _) in last.iter().filter(|(path, thing)| !ours(path) && **thing == Thing::Hollow) { found.wrong.push(format!("after the next sync, {} has no list", path.display())); }
             // Only a scrap has to stay, for a repair of the stick.
             for (path, _) in last.iter().filter(|(path, thing)| path.file_name().is_some_and(is_unnamed_folder) && !aside(path) && !matches!(thing, Thing::Scrap(_))) {
                 found.wrong.push(format!("the next sync leaves {}", path.display()));
@@ -799,7 +819,7 @@ fn a_folder_of_the_library_is_parted_from_an_old_stage_beside_what_macos_puts_on
             stick.watch = false;
             let mode = |mode| std::fs::set_permissions(root.join(".Trashes"), std::fs::Permissions::from_mode(mode)).unwrap();
             mode(0);
-            let _fat = beside::tests::on_fat(plan.fat);
+            let _kind = plan.kind();
             let (made, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
             mode(0o700);
             made.unwrap();
@@ -1022,10 +1042,9 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
                 let root = folder.path().canonicalize().unwrap();
                 let mut stick = Stick::lay_out(&root, &state);
                 stick.watch = false;
-                super::stick::SPELLED.set(Some([other, "K\u{f6}ln"]));
                 let _fat = beside::tests::on_fat(plan.fat);
+                let _spelled = super::stick::spelled(Some([other, "K\u{f6}ln"]));
                 let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
-                super::stick::SPELLED.set(None);
                 recovered.unwrap();
                 let left = stick.state();
                 assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, &plan, None)), Default::default(), "{other}: {}", pull.trail);

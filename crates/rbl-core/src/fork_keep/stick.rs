@@ -152,9 +152,16 @@ pub struct Stick {
 
 thread_local! {
     /// A name as recovery may spell it, and as the stick has it. A Mac finds a file by either.
-    pub static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
+    static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
     static ON: Cell<bool> = const { Cell::new(false) };
     static STICK: RefCell<Option<Stick>> = const { RefCell::new(None) };
+}
+
+/// Until this goes out of scope, [`SPELLED`] is `names`.
+pub struct Until(Option<[&'static str; 2]>);
+pub fn spelled(names: Option<[&'static str; 2]>) -> Until { Until(SPELLED.replace(names)) }
+impl Drop for Until {
+    fn drop(&mut self) { SPELLED.set(self.0); }
 }
 
 /// Runs `work` with every system call on this thread going to `stick`.
