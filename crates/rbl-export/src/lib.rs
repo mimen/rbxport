@@ -1636,6 +1636,7 @@ fn empty_history_export_tree(destination: &Path, root_name: &str) -> std::io::Re
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
+            if kind.is_dir() && rbl_core::durable::is_unnamed_folder(&entry.file_name()) { continue; } // fork: pulled sticks
             if path == settings {
                 if !kind.is_file() {
                     return Ok(false);
@@ -2139,6 +2140,7 @@ fn export_cancellable_inner(
     let overlap_space = prepared_audio::overlap_space(destination, previous.as_ref(), &audio_plan, &trusted, allocation_unit)?;
     prepared_audio::preflight(&audio_plan, plan.peak_bytes, plan.overlap_bytes, overlap_space, plan.unknown_size, allocation_unit,
         || fs2::available_space(destination))?;
+    fork_order::new_folders(&publication, root_name, tracks, &audio_plan, previous.as_ref())?; // fork: pulled sticks
     for (index, (track, audio)) in tracks.iter().zip(audio_plan).enumerate() {
         // Reported before the track is dealt with, so a skip reports too:
         // whatever happens below, the count moves on by one.
@@ -2210,7 +2212,7 @@ fn export_cancellable_inner(
             progress(&ExportProgress { stage: "copying", done: index, total: tracks.len(), title: track.title.clone(), unit: "tracks", ..Default::default() });
             let audio_dest = under(publication.stage(), &place.audio);
             if let Some(parent) = audio_dest.parent() {
-                std::fs::create_dir_all(parent).map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
+                rbl_core::durable::stage_folder(publication.stage(), parent) /* fork: pulled sticks */.map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
             }
             let written = if let Some(target) = conversion {
                 report.converted += 1;
@@ -2537,7 +2539,7 @@ fn export_cancellable_inner(
         if !track.analysis.is_empty() && !analysis_current {
             let anlz_dir = under(publication.stage(), &place.anlz_dir);
             let failed = context(format!("Could not write the analysis of '{}'", track.title));
-            std::fs::create_dir_all(&anlz_dir).map_err(&failed)?;
+            rbl_core::durable::stage_folder(publication.stage(), &anlz_dir).map_err(&failed)?; // fork: pulled sticks
             for (extension, bytes) in analysis {
                 std::fs::write(anlz_dir.join(format!("{}.{extension}", place.anlz_name)), bytes).map_err(&failed)?;
                 report.analysis_files += 1;
@@ -2878,6 +2880,7 @@ fn export_cancellable_inner(
     report.one_library = true;
     let sync_core_advanced = sync_core_write::stage(destination, &db_dir, &staged_db)?;
     let r1_files = if xdj_r1_support {
+        fork_order::new_r1_folders(&publication, &one_library_tracks)?; // fork: pulled sticks
         r1::stage(publication.stage(), destination, root_name, &one_library_tracks, tracks, &artists, &albums, playlists,
             &playlist_ids, &export_ids, previous.as_ref(), &mut report.warnings, cancelled)?
     } else { BTreeMap::new() };
@@ -3628,7 +3631,7 @@ fn write_artwork(destination: &Path, existing: &Path, variants: &[(String, PathB
             continue;
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            rbl_core::durable::stage_folder(destination, parent)?; // fork: pulled sticks
         }
         match copy_staged(source, &target) {
             Ok(_) => written += 1,

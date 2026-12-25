@@ -117,7 +117,8 @@ fn settle(stick: &Path) {
         let (mut times, mut folders) = (BTreeMap::new(), vec![stick.join("Contents"), stick.join("PIONEER")]);
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).unwrap().flatten() {
-                let meta = entry.metadata().unwrap();
+                // A folder pulled while it was made can be a name that answers nothing.
+                let Ok(meta) = entry.metadata() else { continue };
                 if meta.is_dir() { folders.push(entry.path()) } else { times.insert(entry.path(), meta.modified().unwrap()); }
             }
         }
@@ -242,6 +243,112 @@ fn a_stick_pulled_at_any_moment_still_plays() {
         assert!(!seen.keys().any(|found| found.starts_with("broken")), "{format}: {seen:#?}");
         assert!(late.len() >= 8, "{format}: too few moments of the switch-over to say anything");
     }
+}
+
+/// The Mac's own check of an image that is not mounted: its exit code, and what it says. With `repair` it puts right what
+/// it finds. It gets a minute.
+fn check(image: &Path, repair: bool) -> (Option<i32>, String) {
+    let attached = Command::new("hdiutil").args(["attach", "-nomount", "-noverify", "-noautofsck"]).arg(image).output().unwrap();
+    let listing = String::from_utf8_lossy(&attached.stdout).into_owned();
+    let device = listing.lines().rev().find_map(|line| line.split_whitespace().next()).expect("the image attaches").to_owned();
+    let raw = device.replace("/dev/disk", "/dev/rdisk");
+    let out = Command::new("perl").args(["-e", "alarm 60; exec @ARGV", "/sbin/fsck_msdos", if repair { "-y" } else { "-n" }, &raw]).output().unwrap();
+    hdiutil(&["detach", "-quiet", "-force", &device]);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// On FAT a sync makes each new folder in the folder it is for, before it copies the first song (`fork_keep/beside.rs`).
+/// That is the one time it writes to the library's folders ahead of the switch-over. A stick pulled then has the old
+/// set, the next sync goes through, and a Mac that repairs it before or after that loses no song.
+///
+/// `FOLDER_PULLS` sets how many of these moments are read (12).
+#[test]
+fn a_stick_pulled_while_new_folders_are_made_still_plays() {
+    let pulls = std::env::var("FOLDER_PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("stick.sparseimage");
+    assert!(hdiutil(&["create", "-quiet", "-size", "4g", "-type", "SPARSE", "-layout", "MBRSPUD", "-fs", "MS-DOS FAT32", "-volname", "PULL", "-fsargs", "-F 32 -c 64", "-o", image.to_str().unwrap()]));
+    let stick = Mounted::new(&image, dir.path().join("mnt")).unwrap();
+    let source = dir.path().join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    // Every new song has an artist of its own, and so a folder in Contents beside the one for its cues.
+    let tracks: Vec<SourceTrack> = (0..224).map(|i| {
+        let mut track = song(&source, i, 40_000 + i * 500);
+        if i >= 24 { track.artist = format!("Artist {i}"); }
+        track
+    }).collect();
+    let titles = |tracks: &[SourceTrack]| tracks.iter().map(|t| t.title.clone()).collect::<BTreeSet<_>>();
+    let generations = [titles(&tracks[..24]), titles(&tracks[12..])];
+    sync(&stick.0, &tracks[..24], &mut |_| {});
+    settle(&stick.0);
+    let staged = || std::fs::read_dir(&stick.0).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".rbxport-staging-") && entry.path().join("Contents").is_dir());
+    let (stop, copying) = (AtomicBool::new(false), AtomicBool::new(false));
+    let moments: Vec<PathBuf> = std::thread::scope(|scope| {
+        let taker = scope.spawn(|| {
+            let mut taken = Vec::new();
+            while !stop.load(Ordering::Relaxed) && !copying.load(Ordering::Relaxed) {
+                if !staged() { continue; }
+                let to = dir.path().join(format!("moment{:05}.sparseimage", taken.len()));
+                std::fs::copy(&image, &to).unwrap();
+                taken.push(to);
+            }
+            taken
+        });
+        // The first song is looked at once all folders are there.
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&stick.0, &tracks[12..], &mut |stage| copying.store(copying.load(Ordering::Relaxed) || matches!(stage, "checking" | "copying"), Ordering::Relaxed))));
+        stop.store(true, Ordering::Relaxed);
+        let taken = taker.join().unwrap();
+        written.unwrap();
+        taken
+    });
+    assert_eq!(as_a_player(&stick.0, &generations), Ok(["new", "new"]));
+    drop(stick);
+    let (code, said) = check(&image, false);
+    assert_eq!(code, Some(0), "after a sync and a clean eject: {said}");
+    let (count, chosen) = (moments.len(), spread(&moments, pulls));
+    for moment in moments.iter().filter(|moment| !chosen.contains(moment)) { std::fs::remove_file(moment).unwrap(); }
+    let work = Mutex::new(chosen.into_iter().enumerate().flat_map(|(k, moment)| [(k, moment.clone(), false), (k, moment, true)]).collect::<Vec<_>>());
+    let seen = Mutex::new(BTreeMap::<String, usize>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let Some((k, moment, repaired)) = work.lock().unwrap().pop() else { return };
+                let (at, own) = (dir.path().join(format!("at{k}-{repaired}")), dir.path().join(format!("own{k}-{repaired}.sparseimage")));
+                std::fs::copy(&moment, &own).unwrap();
+                let play = |pulled: &Mounted| as_a_player(&pulled.0, &generations);
+                let found = (|| -> Result<String, String> {
+                    if repaired {
+                        let (code, said) = check(&own, true);
+                        if code != Some(0) { return Err(format!("the repair ends with {code:?}: {said}")); }
+                    }
+                    let pulled = Mounted::new(&own, at.clone()).ok_or("would not mount")?;
+                    if play(&pulled) != Ok(["old", "old"]) { return Err(format!("as pulled: {:?}", play(&pulled))); }
+                    let left = || ["Contents", "PIONEER", "PIONEER/USBANLZ"].iter().flat_map(|folder| std::fs::read_dir(pulled.0.join(folder)).unwrap().flatten()).filter(|entry| entry.file_name().to_string_lossy().starts_with(".rbxport-new-")).map(|entry| entry.path().symlink_metadata().is_err()).collect::<Vec<_>>();
+                    let before = left();
+                    settle(&pulled.0);
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&pulled.0, &tracks[12..], &mut |_| {}))).map_err(|why| format!("the next sync: {}", why.downcast_ref::<String>().cloned().unwrap_or_default()))?;
+                    if play(&pulled) != Ok(["new", "new"]) { return Err(format!("after the next sync: {:?}", play(&pulled))); }
+                    // One that nothing can delete waits for a repair.
+                    let after = left();
+                    if after.contains(&false) { return Err("a folder without a name is left".into()); }
+                    drop(pulled);
+                    let (code, said) = check(&own, true);
+                    if code != Some(0) { return Err(format!("the repair afterwards ends with {code:?}: {said}")); }
+                    let mended = Mounted::new(&own, at.clone()).ok_or("would not mount once repaired")?;
+                    if play(&mended) != Ok(["new", "new"]) { return Err(format!("after the next sync and a repair: {:?}, {said}", play(&mended))); }
+                    Ok(format!("{} waited, {} of them scraps, {} still there", before.len(), before.iter().filter(|scrap| **scrap).count(), after.len()))
+                })();
+                if let (Err(_), Some(folder)) = (&found, std::env::var_os("KEEP_BROKEN")) { std::fs::copy(&moment, PathBuf::from(folder).join(format!("folders-{k}.sparseimage"))).unwrap(); }
+                std::fs::remove_file(&own).unwrap();
+                let how = if repaired { "repaired first" } else { "as pulled" };
+                *seen.lock().unwrap().entry(format!("{how}: {}", found.unwrap_or_else(|why| format!("broken, {why}")))).or_default() += 1;
+            });
+        }
+    });
+    let seen = seen.into_inner().unwrap();
+    eprintln!("making folders: {count} moments caught, read: {seen:#?}");
+    assert!(!seen.keys().any(|found| found.contains("broken")), "{seen:#?}");
+    assert!(count >= 8, "too few moments to say anything");
 }
 
 /// Sticks an earlier run kept (`KEEP_BROKEN`): recovery must leave each one

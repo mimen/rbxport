@@ -6,6 +6,8 @@
 //!
 //! `PULLS=2` also pulls the stick during that recovery, and `PULLS=3` during
 //! the one after it as well. Those take long: see `SECONDS` and `SAVE`.
+//! Each plan is there twice, as on exFAT and as on FAT, where a new folder is made in the folder it is for.
+//!
 //! `PLAN` picks a plan by name, `PART=k/n` runs a part of its states, `LOOK`
 //! prints those whose trail has that text, `PULLS_REPORT` names the report.
 //!
@@ -23,7 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
-use crate::durable::{back_without, is_device_changed, Publication};
+use super::beside::{self, is_unnamed_folder};
+use crate::durable::{back_without, is_device_changed, stage_folder, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
@@ -35,7 +38,7 @@ type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 /// One sync: what was on the stick, and what is to be.
 struct Plan {
-    name: &'static str,
+    name: String,
     old: Files,
     new: Files,
     moves: Vec<(&'static str, &'static str)>,
@@ -43,13 +46,15 @@ struct Plan {
     full: bool,
     /// An edit of the stick itself: no record, and nothing to verify.
     edit: bool,
+    /// Each folder notes the one it was made in.
+    fat: bool,
 }
 
 fn files(list: &[(&str, &str)]) -> Files {
     list.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect()
 }
 
-fn plans() -> [Plan; 4] {
+fn plans() -> Vec<Plan> {
     let old = files(&[
         ("Contents/A/keep.mp3", "song keep"),
         ("Contents/A/gone.mp3", "song gone"),
@@ -82,12 +87,23 @@ fn plans() -> [Plan; 4] {
     let mut edited = old.clone();
     edited.retain(|path, _| !path.to_string_lossy().contains("db-"));
     edited.extend(new.iter().filter(|(path, _)| old.contains_key(*path) && !path.starts_with("Contents") && **path != Path::new(RECORD)).map(|(path, bytes)| (path.clone(), bytes.clone())));
-    [
-        Plan { name: "a sync", old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false },
-        Plan { name: "a sync without room", old: old.clone(), new: new.clone(), moves, full: true, edit: false },
-        Plan { name: "a first sync", old: Files::new(), new, moves: Vec::new(), full: false, edit: false },
-        Plan { name: "an edit", old, new: edited, moves: Vec::new(), full: false, edit: true },
-    ]
+    [false, true].into_iter().flat_map(|fat| {
+        let (old, new, moves, plan) = (old.clone(), new.clone(), moves.clone(), |name: &str| if fat { format!("{name}{ON_FAT}") } else { name.to_owned() });
+        [
+            Plan { name: plan("a sync"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false, fat },
+            Plan { name: plan("a sync without room"), old: old.clone(), new: new.clone(), moves, full: true, edit: false, fat },
+            Plan { name: plan("a first sync"), old: Files::new(), new, moves: Vec::new(), full: false, edit: false, fat },
+            Plan { name: plan("an edit"), old, new: edited.clone(), moves: Vec::new(), full: false, edit: true, fat },
+        ]
+    }).collect()
+}
+
+/// Added to the name of a plan where each new folder is made in the folder it is for (`beside.rs`).
+const ON_FAT: &str = ", on FAT";
+
+/// The plan of this name, both ways.
+fn both(name: &str) -> Vec<Plan> {
+    plans().into_iter().filter(|plan| plan.name.strip_suffix(ON_FAT).unwrap_or(&plan.name) == name).collect()
 }
 
 /// The order `fork_order.rs` in the exporter gives.
@@ -119,8 +135,9 @@ fn walk(root: &Path, folder: &Path, found: &mut Files) {
     }
 }
 
-/// rbxport's own names beside the library.
+/// rbxport's own names beside the library, and in it: a new folder that waits for its name.
 fn ours(path: &Path) -> bool {
+    path.iter().any(is_unnamed_folder) ||
     path.starts_with("PIONEER/rbxport") && path.iter().nth(2).is_some_and(|name| name.to_string_lossy().starts_with("recovered-"))
         || path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-"))
 }
@@ -179,11 +196,12 @@ fn is_theirs(path: &Path, thing: &Thing) -> bool {
 }
 
 /// Whether `path` is a folder that a first sync made before anything else ([`Publication::make_folders`]), and `real`
-/// its name in the stage, which a pull left it as well. Nothing of ours is in it, and the next sync parts the two.
+/// its name in the stage or beside it, which a pull left it as well. Nothing of ours is in it, and the next sync parts the two.
 fn early(state: &State, plan: &Plan, path: &Path, real: &Path) -> bool {
     let staged = real.parent().is_some_and(|stage| stage.to_string_lossy().starts_with(".rbxport-staging-") && stage.components().count() == 1);
+    let waited = state.keys().any(|path| path.to_string_lossy().starts_with(".rbxport-staging-")) && real.parent() == path.parent() && real.file_name().is_some_and(is_unnamed_folder);
     plan.old.is_empty() && ["Contents", "PIONEER", "PIONEER/rekordbox"].iter().any(|made| path == Path::new(made))
-        && staged && real.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".folder-"))
+        && (staged && real.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".folder-")) || waited)
         && state.iter().all(|(at, thing)| !at.starts_with(real) || *thing == Thing::Folder || is_theirs(at, thing))
 }
 
@@ -231,6 +249,7 @@ fn guests_gone(before: &State, after: &State) -> Vec<String> {
 
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
+    let _fat = beside::tests::on_fat(plan.fat);
     let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
     if !plan.edit { publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new))?; }
@@ -239,8 +258,11 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     there.retain(|path, _| guest_of(path).is_none());
     let moved: BTreeSet<PathBuf> = moves.iter().map(|(_, to)| PathBuf::from(to)).collect();
     let mut paths = Vec::new();
-    for (path, bytes) in new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))) {
-        std::fs::create_dir_all(publication.stage().join(path).parent().unwrap())?;
+    let staged: Vec<_> = new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))).collect();
+    // The exporter knows all but some folders of covers before it stages the first song.
+    publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| path.parent().unwrap().to_owned()))?;
+    for (path, bytes) in staged {
+        stage_folder(publication.stage(), publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());
@@ -293,6 +315,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
 /// What the exporter does before it looks at a stick (`recover_checked`).
 /// `refuse` has its check of the new set fail.
 fn recover(root: &Path, plan: &Plan, refuse: bool, asked: &mut bool) -> std::io::Result<()> {
+    let _fat = beside::tests::on_fat(plan.fat);
     match Publication::recover(root, JOURNAL) {
         Err(error) if is_device_changed(&error) => {
             // The exporter names it by the time, so a scrap under one name is no reason to stop. One above them all is.
@@ -489,9 +512,13 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
             }
             for path in last.keys().filter(|path| path.components().count() == 1 && ours(path)) {
                 let name = path.to_string_lossy();
-                if !name.starts_with(".rbxport-damaged-") && !name.starts_with(".rbxport-write") && !last.iter().any(|(at, thing)| at.starts_with(path) && matches!(thing, Thing::Scrap(_))) {
+                if !is_unnamed_folder(path.as_os_str()) && !name.starts_with(".rbxport-damaged-") && !name.starts_with(".rbxport-write") && !last.iter().any(|(at, thing)| at.starts_with(path) && matches!(thing, Thing::Scrap(_))) {
                     found.wrong.push(format!("the next sync leaves {name}"));
                 }
+            }
+            // Only a scrap has to stay, for a repair of the stick.
+            for (path, _) in last.iter().filter(|(path, thing)| path.file_name().is_some_and(is_unnamed_folder) && !aside(path) && !matches!(thing, Thing::Scrap(_))) {
+                found.wrong.push(format!("the next sync leaves {}", path.display()));
             }
         }
     }
@@ -543,6 +570,8 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     synced.unwrap();
     assert_eq!(which(&stick.state(), plan), Ok("new"));
     assert_eq!(stick.harm, Vec::<String>::new());
+    // What a Mac's own check looks for on FAT. Elsewhere no folder notes the one it is in.
+    if plan.fat { assert_eq!(stick.astray(), Vec::<PathBuf>::new(), "made in one folder and moved to another"); }
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
         for library in LIBRARIES {
@@ -720,46 +749,49 @@ fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
 /// changes needs it before the record does, and a half-made one could never hold a record.
 #[test]
 fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
-    let folder = Path::new("PIONEER/rbxport");
-    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-    for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with("rewritten") && !pull.state.contains_key(folder)) {
-        tried += 1;
-        for (state, at) in follow(pull, &plan, false, true, &synced).next {
-            assert!(!matches!(state.get(folder), Some(Thing::Scrap(_))), "{} > {at}", pull.trail);
+    for plan in both("a first sync") {
+        let folder = Path::new("PIONEER/rbxport");
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with("rewritten") && !pull.state.contains_key(folder)) {
+            tried += 1;
+            for (state, at) in follow(pull, &plan, false, true, &synced).next {
+                assert!(!matches!(state.get(folder), Some(Thing::Scrap(_))), "{} > {at}", pull.trail);
+            }
         }
+        assert!(tried > 0, "no pull left libraries without a record's folder");
     }
-    assert!(tried > 0, "no pull left libraries without a record's folder");
 }
 
 /// macOS has folders at the top of a stick that nobody may list, and Finder leaves a file in each folder it shows.
 #[test]
 fn a_folder_of_the_library_is_parted_from_an_old_stage_beside_what_macos_puts_on_a_stick() {
     use std::os::unix::fs::PermissionsExt as _;
-    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
-    let early = |pull: &Pull| !pull.trail.contains(", then ") && !pull.state.contains_key(Path::new(JOURNAL)) && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)));
-    let mut tried = 0;
-    for (pull, shown) in pulled(&plan).into_iter().filter(early).flat_map(|pull| [(pull.state.clone(), false), (pull.state, true)]) {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().canonicalize().unwrap();
-        let mut state = pull;
-        state.insert(".Trashes".into(), Thing::Folder);
-        let (name, staged) = state.iter().find_map(|(path, thing)| if let Thing::SameFolder(real) = thing { Some((path.clone(), real.clone())) } else { None }).unwrap();
-        if shown { state.insert(staged.join(".DS_Store"), Thing::File { bytes: Arc::new(b"shown".to_vec()), time: LATE }); }
-        let mut stick = Stick::lay_out(&root, &state);
-        stick.watch = false;
-        let mode = |mode| std::fs::set_permissions(root.join(".Trashes"), std::fs::Permissions::from_mode(mode)).unwrap();
-        mode(0);
-        let (made, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
-        mode(0o700);
-        made.unwrap();
-        let left = stick.state();
-        assert_eq!(stick.harm, Vec::<String>::new(), "shown {shown}");
-        assert!(!left.keys().any(|path| path.starts_with(&name) || path.starts_with(&staged)), "shown {shown}: {left:?}");
-        assert!(left.iter().all(|(path, thing)| !matches!(thing, Thing::SameFolder(real) if !aside(path) || !aside(real))), "shown {shown}: {left:?}");
-        tried += 1;
+    for plan in both("a first sync") {
+        let early = |pull: &Pull| !pull.trail.contains(", then ") && !pull.state.contains_key(Path::new(JOURNAL)) && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)));
+        let mut tried = 0;
+        for (pull, shown) in pulled(&plan).into_iter().filter(early).flat_map(|pull| [(pull.state.clone(), false), (pull.state, true)]) {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let mut state = pull;
+            state.insert(".Trashes".into(), Thing::Folder);
+            let (name, staged) = state.iter().find_map(|(path, thing)| if let Thing::SameFolder(real) = thing { Some((path.clone(), real.clone())) } else { None }).unwrap();
+            if shown { state.insert(staged.join(".DS_Store"), Thing::File { bytes: Arc::new(b"shown".to_vec()), time: LATE }); }
+            let mut stick = Stick::lay_out(&root, &state);
+            stick.watch = false;
+            let mode = |mode| std::fs::set_permissions(root.join(".Trashes"), std::fs::Permissions::from_mode(mode)).unwrap();
+            mode(0);
+            let _fat = beside::tests::on_fat(plan.fat);
+            let (made, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+            mode(0o700);
+            made.unwrap();
+            let left = stick.state();
+            assert_eq!(stick.harm, Vec::<String>::new(), "shown {shown}");
+            assert!(!left.keys().any(|path| path.starts_with(&name) || path.starts_with(&staged)), "shown {shown}: {left:?}");
+            assert!(left.iter().all(|(path, thing)| !matches!(thing, Thing::SameFolder(real) if !aside(path) || !aside(real))), "shown {shown}: {left:?}");
+            tried += 1;
+        }
+        assert!(tried > 0, "no pull left one in its stage as well");
     }
-    assert!(tried > 0, "no pull left one in its stage as well");
 }
 
 /// A new song can be lost on its way out of the journal. No library has changed by then, so one that another program
@@ -779,17 +811,18 @@ fn a_song_lost_on_its_way_in_shows_that_a_changed_library_lists_the_old_songs() 
 /// An export makes the folders of the library before it publishes anything. Nothing could be put in one half made.
 #[test]
 fn a_pull_never_leaves_a_folder_of_the_library_half_made() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
-    let synced = Mutex::new(HashSet::new());
-    let early: Vec<Pull> = pulled(&plan).into_iter().filter(|pull| !pull.state.contains_key(Path::new(JOURNAL))).collect();
-    for name in ["Contents", "PIONEER", "PIONEER/rekordbox"].map(Path::new) {
-        assert!(early.iter().any(|pull| pull.state.get(name) == Some(&Thing::Folder)), "{}", name.display());
-        assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_)))), "{} is half made", name.display());
-    }
-    assert!(early.iter().any(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))), "no pull left one in its stage as well");
-    for pull in &early {
-        let found = follow(pull, &plan, false, false, &synced);
-        assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
+    for plan in both("a first sync") {
+        let synced = Mutex::new(HashSet::new());
+        let early: Vec<Pull> = pulled(&plan).into_iter().filter(|pull| !pull.state.contains_key(Path::new(JOURNAL))).collect();
+        for name in ["Contents", "PIONEER", "PIONEER/rekordbox"].map(Path::new) {
+            assert!(early.iter().any(|pull| pull.state.get(name) == Some(&Thing::Folder)), "{}", name.display());
+            assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_)))), "{} is half made", name.display());
+        }
+        assert!(early.iter().any(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))), "no pull left one in its stage as well");
+        for pull in &early {
+            let found = follow(pull, &plan, false, false, &synced);
+            assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
+        }
     }
 }
 
@@ -797,14 +830,15 @@ fn a_pull_never_leaves_a_folder_of_the_library_half_made() {
 /// and stopped that sync.
 #[test]
 fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
-    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-    for pull in pulled(&plan).iter().filter(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
-        tried += 1;
-        let found = follow(pull, &plan, false, false, &synced);
-        assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
+    for plan in both("a first sync") {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for pull in pulled(&plan).iter().filter(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+            tried += 1;
+            let found = follow(pull, &plan, false, false, &synced);
+            assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
+        }
+        assert!(tried > 0, "no pull left a folder under two names");
     }
-    assert!(tried > 0, "no pull left a folder under two names");
 }
 
 /// The pulls that `pick` takes, each followed by a second pull at any moment of the recovery. Before the next one a Mac
@@ -828,6 +862,23 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         assert!(tried > 0, "{}: no such pull", plan.name);
         assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
     }
+}
+
+/// On FAT a new folder has two names on its way to the stage and on its way back, and one made on the stick has two when
+/// it takes its real name.
+#[test]
+fn a_folder_that_waits_for_its_name_gives_way_when_recovery_is_pulled_too() {
+    let waits = |path: &Path| path.file_name().is_some_and(is_unnamed_folder);
+    let two = |pull: &Pull, one: &dyn Fn(&Path) -> bool, other: &dyn Fn(&Path) -> bool| pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(real) if one(path) && other(real) || one(real) && other(path)));
+    let staged = |path: &Path| path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-staging-"));
+    let to_stage = |pull: &Pull| two(pull, &waits, &staged);
+    let to_library = |pull: &Pull| two(pull, &waits, &|path| !ours(path));
+    let back = |pull: &Pull| two(pull, &|path| path.starts_with(JOURNAL), &|path| !ours(path));
+    let scrap = |pull: &Pull| pull.state.iter().any(|(path, thing)| waits(path) && matches!(thing, Thing::Scrap(_)));
+    pulled_again(|plan| plan.fat && !plan.edit, to_stage);
+    pulled_again(|plan| plan.fat && !plan.edit, to_library);
+    pulled_again(|plan| plan.fat && !plan.edit, back);
+    pulled_again(|plan| plan.fat && !plan.edit, scrap);
 }
 
 /// Whether nothing but the pull happened to a folder that has two names, at the top of the stick or below.
@@ -857,58 +908,61 @@ fn what_another_program_puts_in_a_folder_with_two_names_stays() {
 /// ours too, until the next sync.
 #[test]
 fn what_another_program_puts_in_a_folder_stays_with_an_older_journal_too() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a sync").unwrap();
-    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-    for mut pull in pulled(&plan).into_iter().filter(|pull| pull.trail.contains(", then songs ") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
-        let Some(Thing::File { bytes, .. }) = pull.state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
-        let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
-        assert!(entries.iter_mut().filter_map(|entry| entry.remove("size")).count() > 0);
-        *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
-        tried += 1;
-        let wrong: Vec<String> = follow(&pull, &plan, false, false, &synced).wrong.into_iter().filter(|why| !why.ends_with("are one") && !(why.starts_with("mixed, and said nothing: not old: ") && !why.contains("missing"))).collect();
-        assert_eq!(wrong, Vec::<String>::new(), "{}", pull.trail);
+    for plan in both("a sync") {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for mut pull in pulled(&plan).into_iter().filter(|pull| pull.trail.contains(", then songs ") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+            let Some(Thing::File { bytes, .. }) = pull.state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
+            let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+            assert!(entries.iter_mut().filter_map(|entry| entry.remove("size")).count() > 0);
+            *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+            tried += 1;
+            let wrong: Vec<String> = follow(&pull, &plan, false, false, &synced).wrong.into_iter().filter(|why| !why.ends_with("are one") && !(why.starts_with("mixed, and said nothing: not old: ") && !why.contains("missing"))).collect();
+            assert_eq!(wrong, Vec::<String>::new(), "{}", pull.trail);
+        }
+        assert!(tried > 0, "no pull left a folder under two names");
     }
-    assert!(tried > 0, "no pull left a folder under two names");
 }
 
 /// An older version's journal has accents apart from their letters, and a folder keeps the capitals it was made with. So
 /// the names in the journal can differ from those on the stick, and still tell our songs from another program's.
 #[test]
 fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a sync").unwrap();
-    let named = |path: &Path| PathBuf::from(path.to_str().unwrap().replace("Contents/N", "Contents/K\u{f6}ln"));
-    let mut tried = 0;
-    for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then songs added") && new_folder_doubled(pull) && pull.state.contains_key(Path::new("Contents/N"))) {
-        for other in ["Ko\u{308}ln", "K\u{d6}LN"] {
-            let mut state: State = pull.state.iter().map(|(path, thing)| (named(path), match thing {
-                Thing::SameFolder(real) => Thing::SameFolder(named(real)),
-                Thing::SameFile(real) => Thing::SameFile(named(real)),
-                other => other.clone(),
-            })).collect();
-            let Some(Thing::File { bytes, .. }) = state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
-            let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
-            for entry in &mut entries {
-                let path = named(Path::new(entry["path"].as_str().unwrap())).to_str().unwrap().replace("K\u{f6}ln", other);
-                entry.insert("path".into(), path.into());
-                entry.remove("exact");
+    for plan in both("a sync") {
+        let named = |path: &Path| PathBuf::from(path.to_str().unwrap().replace("Contents/N", "Contents/K\u{f6}ln"));
+        let mut tried = 0;
+        for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then songs added") && new_folder_doubled(pull) && pull.state.contains_key(Path::new("Contents/N"))) {
+            for other in ["Ko\u{308}ln", "K\u{d6}LN"] {
+                let mut state: State = pull.state.iter().map(|(path, thing)| (named(path), match thing {
+                    Thing::SameFolder(real) => Thing::SameFolder(named(real)),
+                    Thing::SameFile(real) => Thing::SameFile(named(real)),
+                    other => other.clone(),
+                })).collect();
+                let Some(Thing::File { bytes, .. }) = state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
+                let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+                for entry in &mut entries {
+                    let path = named(Path::new(entry["path"].as_str().unwrap())).to_str().unwrap().replace("K\u{f6}ln", other);
+                    entry.insert("path".into(), path.into());
+                    entry.remove("exact");
+                }
+                *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+                let folder = tempfile::tempdir().unwrap();
+                let root = folder.path().canonicalize().unwrap();
+                let mut stick = Stick::lay_out(&root, &state);
+                stick.watch = false;
+                super::stick::SPELLED.set(Some([other, "K\u{f6}ln"]));
+                let _fat = beside::tests::on_fat(plan.fat);
+                let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+                super::stick::SPELLED.set(None);
+                recovered.unwrap();
+                let left = stick.state();
+                assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, &plan, None)), Default::default(), "{other}: {}", pull.trail);
+                // The rest was shown to be ours, so it went back.
+                for song in ["Album/one.mp3", "Album/two.mp3"] { assert_eq!(bytes_at(&left, &Path::new("Contents/K\u{f6}ln").join(song)), None, "{other}: {}", pull.trail); }
+                tried += 1;
             }
-            *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
-            let folder = tempfile::tempdir().unwrap();
-            let root = folder.path().canonicalize().unwrap();
-            let mut stick = Stick::lay_out(&root, &state);
-            stick.watch = false;
-            super::stick::SPELLED.set(Some([other, "K\u{f6}ln"]));
-            let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
-            super::stick::SPELLED.set(None);
-            recovered.unwrap();
-            let left = stick.state();
-            assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, &plan, None)), Default::default(), "{other}: {}", pull.trail);
-            // The rest was shown to be ours, so it went back.
-            for song in ["Album/one.mp3", "Album/two.mp3"] { assert_eq!(bytes_at(&left, &Path::new("Contents/K\u{f6}ln").join(song)), None, "{other}: {}", pull.trail); }
-            tried += 1;
         }
+        assert!(tried > 0, "no pull left the folder under two names");
     }
-    assert!(tried > 0, "no pull left the folder under two names");
 }
 
 #[test]
@@ -919,7 +973,7 @@ fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
 /// What settling another program's changes takes off the library goes to a folder of its own, file by file.
 #[test]
 fn a_file_that_settling_keeps_has_one_place_of_its_own_when_that_is_pulled_too() {
-    pulled_again(|plan| plan.name == "a sync", |pull| pull.trail.ends_with(", then both libraries rewritten") && pull.trail.contains(" rename to Contents/N"));
+    pulled_again(|plan| !plan.edit && !plan.full && !plan.old.is_empty(), |pull| pull.trail.ends_with(", then both libraries rewritten") && pull.trail.contains(" rename to Contents/N"));
 }
 
 /// Without room for a copy of either, both are only renamed.

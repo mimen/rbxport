@@ -669,6 +669,7 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
     part_kept(root, journal)?;
     for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
     part_made(root, journal, &paths, moves)?;
+    beside::clear_journal(root, journal, paths.iter().copied().chain(moves.iter().flat_map(|(to, from)| [to.as_path(), from.as_path()])))?;
     part_folders(root, journal, Path::new(""), &Staged::of(journal)?)
 }
 
@@ -714,7 +715,10 @@ fn part_from(root: &Path, journal: &Path, made: Vec<PathBuf>, folders: &[PathBuf
         // By both names: a repair can take either of them away before the parting is finished.
         let mut names = Vec::new();
         for name in folder.into_iter().chain([&made]) { list(name, &mut names)?; }
-        if !names.iter().all(|name| macos_own(name)) {
+        // One that waited beside its place has only folders in it that were made with it, or else what is staged.
+        let waited = made.file_name().is_some_and(beside::is_unnamed_folder);
+        let ours = |name: &PathBuf| macos_own(name) || waited && (name.is_dir() || folder.is_some_and(|folder| folder.starts_with(journal)));
+        if !names.iter().all(ours) {
             // Without its name in the library, which a repair can take, nothing tells where it belongs.
             let_go(root, journal, &made, folder.and_then(|folder| folder.strip_prefix(root).ok()).or(made.file_name().map(Path::new)).unwrap_or(Path::new(MADE)))?;
         } else if let Some(folder) = folder {
@@ -1005,7 +1009,7 @@ impl Publication {
     /// staged, the commit flushes it.
     pub fn stage_record(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let staged = self.stage().join(path);
-        if let Some(folder) = staged.parent() { std::fs::create_dir_all(folder)?; }
+        if let Some(folder) = staged.parent() { stage_folder(self.stage(), folder)?; }
         std::fs::write(&staged, bytes)?;
         self.written.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_owned(), told(bytes.len(), hashed(NO_BYTES, bytes)));
         Ok(())
@@ -1247,6 +1251,9 @@ const DAMAGED: &str = ".rbxport-damaged-";
 /// for a disk repair to clear. The same goes for two names of one place, see [`part`],
 /// also when the library has one of them ([`part_early`]).
 pub(crate) fn discard(root: &Path, folder: &Path) {
+    // A finished journal has none. Where that fails, the stage may have the other name of one, and stays.
+    let staged = folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-staging-"));
+    if staged && beside::clear_stage(root, folder).is_err() { return; }
     // Where that fails, what it is about stays as it is.
     let unsure = if part_early(root, folder).is_ok() { Vec::new() } else { inside(folder, MADE).unwrap_or_default() };
     let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
@@ -1355,6 +1362,7 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
 fn make_all(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()> {
     let missing: BTreeSet<&Path> = paths.iter().flat_map(|path| path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir())).collect();
     if missing.is_empty() { return Ok(()); }
+    if beside::needed(root) { return beside::make(root, journal, &missing); }
     let mut made = Vec::new();
     for dir in missing {
         let folder = free_name(journal, MADE)?;
@@ -1511,6 +1519,9 @@ pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::
     }
     Ok(false)
 }
+
+mod beside;
+pub use beside::{is_unnamed_folder, stage_folder};
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::unwrap_used)]
