@@ -827,6 +827,53 @@ async fn a_stick_whose_record_cannot_be_read_is_not_taken_for_an_empty_one() {
     assert_eq!(contents(world.stick.path()).keys().filter(|path| path.ends_with(".wav")).count(), 2);
 }
 
+/// The same at the library's own Mac, for Export Track and for the Sync Manager's Sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_read_of_the_record_costs_the_librarys_own_mac_no_song() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new(|_, _| None).await;
+    let song = |track: usize| blake3::hash(&std::fs::read(world.dir.path().join(format!("music/Träck {track}.wav"))).unwrap()).to_string();
+    let songs = [song(1), song(2)];
+    let (app, state, stick) = (world.app.handle().clone(), Arc::clone(&world.state), world.stick.path().to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let (library, share) = (state.library().unwrap(), state.share_root());
+        let volume = rbl_core::durable::VolumeIdentity::capture(&stick).unwrap();
+        // A song by Export Track, or a sync of no playlist, which keeps the songs that came so.
+        let choose = |track: Option<usize>| -> AppResult<ExportSelection> {
+            match track {
+                Some(track) => crate::commands::track_export_selection(&state, &library, &share, &stick, &volume, &[fixture::track_id(track)]),
+                None => ExportSelection::from_playlists(&state, &library, &share, &[], false)?
+                    .for_stick_inspected(&state, &library, &share, &stick, false, Some(&volume)).map(std::borrow::Cow::into_owned),
+            }
+        };
+        let fill = |chosen: &ExportSelection| {
+            let reservation = reserve_export(&app, &stick, None).unwrap();
+            write_export_registered(&app, &stick, chosen, None, None, &reservation)
+        };
+        let holds = |song: &String| contents(&stick).values().any(|file| file == song);
+        fill(&choose(Some(1)).unwrap()).unwrap();
+        assert!(holds(&songs[0]));
+        let record = rbl_export::Manifest::path(&stick);
+        let mut wrong = Vec::new();
+        for track in [None, Some(2)] {
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let chosen = choose(track);
+            // It was one bad read, and the exporter finds the stick fine again.
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let said = match &chosen {
+                Ok(chosen) => format!("synced: {}", said(&fill(chosen))),
+                Err(e) => e.message.clone(),
+            };
+            if !holds(&songs[0]) { wrong.push(format!("Export Track {track:?}: song 1 is gone. {said}")); }
+            if !said.starts_with("The USB's record of its last sync could not be read") { wrong.push(format!("Export Track {track:?}: {said}")); }
+            fill(&choose(Some(1)).unwrap()).unwrap();
+        }
+        fill(&choose(Some(2)).unwrap()).unwrap();
+        assert!(songs.iter().all(holds), "both songs once it reads");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pulled_stick_is_said_in_plain_words_at_any_moment() {
     for at in [0, 1, 3, 9] {
