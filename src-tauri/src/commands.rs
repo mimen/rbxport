@@ -2767,7 +2767,6 @@ pub enum FormatLayout {
 #[tauri::command]
 pub async fn format_device(path: String, layout: FormatLayout) -> AppResult<()> {
     blocking("format_device", move || {
-        let _quiet = crate::fork::look::quiet(); // fork: remote-usb
         // Keep new exports from starting until the stick has been formatted.
         let jobs = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
         if jobs.keys().any(|active| active == &path || rbl_core::durable::same_root(std::path::Path::new(active), std::path::Path::new(&path)).unwrap_or(false)) {
