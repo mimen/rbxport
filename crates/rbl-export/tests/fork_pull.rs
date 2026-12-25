@@ -462,11 +462,15 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
                         let torn = Raw::of(&moment).torn();
                         return if torn.is_empty() { Ok("read only, and all folders of the library are whole".into()) } else { Err(format!("half made: {torn:?}")) };
                     }
-                    if repaired {
+                    let mut repairs = 0;
+                    while repaired {
+                        repairs += 1;
                         let (code, said) = test(true);
                         if code != Some(0) { return Err(format!("the repair ends with {code:?}: {said}")); }
                         let (code, said) = test(false);
-                        if code != Some(0) { return Err(format!("the check after the repair ends with {code:?}: {said}")); }
+                        if code == Some(0) { break; }
+                        // Of a name without a place macOS takes the short form off first, and the long one the next time.
+                        if repairs == 2 { return Err(format!("the check after two repairs ends with {code:?}: {said}")); }
                     }
                     let pulled = Mounted::new(&own, at.clone()).ok_or("would not mount")?;
                     if play(&pulled) != Ok(["old", "old"]) { return Err(format!("as pulled: {:?}", play(&pulled))); }
@@ -486,7 +490,7 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
                     if play(&mended) != Ok(["new", "new"]) { return Err(format!("after the next sync and a repair: {:?}, {said}", play(&mended))); }
                     let scraps = before.iter().filter(|scrap| **scrap).count();
                     // What a repair makes of one without its list is a file of its name, and the next sync takes that away too.
-                    Ok(format!("fine, {} waited, {scraps} of them scraps, {} still there, then the Mac's check ends with {clean:?}", before.len(), after.len()))
+                    Ok(format!("fine, repaired {repairs} times, {} waited, {scraps} of them scraps, {} still there, then the Mac's check ends with {clean:?}", before.len(), after.len()))
                 })();
                 if let (Err(_), Some(folder)) = (&found, std::env::var_os("KEEP_BROKEN")) { std::fs::copy(&moment, PathBuf::from(folder).join(format!("folders-{k}-{repaired}.sparseimage"))).unwrap(); }
                 std::fs::remove_file(&own).unwrap();
