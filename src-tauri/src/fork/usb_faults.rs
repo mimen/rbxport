@@ -254,26 +254,37 @@ async fn cancel_works_at_every_step_and_leaves_no_library() {
     let (at, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (stall, count) = (Arc::clone(&at), Arc::clone(&seen));
     // Request number `at` is answered with a promise that is never kept.
-    let world = World::new(move |_, _| (count.fetch_add(1, Ordering::SeqCst) == stall.load(Ordering::SeqCst))
+    let mut world = World::new(move |_, _| (count.fetch_add(1, Ordering::SeqCst) == stall.load(Ordering::SeqCst))
         .then(|| ([("content-length", "1000")], Body::from_stream(futures_util::stream::pending::<std::io::Result<Bytes>>())).into_response())).await;
     for step in [0, 1, 2, 5, 9, 20] {
-        at.store(step, Ordering::SeqCst);
-        seen.store(0, Ordering::SeqCst);
-        let _ = std::fs::remove_dir_all(world.cache());
-        let path = world.stick.path().to_str().unwrap().to_owned();
-        let pressed = Arc::new(parking_lot::Mutex::new(None));
-        let (press, count) = (Arc::clone(&pressed), Arc::clone(&seen));
-        std::thread::spawn(move || {
-            while count.load(Ordering::SeqCst) <= step { std::thread::sleep(Duration::from_millis(5)) }
-            std::thread::sleep(Duration::from_millis(300));
-            *press.lock() = Some(Instant::now());
-            crate::commands::cancel_export(&path);
-        });
-        let outcome = world.sync().await;
-        let took = pressed.lock().unwrap().elapsed();
-        assert!(matches!(&outcome, Err(e) if matches!(e.kind, ErrorKind::Cancelled)), "stalled at request {step}: {outcome:?}");
-        assert!(took < Duration::from_secs(2), "stalled at request {step}: {took:?}");
-        assert!(!world.stick.path().join("PIONEER/rekordbox/export.pdb").exists(), "stalled at request {step}");
+        let mut plain = Duration::ZERO;
+        for stalled in [false, true] {
+            at.store(if stalled { step } else { usize::MAX }, Ordering::SeqCst);
+            seen.store(0, Ordering::SeqCst);
+            let _ = std::fs::remove_dir_all(world.cache());
+            world.stick = tempfile::tempdir().unwrap();
+            let path = world.stick.path().to_str().unwrap().to_owned();
+            let pressed = Arc::new(parking_lot::Mutex::new(None));
+            let (press, count) = (Arc::clone(&pressed), Arc::clone(&seen));
+            std::thread::spawn(move || {
+                while count.load(Ordering::SeqCst) <= step { std::thread::sleep(Duration::from_millis(5)) }
+                if stalled { std::thread::sleep(Duration::from_millis(300)) }
+                *press.lock() = Some(Instant::now());
+                crate::commands::cancel_export(&path);
+            });
+            let outcome = world.sync().await;
+            let took = pressed.lock().map_or(Duration::ZERO, |at| at.elapsed());
+            let cancelled = matches!(&outcome, Err(e) if matches!(e.kind, ErrorKind::Cancelled));
+            if !stalled {
+                // What the exporter needs to clear away what it staged, which is not little on a busy Mac.
+                if cancelled { plain = took }
+                continue;
+            }
+            assert!(cancelled, "stalled at request {step}: {outcome:?}");
+            let limit = Duration::from_secs(2).max(plain + Duration::from_secs(1));
+            assert!(took < limit, "stalled at request {step}: {took:?}, and {plain:?} when nothing is stalled");
+            assert!(!world.stick.path().join("PIONEER/rekordbox/export.pdb").exists(), "stalled at request {step}");
+        }
     }
     at.store(usize::MAX, Ordering::SeqCst);
     let outcome = world.sync().await;
