@@ -32,3 +32,12 @@ fn a_note_is_there_under_its_name_before_anything_is_done_by_it() {
     assert!(log[..gone].contains(&Did::Flush(number(journal.metadata()))), "the note's own name is part of it");
     assert!(!song.exists() && !kept.exists());
 }
+
+#[test]
+fn a_note_stays_until_both_names_are_gone_for_certain() {
+    let (root, [journal, song, kept]) = doubled_song();
+    let ((), log) = during(|| part(root.path(), &journal, [&song, &kept]).unwrap());
+    let last = first(&log, |did| *did == Did::Remove(kept.clone()));
+    let note = first(&log, |did| matches!(did, Did::Remove(path) if is_note(path, PARTING)));
+    assert!(last < note && settled(&log, note), "the note goes ahead of the barrier: {:?}", &log[..=note]);
+}

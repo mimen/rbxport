@@ -93,6 +93,12 @@ fn no_room(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge)
 }
 
+/// A drive barrier for all that was flushed before. The file at `path` is
+/// asked for it, since not every stick flushes a folder.
+pub(crate) fn barrier_at(path: &Path) -> std::io::Result<()> {
+    std::fs::File::options().write(true).open(path).and_then(|file| flush(&file)).map_err(at("flush", path))
+}
+
 fn remove(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     crate::fork_fast::order::note(|| crate::fork_fast::order::Did::Remove(path.to_owned()));
@@ -309,6 +315,8 @@ fn finish_parting(root: &Path, journal: &Path, note: &Path) -> std::io::Result<(
             left(name.parent())?;
         }
     }
+    // Without the note nobody would know of a name that is still there, and its place is free.
+    barrier_at(note)?;
     remove(note)?;
     left(Some(journal))
 }
