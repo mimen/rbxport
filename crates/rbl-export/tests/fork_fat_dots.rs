@@ -9,6 +9,8 @@ use rbl_export::{export_with_options, ExportOptions, ExportRoot, SourcePlaylist,
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// With a time limit. A disk tool that hangs ends the whole test, and is not asked again.
 fn run(program: &str, args: &[&str]) -> (i32, String) {
@@ -31,14 +33,23 @@ fn song(folder: &Path, i: usize) -> SourceTrack {
     }
 }
 
-/// Whether `seen` was so at any moment that the sync told of.
-fn sync(stick: &Path, tracks: &[SourceTrack], seen: &dyn Fn() -> bool) -> bool {
-    let mut met = false;
+/// Whether `seen` was so at any moment of the sync.
+fn sync(stick: &Path, tracks: &[SourceTrack], seen: impl Fn() -> bool + Sync) -> bool {
     let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
     let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
     let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
-    assert!(export_with_options(stick, tracks, &[list], &[], &options, &mut |_| met |= seen()).unwrap().verified);
-    met
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let looks = scope.spawn(|| {
+            let mut met = false;
+            while !done.load(Ordering::Relaxed) { met |= seen(); std::thread::sleep(Duration::from_millis(1)); }
+            met
+        });
+        let synced = export_with_options(stick, tracks, &[list], &[], &options, &mut |_| {});
+        done.store(true, Ordering::Relaxed);
+        assert!(synced.unwrap().verified);
+        looks.join().unwrap()
+    })
 }
 
 fn check(image: &Path, part: &Path) -> (i32, Vec<String>) {
@@ -83,8 +94,9 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
         assert_eq!(covers.is_dir(), !what.contains("first") && !what.contains("covers"), "{what}");
         let song = |artist: &str| at.join(format!("Contents/{artist} 5/Album 5/t005.mp3")).is_file();
         // With room a renamed song has its old name too until the libraries have switched.
-        let two = sync(&at, tracks, &|| [song("Artist"), song("Another"), song("A third")] == [true, true, false] || [song("Artist"), song("Another"), song("A third")] == [false, true, true]);
-        println!("{what}: two names {two}, {} MB free", fs2::available_space(&at).unwrap() >> 20);
+        let two = sync(&at, tracks, || [song("Artist"), song("Another"), song("A third")].iter().filter(|there| **there).count() == 2);
+        println!("{what}: two names at once {two}, {} MB free", fs2::available_space(&at).unwrap() >> 20);
+        assert_eq!(two, what == "5 songs renamed");
         // No force: as a person ejects it.
         let (code, said) = run("hdiutil", &["detach", at.to_str().unwrap()]);
         if code != 0 { println!("STAYS ATTACHED: {said}"); std::process::exit(9); }
