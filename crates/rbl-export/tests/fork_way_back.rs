@@ -8,7 +8,7 @@ use rbl_export::{export_with_options, ExportOptions, ExportReport, ExportRoot, M
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const PLACE: &str = "/tmp/rbx-way-back-real";
+const PLACE: &str = "/tmp/rbx-way-back-real-2";
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
 
@@ -78,6 +78,8 @@ fn differs(stick: &Path, want: &BTreeMap<String, Vec<u8>>) -> String {
     let mut found: Vec<String> = want.iter().filter(|(name, bytes)| have.get(*name) != Some(bytes)).map(|(name, _)| format!("{name} {}", if have.contains_key(name) { "is another" } else { "is gone" })).collect();
     found.extend(have.keys().filter(|name| !want.contains_key(*name)).map(|name| format!("{name} is too many")));
     match rbl_export::verify(stick) { Ok(check) if check.is_ok() => {}, Ok(_) => found.push("does not verify".into()), Err(error) => found.push(format!("verify: {error}")) }
+    // The title that only the last sync gave. The other library is encrypted, and `verify` reads it.
+    if !std::fs::read(stick.join("PIONEER/rekordbox/export.pdb")).unwrap_or_default().windows(12).any(|part| part == b"Another name") { found.push("export.pdb is not the new one".into()); }
     if !Manifest::load(stick).is_some_and(|record| record.generation.is_some() && record.tracks.len() == 3) { found.push("the record is not whole".into()); }
     if found.is_empty() { "all right".into() } else { found.join(", ") }
 }
@@ -129,12 +131,18 @@ fn the_new_version_is_pulled() {
             if present && had && path != RECORD { copy_of(&previous, &target); } else if had { move_to(&previous, &target); }
         }
         if lost { std::fs::remove_file(journal.join(of(&steps[done]).0)).unwrap(); }
+        // The old record is set aside, with a barrier after it, before the new one takes its name.
+        if lost && of(&steps[done]).0 == RECORD { move_to(&stick.join(RECORD), &journal.join(".previous").join(RECORD)); }
         stick
     };
     for (at, (path, present, had)) in steps.iter().map(of).enumerate() {
         let name = format!("{at:02} {} {}", if !present { "takes away" } else if had { "replaces" } else { "brings" }, path.replace('/', ":"));
         pulled(&name, at, false);
         if present { pulled(&format!("{name}, lost"), at, true); }
+        if path == RECORD {
+            let stick = pulled(&format!("{name}, the old one set aside"), at, false);
+            move_to(&stick.join(RECORD), &stick.join(JOURNAL).join(".previous").join(RECORD));
+        }
     }
     // The finished record takes its name: it is there, or there and empty.
     for empty in [false, true] {
@@ -173,7 +181,7 @@ fn the_new_version_gets_them_back() {
     // Without the old version: a whole stick with one thing wrong.
     let old_cue = files(&place.join("old")).into_keys().find(|name| name.ends_with(".DAT") && whole.get(name) != std::fs::read(place.join("old").join(name)).ok().as_ref() && whole.contains_key(name)).unwrap();
     let garbage = |stick: &Path| { let file = stick.join(RECORD); let (len, time) = std::fs::metadata(&file).map(|meta| (meta.len(), meta.modified().unwrap())).unwrap(); std::fs::write(&file, vec![0x5a; usize::try_from(len).unwrap()]).unwrap(); std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap(); };
-    for wrong in ["nothing", "an old cue file", "the record is empty", "the record is garbage", "the record is gone"] {
+    for wrong in ["nothing", "an old cue file", "the record is empty", "the record is garbage", "the record is gone", "export.pdb of the sync before"] {
         for (what, tracks, want) in [("nothing else changed", after(), &whole), ("another song edited", later(), &last)] {
             let stick = place.join(format!("{wrong}, {what}"));
             copy_of(&place.join("whole"), &stick);
@@ -182,11 +190,13 @@ fn the_new_version_gets_them_back() {
                 "the record is empty" => std::fs::write(stick.join(RECORD), b"").unwrap(),
                 "the record is garbage" => garbage(&stick),
                 "the record is gone" => std::fs::remove_file(stick.join(RECORD)).unwrap(),
+                "export.pdb of the sync before" => copy_of(&place.join("old/PIONEER/rekordbox/export.pdb"), &stick.join("PIONEER/rekordbox/export.pdb")),
                 _ => {}
             }
+            let was = differs(&stick, &whole);
             let first = tried(&stick, &tracks, 3);
             let found = differs(&stick, want);
-            eprintln!("REAL whole | {wrong} | {what}: {first} | {found} | and again: {}", tried(&stick, &tracks, 1));
+            eprintln!("REAL whole | before: {was} | {wrong} | {what}: {first} | {found} | and again: {}", tried(&stick, &tracks, 1));
         }
     }
     for case in cases() {
