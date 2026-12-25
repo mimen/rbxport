@@ -20,6 +20,8 @@ pub mod ext_pdb;
 pub mod flac_seek;
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
+mod fork_recover; // fork: pulled sticks
+pub use fork_recover::before_sync; // fork: pulled sticks
 pub mod fork_sources; // fork: remote-usb
 mod fork_window; // fork: fast-write
 pub mod manifest;
@@ -1748,7 +1750,7 @@ fn export_cancellable_inner(
         check_catalog_revision(destination, expected)?;
         publication
     } else {
-        recover_checked(destination, expected_volume)?;
+        before_sync(destination, expected_volume)?; // fork: pulled sticks
         rbl_core::durable::Publication::new_bound(destination, PUBLICATION, expected_volume)?
     };
     if let Some(volume) = expected_volume { volume.check(destination)?; }

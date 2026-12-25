@@ -627,7 +627,7 @@ fn write_in_tries<R: Runtime>(
         reservation.check(stick)?;
         // Playlists that were reviewed are written over as they are, as upstream does.
         if reservation.catalog_revision.is_none() {
-            rbl_export::recover(stick).map_err(|e| AppError::internal(e.to_string()))?;
+            rbl_export::before_sync(stick, None).map_err(|e| AppError::internal(e.to_string()))?;
         }
         let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick, packs)?, probe: converts, library_context: library_context.map(str::to_owned) };
         // One that was pulled meanwhile looked empty.

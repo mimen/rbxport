@@ -2,6 +2,7 @@
 //! rename and the containing directory flushed afterwards on Unix.
 use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
+pub use crate::fork_keep::{back_without, BackWithout}; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -960,7 +961,7 @@ impl Publication {
         };
         let mut gone = Vec::new();
         for (to, from) in moves.iter().filter(|(to, _)| !entries.iter().any(|entry| publish_as(journal, entry) == **to)) {
-            if !move_back(to, from, check)? { gone.push(from.display().to_string()); }
+            if !move_back(to, from, check)? { gone.push(from.clone()); }
         }
         for entry in entries.iter().rev() {
             if !root_unchanged(root, &root_handle)? {
@@ -968,14 +969,14 @@ impl Publication {
             }
             let path = publish_as(journal, entry);
             if let Some(from) = moves.get(&path) {
-                if !move_back(&path, from, check)? { gone.push(from.display().to_string()); }
+                if !move_back(&path, from, check)? { gone.push(from.clone()); }
                 continue;
             }
             check(&path, RecoveryPoint::Before)?;
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
             // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps those below.
             if retire {
-                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? && !is_appledouble(&path) { gone.push(path.display().to_string()); }
+                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? && !is_appledouble(&path) { gone.push(path.clone()); }
                 check(&path, RecoveryPoint::After)?;
                 continue;
             }
@@ -1006,7 +1007,7 @@ impl Publication {
             }
         }
         if retire { Self::retire(root, journal)?; }
-        if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(format!("The previous library is back, without {}. Sync again to write what is missing", gone.join(", ")))) }
+        if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(BackWithout { lost: gone })) }
     }
     /// An explicit device edit bound to an already selected existing volume.
     /// Unlike export startup, it must not recover or discard prior export state.

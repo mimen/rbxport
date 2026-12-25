@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::stick::{on, set_time, weight, State, Stick, Thing, FREED, LATE, OLD, STAGED};
-use crate::durable::{is_device_changed, Publication};
+use crate::durable::{back_without, is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
@@ -260,7 +260,7 @@ struct Found {
     named: Option<String>,
     /// A sync that was rightly refused: see [`refused_for_room`].
     limit: Option<&'static str>,
-    /// How many times it was asked to recover before it did.
+    /// How many syncs it takes until one goes through.
     tries: usize,
     /// Whether the new set was to be verified, so that a refusal makes a difference.
     asked: bool,
@@ -281,18 +281,24 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &pull.state);
     (stick.room, stick.watch, stick.intent) = (room(plan, &pull.state), watch, LATE + 1000);
+    let mut stopped = 0;
     let (mut said, mut stick) = on(stick, || {
         let mut said = Vec::new();
         for _ in 0..4 {
             match recover(&root, plan, refuse, &mut found.asked) {
                 Ok(()) => return (true, said),
-                Err(error) => said.push(error.to_string()),
+                Err(error) => {
+                    // The sync goes on after this one: `before_sync` in the exporter.
+                    if back_without(&error).is_none() { stopped += 1; }
+                    said.push(error.to_string());
+                }
             }
         }
         (false, said)
     });
     found.next = std::mem::take(&mut stick.states);
-    found.tries = said.1.len() + usize::from(said.0);
+    found.tries = stopped + 1;
+    if said.0 && stopped > 0 && !refuse { found.wrong.push(format!("one more sync is not enough: {}", said.1.join(" THEN "))); }
     stick.watch = false;
     if !said.0 {
         said.1.dedup();
@@ -417,7 +423,7 @@ struct Tally {
     limits: BTreeMap<String, usize>,
     /// What recovery said was lost, and was.
     named: BTreeMap<String, usize>,
-    /// How often it took so many tries to recover.
+    /// How often it took so many syncs. More than one only for a set that is made not to verify.
     tries: BTreeMap<usize, usize>,
 }
 
@@ -449,7 +455,7 @@ impl Tally {
 
     fn report(&self, plan: &Plan) -> String {
         let mut report = format!("{}: {} states of the sync, {} in all, {} left, {} faults\n", plan.name, self.states, self.seen.len(), self.left.len(), self.wrong.len());
-        report += &format!("  recovered after so many tries: {:?}\n", self.tries);
+        report += &format!("  so many syncs until one went through: {:?}\n", self.tries);
         for (lost, count) in &self.named { report += &format!("  named as lost, {count} times: {lost}\n"); }
         for (why, count) in &self.limits { report += &format!("  known limit, {count} states: {why}\n"); }
         for (why, trails) in &self.wrong {

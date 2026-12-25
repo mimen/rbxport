@@ -105,6 +105,28 @@ fn remove(path: &Path) -> std::io::Result<()> {
     in_stored_form(path, |path| std::fs::remove_file(path)).map_err(at("remove", path))
 }
 
+/// The previous library is back on the stick, but for files that a pull had
+/// taken off it. The stick is sound again: a sync writes what it needs of them.
+#[derive(Debug)]
+pub struct BackWithout {
+    pub lost: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for BackWithout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lost: Vec<_> = self.lost.iter().map(|path| path.display().to_string()).collect();
+        write!(f, "The previous library is back, without {}. Sync again to write what is missing", lost.join(", "))
+    }
+}
+
+impl std::error::Error for BackWithout {}
+
+/// What the previous library came back without, when that is all that `error` says.
+#[must_use]
+pub fn back_without(error: &std::io::Error) -> Option<&[PathBuf]> {
+    error.get_ref()?.downcast_ref::<BackWithout>().map(|back| &*back.lost)
+}
+
 // ---- What recovery keeps in the journal ----
 
 /// Files on their way out of the journal. Each has a second copy elsewhere in it until it has arrived.

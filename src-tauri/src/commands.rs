@@ -2370,7 +2370,7 @@ impl ExportSelection {
             rbl_export::check_my_tags_before_recovery(destination, &self.my_tags, Some(volume)).map_err(|e| sync_error(&e))?;
         }
         if let Some(volume) = recover_with {
-            rbl_export::recover_bound(destination, volume).map_err(|e| AppError::internal(e.to_string()))?;
+            rbl_export::before_sync(destination, Some(volume)).map_err(|e| AppError::internal(e.to_string()))?; // fork: pulled sticks
         }
         if delete_unlisted_music {
             return Ok(std::borrow::Cow::Borrowed(self));
