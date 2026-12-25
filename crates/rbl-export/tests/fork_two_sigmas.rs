@@ -125,7 +125,9 @@ fn syncs_to_exfat(songs: fn(&Path, &[&str]) -> Vec<SourceTrack>) {
     assert!(left.exists());
     sync(&at, &songs(dir.path(), &BEFORE)).unwrap();
     sync(&at, &songs(dir.path(), &AFTER)).unwrap();
-    drop(stick);
+    // Ejected, not pulled: nothing checks the volume before macOS mounts it again.
+    assert!((0..10).any(|_| hdiutil(&["detach", "-quiet", at.to_str().unwrap()]) || { std::thread::sleep(std::time::Duration::from_secs(1)); false }));
+    std::mem::forget(stick);
     // Plugged in again, macOS has forgotten what it knew and reads what is there.
     let _stick = plug_in();
     folders(&at);

@@ -20,6 +20,18 @@ fn run(program: &str, args: &[&str]) -> String {
     String::from_utf8(done.stdout).unwrap()
 }
 
+/// What a checker of macOS ends with, within a minute: on a damaged volume one can go on for good.
+fn checker(program: &str, args: &[&str]) -> Option<i32> {
+    let mut check = Command::new(program).args(args).stdout(std::process::Stdio::null()).spawn().unwrap();
+    for _ in 0..600 {
+        if let Some(done) = check.try_wait().unwrap() { return done.code(); }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    check.kill().unwrap();
+    check.wait().unwrap();
+    panic!("{program} {args:?} took more than a minute");
+}
+
 fn attach(args: &[&str], image: &Path) -> String {
     let said = run("hdiutil", &[&["attach", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage"], args, &[image.to_str().unwrap()]].concat());
     said.split_whitespace().next().unwrap().to_owned()
@@ -350,8 +362,9 @@ fn a_new_folder_that_a_repair_met_in_the_journal_is_where_it_belongs_too() {
     }
     assert_eq!(astray(), ["JOURNAL/C/NEW"]);
     let image_file = image.path();
-    run("/sbin/fsck_msdos", &["-y", image_file.to_str().unwrap()]);
+    checker("/sbin/fsck_msdos", &["-y", image_file.to_str().unwrap()]);
     assert_eq!(astray(), Vec::<String>::new(), "after the repair");
+    assert_eq!(checker("/sbin/fsck_msdos", &["-n", image_file.to_str().unwrap()]), Some(0), "the repaired stick is not mounted");
     {
         let stick = image.mount();
         Publication::recover(&stick.0, JOURNAL).unwrap();

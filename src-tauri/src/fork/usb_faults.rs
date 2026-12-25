@@ -1177,7 +1177,7 @@ async fn a_stick_really_pulled_is_said_in_plain_words_or_has_it_all() {
         println!("{case}: {:?}", outcome.as_ref().map(|_| "done"));
         let pulled = if stage == "no stage" { pull(&stick.mount) } else { gone.1.recv_timeout(Duration::from_secs(30)).unwrap() };
         assert!(pulled, "{case}: it was not pulled");
-        stick.plug_in();
+        stick.plug_in_again();
         if let Err(error) = outcome {
             cut += 1;
             if !error.message.starts_with("The USB was disconnected during the sync.") { wrong.push(format!("{case}: it said {error:?}")); }

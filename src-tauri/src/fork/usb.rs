@@ -1225,7 +1225,7 @@ mod tests {
             }
         }
 
-        pub struct Stick { _dir: tempfile::TempDir, image: PathBuf, pub mount: PathBuf }
+        pub struct Stick { _dir: tempfile::TempDir, image: PathBuf, pub mount: PathBuf, fsck: &'static str }
         impl Stick {
             pub fn new(format: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
@@ -1233,13 +1233,33 @@ mod tests {
                 std::fs::create_dir_all(&mount).unwrap();
                 let hdiutil = |args: &[&std::ffi::OsStr]| assert!(Command::new("hdiutil").args(args).status().unwrap().success());
                 hdiutil(&["create".as_ref(), "-quiet".as_ref(), "-size".as_ref(), "120m".as_ref(), "-fs".as_ref(), format.as_ref(), "-volname".as_ref(), "FORKTEST".as_ref(), "-o".as_ref(), image.as_ref()]);
-                let stick = Self { _dir: dir, image, mount };
+                let stick = Self { _dir: dir, image, mount, fsck: if format == "ExFAT" { "/sbin/fsck_exfat" } else { "/sbin/fsck_msdos" } };
                 stick.plug_in();
                 stick
             }
 
             pub fn plug_in(&self) {
                 assert!(Command::new("hdiutil").args(["attach", "-quiet", "-nobrowse", "-mountpoint"]).arg(&self.mount).arg(&self.image).status().unwrap().success());
+            }
+
+            /// After a pull: macOS mounts the stick only once a check finds nothing, and what it finds is repaired first.
+            pub fn plug_in_again(&self) {
+                let attached = Command::new("hdiutil").args(["attach", "-nobrowse", "-nomount"]).arg(&self.image).output().unwrap();
+                assert!(attached.status.success());
+                let volume = String::from_utf8(attached.stdout).unwrap().lines().last().unwrap().split_whitespace().next().unwrap().to_owned();
+                let check = |how: &str| {
+                    let mut check = Command::new(self.fsck).args([how, &volume]).stdout(std::process::Stdio::null()).spawn().unwrap();
+                    for _ in 0..600 {
+                        if let Some(done) = check.try_wait().unwrap() { return done.success(); }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let _ = (check.kill(), check.wait());
+                    false
+                };
+                let sound = check("-n") || { check("-y"); check("-n") };
+                assert!(Command::new("hdiutil").args(["detach", "-quiet", &volume]).status().unwrap().success());
+                assert!(sound, "the check still finds something, so the stick is not mounted");
+                self.plug_in();
             }
 
             fn contents(&self) -> BTreeMap<String, String> { contents(&self.mount) }
