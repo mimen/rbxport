@@ -444,7 +444,10 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
 /// The files recovery named as lost, when the stick has the old set but for those:
 /// each is gone, or is the new set's. One that reads as anything else is never let pass.
 fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
-    let said = said.iter().find_map(|said| said.strip_prefix("The previous library is back, without ")?.strip_suffix(". Sync again to write what is missing"))?;
+    let of = |said: &'_ String, start: &str, end: &str| said.strip_prefix(start)?.strip_suffix(end).map(str::to_owned);
+    // Where only covers are named, either set can be there.
+    let (said, covers) = said.iter().find_map(|said| of(said, "The previous library is back, without ", ". Sync again to write what is missing").map(|said| (said, false))
+        .or_else(|| of(said, "An interrupted sync may have left an older cover, or none, at ", ". Sync again to write it").map(|said| (said, true))))?;
     let mut whole = left.clone();
     for path in said.split(", ").map(PathBuf::from) {
         let there = bytes_at(left, &path);
@@ -454,7 +457,7 @@ fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
         let bytes = plan.old.get(&path).or_else(|| if renamed { plan.new.get(&path) } else { None })?;
         whole.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    which(&whole, plan).is_ok_and(|set| set.starts_with("old")).then(|| said.to_owned())
+    which(&whole, plan).is_ok_and(|set| covers || set.starts_with("old")).then_some(said)
 }
 
 /// What following one state gave.
@@ -1165,6 +1168,58 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
 #[test]
 fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
     pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
+}
+
+/// v1.14.1 moves a finished journal into a folder made for it. When the old name stayed as well, recovery deleted the journal by
+/// that one, and its place counted as free under the other. The next sync then deleted by that whatever had come there.
+#[test]
+fn a_journal_that_an_older_version_finished_with_is_found_by_its_other_name() {
+    for plan in plans() {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for mut pull in pulled(&plan).into_iter().filter(|pull| doubled(pull, true)) {
+            let Some(name) = pull.state.keys().find(|path| path.components().count() == 1 && path.to_string_lossy().starts_with(".rbxport-retired-")).cloned() else { continue };
+            if !matches!(pull.state.remove(&name), Some(Thing::SameFolder(_))) { continue; }
+            pull.state.insert(name.join("completed"), Thing::SameFolder(JOURNAL.into()));
+            pull.state.insert(name, Thing::Folder);
+            assert_eq!(follow(&pull, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}: {}", plan.name, pull.trail);
+            tried += 1;
+        }
+        assert!(tried > 0, "{}: no such pull", plan.name);
+    }
+}
+
+/// A sync pulled at its very end, whose libraries another program wrote then, or only have a late time in a journal of an older version.
+/// Recovery takes the previous files that it keeps out of the journal, one by one, and is pulled in between. The next one must not stop
+/// for want of one of them.
+#[test]
+fn a_recovery_pulled_while_it_puts_the_previous_files_by_is_finished_by_the_next() {
+    let plans: Vec<Plan> = plans().into_iter().filter(|plan| ["a sync", "a sync, on FAT"].contains(&&*plan.name)).collect();
+    std::thread::scope(|scope| for plan in &plans { for (older, end) in [(false, ", then both libraries rewritten"), (true, ", times moved")] {
+        scope.spawn(move || {
+            let (synced, mut tried, mut wrong) = (Mutex::new(HashSet::new()), 0, BTreeMap::<String, Vec<String>>::new());
+            for mut pull in pulled(plan).into_iter().filter(|pull| pull.trail.contains(" rename to .rbxport-retired") && pull.trail.ends_with(end)) {
+                for (path, thing) in &mut pull.state {
+                    let Thing::File { bytes, .. } = thing else { continue };
+                    if !older || !path.ends_with("publication.json") { continue; }
+                    let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+                    for entry in &mut entries { entry.retain(|field, _| ["path", "present", "had_target", "exact"].contains(&field.as_str())); }
+                    *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+                }
+                let first = follow(&pull, plan, false, true, &synced);
+                for why in &first.wrong { wrong.entry(why.clone()).or_default().push(pull.trail.clone()); }
+                for (state, at) in first.next.into_iter().filter(|(_, at)| at.contains("/recovered-1/previous/")) {
+                    for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                        tried += 1;
+                        let trail = format!("{} > {at}{how}", pull.trail);
+                        for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
+                    }
+                }
+            }
+            eprintln!("{}, older: {older}: {tried} tried", plan.name);
+            assert!(tried > 0, "{}, older: {older}: no such pull", plan.name);
+            assert!(wrong.is_empty(), "{}, older: {older}: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
+        });
+    } });
 }
 
 /// What settling another program's changes takes off the library goes to a folder of its own, file by file.
