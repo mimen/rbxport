@@ -692,3 +692,54 @@ fn what_is_left_of_a_refused_stick_is_written_for_the_newer_version() {
     std::fs::write("/tmp/rbx-way-back-refused.json", serde_json::to_vec(&refused).unwrap()).unwrap();
     eprintln!("WAYBACK read {} sticks, refused {} for good, {} of them with .incomplete", pulls.len(), refused.len(), refused.iter().filter(|pull| pull.trail.starts_with("with .")).count());
 }
+
+fn way_back(plan: &Plan, what: &str) -> String { format!("/tmp/rbx-way-back-{what}-{}.json", plan.name.replace(' ', "-")) }
+
+/// Every stick a pull left, as this version leaves it: refused, recovered, and synced after that. For `burn/w-speed-back-new4`.
+#[test]
+fn what_is_left_of_every_stick_is_written_for_the_newer_version() {
+    for plan in plans() {
+        let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(way_back(&plan, "pulled")).unwrap()).unwrap();
+        let mut left = Vec::new();
+        let mut told: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for pull in &pulls {
+            let new = LIBRARIES.iter().filter(|library| bytes_at(&pull.state, Path::new(library)).is_some_and(|bytes| bytes.starts_with(b"new"))).count();
+            let at = if pull.state.contains_key(Path::new(JOURNAL)) { format!("in the switch, {new} of 2 switched") } else { "outside the switch".to_owned() };
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let mut stick = Stick::lay_out(&root, &pull.state);
+            (stick.room, stick.watch, stick.intent) = (room(&plan, &pull.state), false, LATE + 1000);
+            let ((through, mut said), stick) = on(stick, || {
+                let mut said = Vec::new();
+                for _ in 0..4 {
+                    match recover(&root, &plan, false, &mut false) {
+                        Ok(()) => return (true, said),
+                        Err(error) => said.push(error.to_string()),
+                    }
+                }
+                (false, said)
+            });
+            said.dedup();
+            let said = said.join(" THEN ");
+            let state = stick.state();
+            let mut keep = |state: State, group: String| {
+                told.entry(group.clone()).or_insert_with(|| (0, pull.trail.clone())).0 += 1;
+                left.push(Pull { state, trail: format!("{group} | {said} | {}", pull.trail) });
+            };
+            if !through {
+                let mark = if state.contains_key(&Path::new(JOURNAL).join(".incomplete")) { "with .incomplete" } else { "without .incomplete" };
+                keep(state, format!("{at}, refused {mark}"));
+                continue;
+            }
+            let set = |state: &State| which(state, &plan).map_or_else(|why| format!("MIXED, {why}"), |set| format!("the {set} set"));
+            keep(state.clone(), format!("{at}, recovered: {}", set(&state)));
+            let (done, stick) = on(stick, || sync(&root, &plan, &[], false));
+            let state = stick.state();
+            let end = match done { Ok(()) => set(&state), Err(error) if refused_for_room(&plan, &error).is_some() => "refused for room".to_owned(), Err(error) => format!("FAILS, {error}") };
+            keep(state, format!("{at}, recovered and synced: {end}"));
+        }
+        std::fs::write(way_back(&plan, "left"), serde_json::to_vec(&left).unwrap()).unwrap();
+        eprintln!("WAYBACK {} | read {} sticks, wrote {}", plan.name, pulls.len(), left.len());
+        for (kind, (count, trail)) in told { eprintln!("WAYBACK {} | {count:4} x {kind} | first at {trail}", plan.name); }
+    }
+}
