@@ -918,6 +918,14 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     Ok(true)
 }
 
+/// Whether the set can go back though an older version gave up on it. That version left the name of a new file which the
+/// pull had lost, in `note`, and put a copy of the previous one in its place, which another program can have written to
+/// since. A repair that has begun goes on by itself.
+pub(crate) fn old_one_is_here(root: &Path, journal: &Path, note: &Path) -> std::io::Result<bool> {
+    let path = PathBuf::from(String::from_utf8_lossy(&std::fs::read(note)?).into_owned());
+    Ok(!journal.join(".rejected").try_exists()? && (!root.join(&path).try_exists()? || readable(&previous(journal, &path)?)?))
+}
+
 /// Notes that the old libraries are back, when the step a rollback undid at `path` was the first of theirs. From here on
 /// it takes away what only the new ones list.
 pub(crate) fn note_again<'a>(journal: &Path, path: &Path, mut paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
@@ -2058,6 +2066,32 @@ mod tests {
                 assert!(!root.path().join(".journal").exists());
             }
         }
+    }
+
+    /// Where a pull lost the new file, the released version puts a copy of the previous one back, and never goes on.
+    #[test]
+    fn a_journal_an_older_version_gave_up_on_goes_back() {
+        for (done, path) in [(1, SONG), (2, CUES), (4, LIBRARY), (5, RECORD)] {
+            let root = pulled(done, |root, journal| {
+                std::fs::remove_file(root.join(path)).unwrap();
+                let previous = journal.join(".previous").join(path);
+                if previous.exists() { std::fs::copy(previous, root.join(path)).unwrap(); }
+                put(journal, ".incomplete", path.as_bytes());
+            });
+            Publication::recover(root.path(), ".journal").unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!([SONG, CUES, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), [None, Some(&b"old cues"[..]), Some(b"old library"), Some(b"old record"), Some(b"old song")].map(|bytes| bytes.map(<[u8]>::to_vec)), "{path}");
+            assert!(!root.path().join(".journal").exists(), "{path}");
+        }
+        // Another program can have written to that copy since.
+        let root = pulled(4, |root, journal| {
+            std::fs::write(root.join(LIBRARY), b"their library").unwrap();
+            std::fs::File::options().write(true).open(root.join(LIBRARY)).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+            put(journal, ".incomplete", LIBRARY.as_bytes());
+        });
+        assert!(crate::durable::is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+        Publication::set_aside(root.path(), ".journal", &root.path().join("PIONEER/rbxport/recovered-1")).unwrap();
+        assert_eq!([SONG, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), [&b"song"[..], b"their library", b"old record", b"old song"].map(|bytes| Some(bytes.to_vec())), "it can list the songs of either set");
+        assert!(!root.path().join(".journal").exists());
     }
 
     #[test]

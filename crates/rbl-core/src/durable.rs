@@ -1459,6 +1459,12 @@ impl Publication {
         let moves = Self::moves(journal)?;
         let incomplete = journal.join(".incomplete");
         if incomplete.try_exists()? {
+            // fork: pulled sticks. An older version stopped at this file for good.
+            if mode == FinishMode::Replay && fork_keep::old_one_is_here(root, journal, &incomplete)? {
+                fork_keep::Digests::of(journal)?.note(journal)?;
+                fork_keep::mark_rollback(journal)?;
+                return Self::go_back(root, journal, mode);
+            }
             return Err(std::io::Error::other(format!(
                 "Publication image was lost for {}; recovery data was retained",
                 String::from_utf8_lossy(&std::fs::read(incomplete)?)
