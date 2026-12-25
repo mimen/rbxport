@@ -424,6 +424,7 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
         };
         let mut to = to;
         // The first piece decides whether this is still the song that was warmed.
+        let mut failures = 0;
         let first = match song.piece(from / PIECE) {
             Some(piece) => {
                 // The answer ends where what is held ends, and the player asks for what it needs next. On an
@@ -433,7 +434,14 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
                 }
                 piece
             }
-            None => match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
+            None => match loop {
+                match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
+                    // Outlasts a line that breaks for a moment, as `play` does. A player that is refused asks 300 times a second.
+                    Err(Lost::Gone) if failures < 3 => failures += 1,
+                    came => break came,
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            } {
                 Ok(song) => match song.piece(from / PIECE) {
                     Some(piece) => piece,
                     None => return unreachable(),
@@ -959,6 +967,39 @@ mod tests {
         for _ in 0..5 { let _ = near.ask("7", "t", None, 0, Some(0), true).await; }
         // One may be late on a busy Mac.
         assert!(asked.lock().len() <= before + 6, "{} for 5", asked.lock().len() - before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_is_not_refused_while_the_line_breaks_for_a_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (host, _) = moody(song, |_| "one", |_, _| Duration::ZERO).await;
+        // The line to the host. While it is broken, every connection on it is closed.
+        let (breaks, broken) = tokio::sync::watch::channel(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move {
+            while let Ok((mut here, _)) = listener.accept().await {
+                let (host, mut broken) = (host.clone(), broken.clone());
+                tokio::spawn(async move {
+                    let mut there = tokio::net::TcpStream::connect(host).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        _ = broken.wait_for(|broken| *broken) => {}
+                        _ = tokio::io::copy_bidirectional(&mut here, &mut there) => {}
+                    }
+                });
+            }
+        });
+        // What is held has played, and the player asks for what comes next.
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        breaks.send(true).unwrap();
+        let next = tokio::spawn(async move { read(&base, Some("bytes=65536-131071")).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        breaks.send(false).unwrap();
+        let (status, got) = next.await.unwrap();
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(got, bytes[65_536..131_072]);
     }
 
     /// Plays of track 7, each with the name the page gives it.
