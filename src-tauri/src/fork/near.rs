@@ -312,12 +312,27 @@ impl Near {
     }
 
     /// Meets a song that someone waits for and nobody warmed. Its end is asked
-    /// for together with its start, so a format whose player needs both waits once.
-    async fn open(&self, key: &str, track: &str, token: &str) -> Result<Arc<Song>, Lost> {
-        let (start, end) = (self.hold(key, track, token, 0, 0, true), self.end(track, token));
+    /// for together with its start, so a format whose player needs both waits
+    /// once. What is still to come after the first piece is returned.
+    async fn open(&self, key: &str, track: &str, token: &str) -> Result<(Arc<Song>, Line), Lost> {
+        let start = async {
+            let (song, response) = self.ask(track, token, None, 0, None, true).await?;
+            let song = Arc::new(song.ok_or(Lost::Gone)?);
+            self.remember(key, Arc::clone(&song));
+            let pieces = Pieces { song: Arc::clone(&song), index: 0, waiting: Vec::new() };
+            let mut line = Line::Open { end: song.size.saturating_sub(1) / PIECE, response, pieces };
+            while !song.has(0) {
+                if line.next(&song).await.is_err() {
+                    line = Line::Idle;
+                    break;
+                }
+            }
+            Ok::<_, Lost>((song, line))
+        };
+        let end = self.end(track, token);
         tokio::pin!(start, end);
         let mut came = None;
-        let song = loop {
+        let (song, line) = loop {
             tokio::select! {
                 song = &mut start => break song?,
                 got = &mut end, if came.is_none() => came = Some(got),
@@ -332,7 +347,7 @@ impl Near {
                 }
             }
         }
-        Ok(song)
+        Ok((song, line))
     }
 
     /// The last bytes of a track, where they begin, and which recording they are of.
@@ -346,7 +361,7 @@ impl Near {
     }
 
     /// Fetches pieces `first..=last` unless they are held.
-    async fn hold(&self, key: &str, track: &str, token: &str, first: u64, last: u64, awaited: bool) -> Result<Arc<Song>, Lost> {
+    async fn hold(&self, key: &str, track: &str, token: &str, first: u64, last: u64) -> Result<Arc<Song>, Lost> {
         let known = self.known(key);
         if let Some(song) = &known {
             let last = last.min(song.size.saturating_sub(1) / PIECE);
@@ -354,7 +369,7 @@ impl Near {
                 return Ok(Arc::clone(song));
             }
         }
-        let (new, mut response) = self.ask(track, token, known.as_deref(), first * PIECE, Some((last + 1) * PIECE - 1), awaited).await?;
+        let (new, mut response) = self.ask(track, token, known.as_deref(), first * PIECE, Some((last + 1) * PIECE - 1), false).await?;
         let song = match (new, known) {
             (Some(new), _) => {
                 let new = Arc::new(new);
@@ -550,10 +565,10 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
     let name = super::server::query_value(request.uri(), "play");
     // Twice, because a song replaced since it was warmed starts over as the new one.
     for _ in 0..2 {
-        let song = match near.known(&key) {
-            Some(song) => song,
+        let (song, line) = match near.known(&key) {
+            Some(song) => (song, Line::Idle),
             None => match near.open(&key, &track, &token).await {
-                Ok(song) => song,
+                Ok(met) => met,
                 Err(Lost::Said(response)) => return *response,
                 Err(_) => return unreachable(),
             },
@@ -575,7 +590,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
         // An answer that asks nothing of the host ends where what is held ends, and the player asks for what
         // it needs next. On an answer that stops coming it would first wait 50 ms.
         let gap = (from / PIECE..=to / PIECE).find(|index| !song.has(*index));
-        let mut reader = Reader { near: Arc::clone(&near), song: Arc::clone(&song), track: track.clone(), token: token.clone(), end: to / PIECE, line: Line::Idle, failures: 0 };
+        let mut reader = Reader { near: Arc::clone(&near), song: Arc::clone(&song), track: track.clone(), token: token.clone(), end: to / PIECE, line, failures: 0 };
         let to = match gap {
             Some(gap) if !whole && held.is_some() => gap * PIECE - 1,
             Some(gap) if !whole => to.min((gap + ANSWER_PIECES) * PIECE - 1),
@@ -680,7 +695,7 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
                 return;
             }
             let key = key(&track, &token);
-            let Ok(song) = near.hold(&key, &track, &token, 0, 0, false).await else { return };
+            let Ok(song) = near.hold(&key, &track, &token, 0, 0).await else { return };
             if near.warm_gen.load(Ordering::Relaxed) != generation {
                 return;
             }
@@ -688,11 +703,11 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
             let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
             // Sound begins after the tag, which holds the cover and can be long.
             if (1..=last).contains(&sound) {
-                let _ = near.hold(&key, &track, &token, sound, sound, false).await;
+                let _ = near.hold(&key, &track, &token, sound, sound).await;
             }
             let end = end_needed(&head);
             if end > 0 {
-                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last, false).await;
+                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last).await;
             }
         });
     }
@@ -1043,9 +1058,25 @@ mod tests {
         let base = near(&target).await;
         assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
         // They go out together, so either may arrive first.
-        assert!(asked.lock()[..2].contains(&"0-65535".into()) && asked.lock()[..2].contains(&"-131072".into()), "{asked:?}");
+        assert!(asked.lock()[..2].contains(&"0-".into()) && asked.lock()[..2].contains(&"-131072".into()), "{asked:?}");
         assert_eq!(read(&base, Some("bytes=983040-999999")).await.1, bytes[983_040..]);
         assert!(!asked.lock().iter().any(|range| range.starts_with("983040")), "the end is here already: {asked:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rest_of_a_song_nobody_warmed_comes_with_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(20)).await;
+        let base = near(&target).await;
+        // As WebKit asks.
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        assert_eq!(read(&base, Some("bytes=0-999999")).await.1, bytes[..65_536]);
+        assert_eq!(read(&base, Some("bytes=65536-999999")).await.1, bytes[65_536..589_824]);
+        let mut asked: Vec<_> = asked.lock().iter().filter(|range| *range != "0-0").cloned().collect();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked, ["-131072", "0-"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1239,6 +1270,8 @@ mod tests {
         assert_eq!(play(&base, "a", "bytes=0-9").await.1, [1; 10]);
         std::fs::write(&song, vec![2_u8; 300_000]).unwrap();
         *revision.lock() = "two".into();
+        // What was under way when it was replaced is the first recording, for as long as that is kept.
+        tokio::time::sleep(PARKED + Duration::from_millis(100)).await;
         // The player asks for a song in parts, and takes them for one song.
         let (status, bytes) = play(&base, "a", "bytes=200000-200009").await;
         assert!(!status.is_success() && !bytes.contains(&2), "{status} {bytes:?}");
