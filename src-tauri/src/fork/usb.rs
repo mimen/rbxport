@@ -672,7 +672,16 @@ fn write_from_host<R: Runtime>(
     };
     // On its own time: the stick is done, and Cancel wants an answer.
     std::thread::spawn(fetch::prune);
-    result
+    result.map_err(|error| pulled(stick, error))
+}
+
+/// A stick that went away between two steps fails the next one with the system's words for a missing file.
+fn pulled(stick: &Path, error: AppError) -> AppError {
+    let gone = std::fs::metadata(stick).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !gone || matches!(error.kind, ErrorKind::Cancelled) || error.message.starts_with("The USB was disconnected") {
+        return error;
+    }
+    AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync. Plug it back in and sync again; the sync picks up from there.").with_detail(error.full_message())
 }
 
 #[derive(Deserialize)]

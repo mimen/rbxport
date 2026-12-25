@@ -767,3 +767,23 @@ async fn a_stick_whose_record_cannot_be_read_is_not_taken_for_an_empty_one() {
     export(2).await.unwrap().unwrap();
     assert_eq!(contents(world.stick.path()).keys().filter(|path| path.ends_with(".wav")).count(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pulled_stick_is_said_in_plain_words_at_any_moment() {
+    for at in [0, 1, 3, 9] {
+        let (stick, seen) = (Arc::new(parking_lot::Mutex::new(PathBuf::new())), AtomicUsize::new(0));
+        let mounted = Arc::clone(&stick);
+        let world = World::new(move |_, _| {
+            if seen.fetch_add(1, Ordering::SeqCst) == at {
+                let stick = mounted.lock();
+                std::fs::rename(&*stick, stick.with_extension("pulled")).unwrap();
+            }
+            None
+        }).await;
+        *stick.lock() = world.stick.path().to_path_buf();
+        let outcome = world.sync().await;
+        let _ = std::fs::rename(world.stick.path().with_extension("pulled"), world.stick.path());
+        let said = outcome.unwrap_err().message;
+        assert!(said.starts_with("The USB was disconnected during the sync."), "pulled at request {at}: {said}");
+    }
+}
