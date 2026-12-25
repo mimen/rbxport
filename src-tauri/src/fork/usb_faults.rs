@@ -32,8 +32,9 @@ struct World {
 }
 
 /// `contents`, with each cover under the song it is of: the number a cover gets depends on what the stick held before.
+/// The songs' ä has one spelling here. exFAT gives it back as two characters, APFS as it was written.
 fn held(stick: &Path) -> std::collections::BTreeMap<String, String> {
-    let mut held = contents(stick);
+    let mut held: std::collections::BTreeMap<_, _> = contents(stick).into_iter().map(|(path, hash)| (path.replace("a\u{308}", "\u{e4}"), hash)).collect();
     for track in rbl_export::Manifest::load(stick).iter().flat_map(|record| &record.tracks) {
         let Some((folder, name)) = track.artwork.trim_start_matches('/').rsplit_once('/') else { continue };
         let number: String = name.chars().filter(char::is_ascii_digit).collect();
@@ -44,6 +45,12 @@ fn held(stick: &Path) -> std::collections::BTreeMap<String, String> {
         }
     }
     held
+}
+
+/// The files that only one of two sticks has, or that are not the same.
+fn differ(here: &Path, there: &Path) -> Vec<String> {
+    let (here, there) = (held(here), held(there));
+    here.iter().filter(|(k, v)| there.get(*k) != Some(v)).chain(there.iter().filter(|(k, _)| !here.contains_key(*k))).map(|(k, _)| k.clone()).collect()
 }
 
 /// What the person is told, without the paths, which differ between the Macs.
@@ -99,9 +106,11 @@ impl World {
         rbl_backup::state_dir().join("cache/fork-remote").join(&self.host.name)
     }
 
-    /// Fills the stick from the client. One that takes over a minute hangs.
-    async fn sync(&self) -> AppResult<ExportReportDto> {
-        let (app, host, stick) = (self.client.handle().clone(), self.host.clone(), self.stick.path().to_str().unwrap().to_owned());
+    async fn sync(&self) -> AppResult<ExportReportDto> { self.sync_to(self.stick.path()).await }
+
+    /// Fills a stick from the client. One that takes over a minute hangs.
+    async fn sync_to(&self, stick: &Path) -> AppResult<ExportReportDto> {
+        let (app, host, stick) = (self.client.handle().clone(), self.host.clone(), stick.to_str().unwrap().to_owned());
         let path = stick.clone();
         let mut running = tokio::task::spawn_blocking(move || fill(&app, &host, Path::new(&stick)));
         if let Ok(done) = tokio::time::timeout(Duration::from_secs(60), &mut running).await {
@@ -153,8 +162,7 @@ impl World {
     async fn as_the_host_would(&self, outcome: &AppResult<ExportReportDto>, case: &str) {
         let (there, twin) = self.twin().await;
         assert_eq!(said(outcome), said(&there), "{case}: {outcome:?}");
-        let (here, there) = (held(self.stick.path()), held(twin.path()));
-        let differ: Vec<_> = here.iter().filter(|(k, v)| there.get(*k) != Some(v)).chain(there.iter().filter(|(k, _)| !here.contains_key(*k))).map(|(k, _)| k).collect();
+        let differ = differ(self.stick.path(), twin.path());
         assert!(differ.is_empty(), "{case}: not the host's: {differ:?}");
     }
 }
@@ -1140,13 +1148,15 @@ async fn a_stick_that_is_just_going_is_said_in_plain_words() {
     assert_eq!(said, [("its writes fail first", true, true), ("its folder stays", true, true), ("it stays and fails", false, true)]);
 }
 
-/// A stick that is really taken away, at moments all through the end of a
-/// sync. A folder stays where it was, as it does for a moment after a pull.
+/// A stick that is really taken away, at moments all through a sync. A folder
+/// stays where it was, as it does for a moment after a pull. The sync says so in
+/// plain words, and the next one makes the stick whole, or it was done, and then
+/// the stick has everything. The first case is a stick taken out after the sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stick_really_pulled_is_said_in_plain_words_or_has_it_all() {
     use tauri::Listener as _;
-    let mut wrong = Vec::new();
-    for (stage, wait) in [("copying", 0), ("database", 0), ("database", 30), ("database", 120), ("publishing", 0), ("finalizing", 0), ("finalizing", 100)] {
+    let (mut wrong, mut cut) = (Vec::new(), 0);
+    for (stage, wait) in [("no stage", 0), ("copying", 0), ("database", 0), ("database", 30), ("database", 120), ("publishing", 0), ("finalizing", 0), ("finalizing", 100)] {
         let case = format!("pulled {wait} ms into {stage}");
         let world = World::new(|_, _| None).await;
         let stick = Stick::new("ExFAT");
@@ -1156,27 +1166,29 @@ async fn a_stick_really_pulled_is_said_in_plain_words_or_has_it_all() {
             let now: Value = serde_json::from_str(event.payload()).unwrap();
             if now["state"] != stage || begun.fetch_add(1, Ordering::SeqCst) > 0 { return; }
             let (at, sent) = (at.clone(), sent.lock().clone());
-            std::thread::spawn(move || {
+            let going = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(wait));
                 sent.send(pull(&at)).unwrap();
             });
+            // A pull takes as long as this whole sync. At 0 ms the sync waits here until the stick is gone.
+            if wait == 0 { going.join().unwrap(); }
         });
-        let (app, host, at) = (world.client.handle().clone(), world.host.clone(), stick.mount.clone());
-        let outcome = tokio::task::spawn_blocking(move || fill(&app, &host, &at)).await;
-        assert!(gone.1.recv_timeout(Duration::from_secs(30)).unwrap(), "{case}: it was not pulled");
-        println!("{case}: {:?}", outcome.as_ref().map(|outcome| outcome.as_ref().map(|_| "done")));
-        match outcome {
-            Err(_) => wrong.push(format!("{case}: it panicked")),
-            Ok(Err(error)) if error.message.starts_with("The USB was disconnected during the sync.") => {}
-            Ok(Err(error)) => wrong.push(format!("{case}: it said {error:?}")),
-            Ok(Ok(_)) => {
-                stick.plug_in();
-                let (_, twin) = world.twin().await;
-                if rbl_export::recovery_pending(&stick.mount) || held(&stick.mount) != held(twin.path()) { wrong.push(format!("{case}: it said done, and the stick is not whole")); }
-            }
+        let outcome = world.sync_to(&stick.mount).await;
+        println!("{case}: {:?}", outcome.as_ref().map(|_| "done"));
+        let pulled = if stage == "no stage" { pull(&stick.mount) } else { gone.1.recv_timeout(Duration::from_secs(30)).unwrap() };
+        assert!(pulled, "{case}: it was not pulled");
+        stick.plug_in();
+        if let Err(error) = outcome {
+            cut += 1;
+            if !error.message.starts_with("The USB was disconnected during the sync.") { wrong.push(format!("{case}: it said {error:?}")); }
+            if let Err(error) = world.sync_to(&stick.mount).await { wrong.push(format!("{case}: the next sync said {error:?}")); }
         }
+        let (_, twin) = world.twin().await;
+        let (pending, differ) = (rbl_export::recovery_pending(&stick.mount), differ(&stick.mount, twin.path()));
+        if pending || !differ.is_empty() { wrong.push(format!("{case}: the stick is not whole, a repair is waiting: {pending}, not the host's: {differ:?}")); }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(cut >= 2, "only {cut} of the pulls came in the middle of a sync");
 }
 
 #[tokio::test(flavor = "multi_thread")]
