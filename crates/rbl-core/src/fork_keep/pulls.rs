@@ -889,7 +889,9 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
             let root = folder.path().canonicalize().unwrap();
             let mut stick = Stick::lay_out(&root, &state);
             stick.watch = false;
+            super::stick::SPELLED.set(Some([other, "K\u{f6}ln"]));
             let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+            super::stick::SPELLED.set(None);
             recovered.unwrap();
             let left = stick.state();
             assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, &plan, None)), Default::default(), "{other}: {}", pull.trail);
