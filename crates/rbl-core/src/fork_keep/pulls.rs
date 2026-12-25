@@ -719,3 +719,12 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// The sticks a pull during a sync leaves, for an older version to recover: `burn/w-speed-back-old`.
+#[test]
+fn the_sticks_a_pull_leaves_are_written_for_another_version() {
+    let mut pulls = pulled(&plans()[0]);
+    pulls.retain(|pull| !pull.trail.contains("rewritten") && !pull.trail.contains("times moved"));
+    std::fs::write("/tmp/rbx-way-back.json", serde_json::to_vec(&pulls).unwrap()).unwrap();
+    eprintln!("WAYBACK wrote {} sticks", pulls.len());
+}
