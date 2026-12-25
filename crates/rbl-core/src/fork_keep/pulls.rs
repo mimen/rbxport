@@ -268,7 +268,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
         let set = if text.starts_with("old") { &plan.old } else if text.starts_with("new") { &plan.new } else { return Err(format!("{library} is {text:?}")) };
         for (path, bytes) in set {
             let found = read(path);
-            if path.starts_with("Contents") && found.as_ref() != Some(bytes) {
+            if path.starts_with("Contents") && found.as_ref().map(|found| found.strip_prefix(b"written over: ").unwrap_or(found)) != Some(bytes) {
                 return Err(format!("{library} ({text}) lists {}, which is {:?}", path.display(), found.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())));
             }
             if path.starts_with("PIONEER/USBANLZ") && !found.is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("cues")) {
@@ -326,7 +326,10 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
     let logs = LOGS.map(PathBuf::from);
     let mut theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
     if theirs.contains(&Path::new(LIBRARIES[0])) { theirs.extend(logs.iter().map(PathBuf::as_path)); }
-    there.retain(|path, bytes| !theirs.contains(&path.as_path()) && guest_of(path).is_none() && !bytes.starts_with(b"written over: "));
+    // So does a song of ours that it wrote over, which stays as it is: see `guests_gone`.
+    let over: Vec<PathBuf> = there.iter().filter(|(_, bytes)| bytes.starts_with(b"written over: ")).map(|(path, _)| path.clone()).collect();
+    theirs.extend(over.iter().map(PathBuf::as_path));
+    there.retain(|path, _| !theirs.contains(&path.as_path()) && guest_of(path).is_none());
     let mut differ = Vec::new();
     for (name, set) in [("old", &plan.old), ("new", &plan.new)] {
         let mut why = Vec::new();
@@ -342,9 +345,9 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
     }
     // Another program's library may list the songs of either set, so all of both may be there. The rest is of one set.
     let songs = |path: &&PathBuf| !path.starts_with("PIONEER/rekordbox") && *path != Path::new(RECORD);
-    let both = plan.old.iter().chain(&plan.new).filter(|(path, _)| songs(path)).all(|(path, _)| there.get(path).is_some_and(|have| [plan.old.get(path), plan.new.get(path)].contains(&Some(have))))
+    let both = plan.old.iter().chain(&plan.new).filter(|(path, _)| songs(path) && !over.contains(path)).all(|(path, _)| there.get(path).is_some_and(|have| [plan.old.get(path), plan.new.get(path)].contains(&Some(have))))
         && there.keys().filter(songs).all(|path| plan.old.contains_key(path) || plan.new.contains_key(path));
-    if both && !theirs.is_empty() {
+    if both && theirs.len() > over.len() {
         let rest = |set: &Files| set.keys().chain(there.keys()).filter(|path| !songs(path) && !theirs.contains(&path.as_path())).all(|path| there.get(path) == set.get(path) || path == Path::new(RECORD) && there.get(path) == Some(&sealed(set)));
         if rest(&plan.old) { return Ok("old, with the new songs"); }
         if !plan.old.is_empty() && rest(&plan.new) { return Ok("new, with the old songs"); }
@@ -544,7 +547,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
         if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
         for (over, what) in [(false, "songs added"), (true, "songs written over")] {
             let Some(state) = with_guests(&state, over) else { continue };
-            pulls.extend(mounted(&state).into_iter().filter(|_| !over).map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}"), told: Vec::new() }));
+            pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}"), told: Vec::new() }));
             pulls.push(Pull { state, trail: format!("{at}, then {what}"), told: Vec::new() });
         }
         if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten"), told: Vec::new() }); }
