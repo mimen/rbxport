@@ -48,6 +48,8 @@ struct Plan {
     edit: bool,
     /// Each folder notes the one it was made in.
     fat: bool,
+    /// Left in the stage, and nothing the publication knows of. The folder it is in can't move whole then.
+    stray: Option<&'static str>,
 }
 
 fn files(list: &[(&str, &str)]) -> Files {
@@ -90,12 +92,13 @@ fn plans() -> Vec<Plan> {
     [false, true].into_iter().flat_map(|fat| {
         let (old, new, moves, plan) = (old.clone(), new.clone(), moves.clone(), |name: &str| if fat { format!("{name}{ON_FAT}") } else { name.to_owned() });
         [
-            Plan { name: plan("a sync"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false, fat },
-            Plan { name: plan("a sync without room"), old: old.clone(), new: new.clone(), moves, full: true, edit: false, fat },
-            Plan { name: plan("a first sync"), old: Files::new(), new, moves: Vec::new(), full: false, edit: false, fat },
-            Plan { name: plan("an edit"), old, new: edited.clone(), moves: Vec::new(), full: false, edit: true, fat },
+            Plan { name: plan("a sync"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false, fat, stray: None },
+            Plan { name: plan("a sync without room"), old: old.clone(), new: new.clone(), moves: moves.clone(), full: true, edit: false, fat, stray: None },
+            Plan { name: plan("a first sync"), old: Files::new(), new: new.clone(), moves: Vec::new(), full: false, edit: false, fat, stray: None },
+            Plan { name: plan("an edit"), old: old.clone(), new: edited.clone(), moves: Vec::new(), full: false, edit: true, fat, stray: None },
+            Plan { name: plan("a sync with a file left over"), old, new, moves, full: false, edit: false, fat, stray: Some("Contents/N/stray.mp3") },
         ]
-    }).collect()
+    }).filter(|plan| plan.fat || plan.stray.is_none()).collect()
 }
 
 /// Added to the name of a plan where each new folder is made in the folder it is for (`beside.rs`).
@@ -160,10 +163,10 @@ fn with_guests(state: &State, over: bool) -> Option<State> {
     let mut put = |path: PathBuf, bytes: Vec<u8>| { with.insert(path, Thing::File { bytes: Arc::new(bytes), time: LATE }); wrote = true; };
     for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
         match thing {
-            Thing::Folder if !over => put(guest(path), b"guest".to_vec()),
+            thing if thing.is_folder() && !over => put(guest(path), b"guest".to_vec()),
             Thing::SameFolder(real) => for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
                 match thing {
-                    Thing::Folder if !over => put(at.join(guest(&path.join(at.strip_prefix(real).unwrap())).file_name().unwrap()), b"guest".to_vec()),
+                    thing if thing.is_folder() && !over => put(at.join(guest(&path.join(at.strip_prefix(real).unwrap())).file_name().unwrap()), b"guest".to_vec()),
                     Thing::File { bytes, .. } if over && at.extension().is_some_and(|kind| kind == "mp3" || kind == "DAT") => put(at.clone(), [b"written over: ", &bytes[..]].concat()),
                     _ => {}
                 }
@@ -202,7 +205,7 @@ fn early(state: &State, plan: &Plan, path: &Path, real: &Path) -> bool {
     let waited = state.keys().any(|path| path.to_string_lossy().starts_with(".rbxport-staging-")) && real.parent() == path.parent() && real.file_name().is_some_and(is_unnamed_folder);
     plan.old.is_empty() && ["Contents", "PIONEER", "PIONEER/rekordbox"].iter().any(|made| path == Path::new(made))
         && (staged && real.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".folder-")) || waited)
-        && state.iter().all(|(at, thing)| !at.starts_with(real) || *thing == Thing::Folder || is_theirs(at, thing))
+        && state.iter().all(|(at, thing)| !at.starts_with(real) || thing.is_folder() || is_theirs(at, thing))
 }
 
 /// `state` with all under the library's name of a folder that has its second one aside, or in an old stage: [`early`].
@@ -267,6 +270,7 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());
     }
+    if let Some(stray) = plan.stray.map(|stray| publication.stage().join(stray)).filter(|stray| stray.parent().is_some_and(Path::is_dir)) { std::fs::write(stray, b"stray")?; }
     for (from, to) in moves {
         publication.stage_move(Path::new(from), Path::new(to))?;
         paths.push(to.into());
@@ -352,7 +356,7 @@ fn bytes_at(state: &State, path: &Path) -> Option<Vec<u8>> {
 /// `Ok` with which set the stick has, or how it differs from both.
 fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
     let (state, mut there) = (&shown(state, plan), Files::new());
-    for (path, thing) in state.iter().filter(|(path, thing)| !ours(path) && !matches!(thing, Thing::Folder)) {
+    for (path, thing) in state.iter().filter(|(path, thing)| !ours(path) && !thing.is_folder()) {
         let Some(bytes) = bytes_at(state, path) else { return Err(format!("{thing:?} at {}", path.display())) };
         there.insert(path.clone(), bytes);
     }
@@ -446,7 +450,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &pull.state);
-    (stick.room, stick.watch, stick.intent) = (room(plan, &pull.state), watch, LATE + 1000);
+    (stick.room, stick.watch, stick.intent, stick.fat) = (room(plan, &pull.state), watch, LATE + 1000, plan.fat);
     let mut stopped = 0;
     let (mut said, mut stick) = on(stick, || {
         let mut said = Vec::new();
@@ -492,6 +496,9 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
     found.wrong.append(&mut stick.harm);
+    // A repair writes where each folder is then, and that one can still move: known.
+    let astray = |stick: &Stick| if plan.fat && !pull.trail.contains("repaired") { stick.astray() } else { Vec::new() };
+    found.wrong.extend(astray(&stick).iter().map(|folder| format!("after recovery, {} says it is elsewhere", folder.display())));
     if !synced.lock().unwrap().insert(mark(&left)) { return found; }
     let (mut done, mut stick) = on(stick, || sync(&root, plan, &[], false));
     if let Some(reason) = done.as_ref().err().and_then(|error| refused_for_room(plan, error)) {
@@ -506,6 +513,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
+            found.wrong.extend(astray(&stick).iter().map(|folder| format!("after the next sync, {} says it is elsewhere", folder.display())));
             found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, plan, Some(&left))).map(|why| format!("after the next sync, {why}")));
             if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
                 found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
@@ -565,7 +573,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut stick = Stick::lay_out(&root, &state);
-    (stick.room, stick.watch, stick.watch_from) = (room(plan, &state), true, None);
+    (stick.room, stick.watch, stick.watch_from, stick.fat) = (room(plan, &state), true, None, plan.fat);
     let (synced, stick) = on(stick, || sync(&root, plan, &plan.moves, true));
     synced.unwrap();
     assert_eq!(which(&stick.state(), plan), Ok("new"));
@@ -584,6 +592,14 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
             let Some(state) = with_guests(&state, over) else { continue };
             pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}"), told: Vec::new() }));
             pulls.push(Pull { state, trail: format!("{at}, then {what}"), told: Vec::new() });
+        }
+        // Another program makes a folder that is still to come.
+        let appeared = Path::new("Contents/N");
+        if plan.fat && plan.new.keys().any(|path| path.starts_with(appeared)) && state.contains_key(Path::new("Contents")) && !state.contains_key(appeared) {
+            let mut state = state.clone();
+            state.insert(appeared.to_owned(), Thing::Folder);
+            state.insert(guest(appeared), Thing::File { bytes: Arc::new(b"guest".to_vec()), time: LATE });
+            pulls.push(Pull { state, trail: format!("{at}, then a folder appeared"), told: Vec::new() });
         }
         if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten"), told: Vec::new() }); }
         // The FAT32 driver of macOS 15 gives files a later time for some seconds after a sync.
@@ -698,9 +714,10 @@ fn mark(state: &State) -> u64 {
 ///
 /// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder
 /// (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried on images with macOS 26. Which
-/// name is second depends on the order of the folders, so both ways are tried.
+/// name is second depends on the order of the folders, so both ways are tried. A folder without its list becomes a file
+/// without bytes (seen on an image that macOS 15.8.5 wrote, repaired with macOS 26.4).
 fn mounted(state: &State) -> Vec<(State, &'static str)> {
-    if !state.values().any(|thing| matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_))) { return Vec::new(); }
+    if !state.values().any(|thing| matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_) | Thing::Hollow)) { return Vec::new(); }
     vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")]
 }
 
@@ -726,23 +743,23 @@ fn repaired(state: &State, first: bool) -> State {
                 let winner = if first { names[0] } else { names[names.len() - 1] };
                 if path != winner { empty(time) } else { Thing::File { bytes, time } }
             }
-            (Thing::Folder, _) => Thing::Folder,
+            (Thing::Folder | Thing::Away(_), _) => Thing::Folder,
             _ => empty(LATE),
         });
     }
     // What was in a folder that went is gone too.
-    let whole = |path: &Path| path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()).all(|folder| done.contains_key(folder));
+    let whole = |path: &Path| path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()).all(|folder| done.get(folder) == Some(&Thing::Folder));
     done.iter().filter(|(path, _)| whole(path)).map(|(path, thing)| (path.clone(), thing.clone())).collect()
 }
 
 #[test]
 fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
     let file = |text: &str| Thing::File { bytes: Arc::new(text.as_bytes().to_vec()), time: OLD };
-    let state: State = [("a", Thing::Folder), ("a/x", file("song")), ("b", Thing::Folder), ("b/x", Thing::SameFile("a/x".into())), ("c", Thing::SameFolder("a".into())), ("d", Thing::Scrap(true)), ("e", Thing::Scrap(false))]
+    let state: State = [("a", Thing::Folder), ("a/x", file("song")), ("b", Thing::Folder), ("b/x", Thing::SameFile("a/x".into())), ("c", Thing::SameFolder("a".into())), ("d", Thing::Scrap(true)), ("e", Thing::Scrap(false)), ("f", Thing::Hollow), ("f/x", file("song")), ("g", Thing::Away("a".into()))]
         .into_iter().map(|(path, thing)| (PathBuf::from(path), thing)).collect();
-    let list = |state: &State| state.iter().filter(|(_, thing)| **thing != Thing::Folder).map(|(path, thing)| format!("{} {}", path.display(), if let Thing::File { bytes, .. } = thing { bytes.len() } else { 99 })).collect::<Vec<_>>();
-    assert_eq!(list(&repaired(&state, true)), ["a/x 4", "b/x 0", "e 0"]);
-    assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0"]);
+    let list = |state: &State| state.iter().filter(|(path, thing)| **thing != Thing::Folder || path.starts_with("g")).map(|(path, thing)| format!("{} {}", path.display(), if let Thing::File { bytes, .. } = thing { bytes.len() } else { 99 })).collect::<Vec<_>>();
+    assert_eq!(list(&repaired(&state, true)), ["a/x 4", "b/x 0", "e 0", "f 0", "g 99"]);
+    assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0", "f 0", "g 99"]);
 }
 
 /// The record's folder is new on a stick whose first sync was pulled. Settling another program's
@@ -816,7 +833,7 @@ fn a_pull_never_leaves_a_folder_of_the_library_half_made() {
         let early: Vec<Pull> = pulled(&plan).into_iter().filter(|pull| !pull.state.contains_key(Path::new(JOURNAL))).collect();
         for name in ["Contents", "PIONEER", "PIONEER/rekordbox"].map(Path::new) {
             assert!(early.iter().any(|pull| pull.state.get(name) == Some(&Thing::Folder)), "{}", name.display());
-            assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_)))), "{} is half made", name.display());
+            assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_) | Thing::Hollow))), "{} is half made", name.display());
         }
         assert!(early.iter().any(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))), "no pull left one in its stage as well");
         for pull in &early {
