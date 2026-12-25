@@ -520,6 +520,7 @@ pub fn receipts_match(root: &Path, generation: &Generation) -> std::io::Result<b
 pub fn trusted_paths(root: &Path, previous: Option<&Manifest>) -> std::io::Result<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
     if let Some(g) = previous.and_then(|m| m.generation.as_ref()).filter(|g| g.transform_version == TRANSFORM_VERSION) {
+        crate::fork_look::ahead(root, g.outputs.iter().filter(|(_, stamp)| stamp.is_some()).map(|(path, _)| path)); // fork: fast-write
         for (path, stamp) in &g.outputs {
             if stamp.is_some() && copy_revision(&crate::checked_under(root, path).map_err(std::io::Error::other)?)? == *stamp {
                 paths.insert(path.clone());
