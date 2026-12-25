@@ -2142,7 +2142,7 @@ fn export_cancellable_inner(
     let overlap_space = prepared_audio::overlap_space(destination, previous.as_ref(), &audio_plan, &trusted, allocation_unit)?;
     prepared_audio::preflight(&audio_plan, plan.peak_bytes, plan.overlap_bytes, overlap_space, plan.unknown_size, allocation_unit,
         || fs2::available_space(destination))?;
-    fork_order::new_folders(&publication, root_name, tracks, &audio_plan, previous.as_ref())?; // fork: pulled sticks
+    fork_order::new_folders(&publication, root_name, tracks, &audio_plan, previous.as_ref(), cancelled)?; // fork: pulled sticks
     for (index, (track, audio)) in tracks.iter().zip(audio_plan).enumerate() {
         // Reported before the track is dealt with, so a skip reports too:
         // whatever happens below, the count moves on by one.

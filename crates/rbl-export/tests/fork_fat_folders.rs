@@ -1,11 +1,11 @@
 //! On FAT32 each new folder is made in the library first and costs several flushes (`rbl_core`'s `fork_keep/beside.rs`). So a
-//! sync makes them all in one go, and no more of them than it needs.
+//! sync makes them all in one go, no more of them than it needs, and hears a cancel in between.
 #![cfg(target_os = "macos")]
 #![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
 mod fork_common;
 
-use rbl_export::{export_cancellable, ExportOptions, ExportReport, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
+use rbl_export::{export_cancellable, ExportError, ExportOptions, ExportReport, ExportRoot, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -99,4 +99,30 @@ fn a_song_that_the_xdj_r1_cannot_play_gets_no_folder_with_every_sync() {
     let report = sync(&stick, &tracks, true, &mut |_| {}, &|| { brought.borrow_mut().extend(stick.brought()); false }).unwrap();
     assert!(report.verified && !report.up_to_date, "{report:?}");
     assert_eq!(brought.into_inner(), BTreeSet::new());
+}
+
+#[test]
+fn a_cancel_is_heard_between_two_folders() {
+    let stick = Stick::new();
+    let tracks: Vec<_> = (1..=10).map(|i| song(&stick.dir.path().join("library"), i)).collect();
+    assert!(sync(&stick, &tracks[..2], false, &mut |_| {}, &|| false).unwrap().verified);
+    let folders = || {
+        let (mut found, mut left) = (BTreeSet::new(), vec![stick.at.clone()]);
+        while let Some(folder) = left.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten().filter(|entry| entry.path().is_dir()) { left.push(entry.path()); found.insert(entry.path()); }
+        }
+        found
+    };
+    let (before, files) = (folders(), fork_common::tree(&stick.at));
+    let made = RefCell::new(None);
+    let said = sync(&stick, &tracks, false, &mut |_| {}, &|| {
+        let songs = stick.brought().iter().filter(|path| path.starts_with("Contents")).count();
+        if songs > 0 { made.borrow_mut().get_or_insert(songs); }
+        made.borrow().is_some()
+    });
+    assert!(matches!(said, Err(ExportError::Cancelled)), "{said:?}");
+    assert_eq!(made.into_inner(), Some(1), "of 8 new folders for songs");
+    assert_eq!(folders(), before);
+    assert!(fork_common::tree(&stick.at) == files);
+    assert!(sync(&stick, &tracks, false, &mut |_| {}, &|| false).unwrap().verified);
 }

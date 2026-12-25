@@ -75,7 +75,7 @@ pub(crate) fn cue_folder(publication: &Publication, files: &[PathBuf], root_name
 /// is made when it is needed: a further folder of covers, or cues for a song whose folder is gone from the stick.
 pub(crate) fn new_folders(
     publication: &Publication, root_name: &str, tracks: &[SourceTrack],
-    audio: &[crate::Result<AudioPreparation<ReadyAudio>>], previous: Option<&Manifest>,
+    audio: &[crate::Result<AudioPreparation<ReadyAudio>>], previous: Option<&Manifest>, cancelled: &dyn Fn() -> bool,
 ) -> std::io::Result<()> {
     let known: BTreeSet<&str> = previous.into_iter().flat_map(|manifest| &manifest.tracks).map(|old| old.anlz_dir.as_str()).collect();
     let ready = || tracks.iter().zip(audio).filter_map(|(track, audio)| if let Ok(AudioPreparation::Ready(audio)) = audio { Some((track, audio)) } else { None });
@@ -85,7 +85,7 @@ pub(crate) fn new_folders(
     let cues = ready().map(|(track, audio)| (track, audio.placement.place.anlz_dir.as_str())).filter(|(track, folder)| !known.contains(folder) && analysed(track)).map(|(_, folder)| Path::new(folder));
     let covers = tracks.iter().any(|track| track.artwork.is_some()).then_some("Artwork");
     let root = Path::new(root_name);
-    publication.stage_folders(songs.chain(cues).map(on_stick).chain(covers.into_iter().chain(["rbxport"]).map(|name| root.join(name))))
+    publication.stage_folders_unless(songs.chain(cues).map(on_stick).chain(covers.into_iter().chain(["rbxport"]).map(|name| root.join(name))), cancelled)
 }
 
 /// As [`new_folders`], for the files of one cover.
@@ -109,7 +109,7 @@ pub(crate) fn new_r1_folders(publication: &Publication, tracks: &[crate::OneLibr
         let new: Vec<PathBuf> = folders.into_iter().flatten().filter(|folder| new(folder)).collect();
         if new.is_empty() || plays(track) { new } else { Vec::new() }
     });
-    publication.stage_folders(folders.chain([PathBuf::from("PIONEER/DBH")]))
+    publication.stage_folders_unless(folders.chain([PathBuf::from("PIONEER/DBH")]), cancelled)
 }
 
 /// A path of the libraries, from the top of the stick.

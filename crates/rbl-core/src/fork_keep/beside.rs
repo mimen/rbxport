@@ -131,6 +131,11 @@ impl Publication {
     /// One after another, so that in each folder of the library only one name is ever waiting. Many at once could make its
     /// list longer, and a pull can keep the end of a list without its middle: a name past the gap is back once that fills.
     pub fn stage_folders(&self, folders: impl IntoIterator<Item = PathBuf>) -> std::io::Result<()> {
+        self.stage_folders_unless(folders, &|| false)
+    }
+
+    /// [`Self::stage_folders`], which ends in an error when it is `cancelled`. The stage then goes with all that was made.
+    pub fn stage_folders_unless(&self, folders: impl IntoIterator<Item = PathBuf>, cancelled: &dyn Fn() -> bool) -> std::io::Result<()> {
         let (root, stage) = (self.stage().parent().unwrap_or(Path::new(".")), self.stage());
         if !needed(root) { return Ok(()); }
         let mut new = BTreeSet::new();
@@ -138,14 +143,17 @@ impl Publication {
         if new.is_empty() { return Ok(()); }
         let above: BTreeSet<&Path> = new.iter().filter_map(|new| new.parent()).collect();
         lead(root, stage, above.iter().copied())?;
-        for new in &new {
+        let made = new.iter().try_for_each(|new| {
+            if cancelled() { return Err(ErrorKind::Interrupted.into()); }
             // FAT takes some names for one, and nothing brought these into one spelling.
-            if stage.join(new).is_dir() { continue; }
+            if stage.join(new).is_dir() { return Ok(()); }
             arrive(root, new, &stage.join(new), &[])?;
             self.made_at_home(new);
-        }
-        // Their names in the library are gone before anything else is staged.
-        above.iter().try_for_each(|above| left(Some(&root.join(above))))
+            Ok(())
+        });
+        // Their names in the library are gone before anything else is staged, or the stage is deleted.
+        let gone = above.iter().try_for_each(|above| left(Some(&root.join(above))));
+        made.and(gone)
     }
 
     /// [`Self::stage_folders`] for one `folder` in the stage, with those above and below it.
