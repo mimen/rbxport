@@ -643,6 +643,32 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
     assert!(tried > 0, "no pull left a folder under two names");
 }
 
+/// Pulls that left a folder under two names, each followed by a second pull at any moment of the recovery. `journal`
+/// picks those where that folder is the journal itself. The model does the same for every pull, but takes hours.
+fn pulled_again(journal: bool) {
+    for plan in plans() {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        let doubled = |pull: &Pull| pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) && (path.components().count() == 1) == journal);
+        let mut wrong = BTreeMap::<String, Vec<String>>::new();
+        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("rewritten") && !pull.trail.contains("times")).filter(|pull| doubled(pull)) {
+            for (state, at) in follow(pull, &plan, false, true, &synced).next {
+                for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                    tried += 1;
+                    let trail = format!("{} > {at}{how}", pull.trail);
+                    for why in follow(&Pull { state, trail: trail.clone() }, &plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
+                }
+            }
+        }
+        assert!(tried > 0 || plan.edit && !journal, "{}: no pull left a folder under two names", plan.name);
+        assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_new_folder_left_under_two_names_gives_way_when_recovery_is_pulled_too() {
+    pulled_again(false);
+}
+
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();

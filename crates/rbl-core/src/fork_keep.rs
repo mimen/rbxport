@@ -146,6 +146,8 @@ const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
 pub(crate) const SETTLED: &str = ".settled";
 const ROLLBACK: &str = ".rollback";
+/// Folders on their way to their place.
+const MADE: &str = ".folder-";
 
 fn named_after(path: &Path) -> String {
     let hash = path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
@@ -516,9 +518,30 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 
 /// What recovery does before all else: `paths` are the files of the publication.
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
-    drop_emptied(root, journal, paths, moves)?;
+    let paths: Vec<&Path> = paths.collect();
+    drop_emptied(root, journal, paths.iter().copied(), moves)?;
     finish_partings(root, journal)?;
+    part_made(root, journal, &paths, moves)?;
     part_folders(root, journal, Path::new(""))
+}
+
+/// Parts an empty folder that a pull left in its place and in the journal, where [`make_folders`] made it.
+/// It is made again when something needs it.
+fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
+    let inside = |folder: &Path, start: &str| -> std::io::Result<Vec<PathBuf>> {
+        let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+        Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
+    };
+    let made = inside(journal, MADE)?;
+    if made.is_empty() { return Ok(()); }
+    let named = paths.iter().copied().chain(moves.iter().flat_map(|(to, from)| [to.as_path(), from.as_path()]));
+    let mut folders: BTreeSet<PathBuf> = named.flat_map(|path| path.ancestors().skip(1)).filter(|folder| !folder.as_os_str().is_empty()).map(|folder| root.join(folder)).collect();
+    // What settling keeps is beside the record.
+    if let Some(record) = paths.iter().find(|path| is_manifest(path)).and_then(|path| path.parent()).map(|folder| root.join(folder)).filter(|folder| folder.is_dir()) { folders.extend(inside(&record, "")?); }
+    for (folder, made) in folders.iter().flat_map(|folder| made.iter().map(move |made| (folder, made))) {
+        if same_folder(folder, made) && std::fs::read_dir(folder)?.next().is_none() { part_all(root, journal, &[folder, made])?; }
+    }
+    Ok(())
 }
 
 /// Parts a new folder that a pull left on the stick and in the journal at once.
@@ -537,8 +560,9 @@ fn part_folders(root: &Path, journal: &Path, inside: &Path) -> std::io::Result<(
             part_folders(root, journal, &folder)?;
             continue;
         }
+        // By both names: a repair can take either of them away before the parting is finished.
         let mut names = Vec::new();
-        list(&published, &mut names)?;
+        for name in [&published, &staged] { list(name, &mut names)?; }
         names.extend([published, staged]);
         mark_rollback(journal)?;
         part_all(root, journal, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
@@ -904,7 +928,7 @@ impl<'a> Arrivals<'a> {
 pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
     let mut missing: Vec<&Path> = path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).collect();
     while let Some(dir) = missing.pop() {
-        let made = free_name(journal, ".folder-")?;
+        let made = free_name(journal, MADE)?;
         std::fs::create_dir(&made)?;
         left(Some(&made))?;
         left(Some(journal))?;
