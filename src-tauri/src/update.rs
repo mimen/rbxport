@@ -85,12 +85,12 @@ pub enum UpdateChannel {
 impl UpdateChannel {
     /// Whether the channel carries this version at all. Stable refuses every
     /// prerelease, whatever feed it came from.
-    fn allows(self, version: &Version) -> bool {
-        self == Self::Nightly || version.pre.is_empty()
+    pub(crate) fn allows(self, version: &Version) -> bool {
+        self == Self::Nightly || version.pre.is_empty() || crate::fork::is_fork_release(version) // fork: fork builds
     }
 
     /// Whether the channel offers `target` to a copy running `current`.
-    fn offers(self, current: &Version, target: &Version) -> bool {
+    pub(crate) fn offers(self, current: &Version, target: &Version) -> bool {
         self.allows(target) && target > current
     }
 
