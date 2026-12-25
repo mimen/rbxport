@@ -157,6 +157,17 @@ fn with_guests(state: &State, over: bool) -> Option<State> {
     wrote.then_some(with)
 }
 
+/// `state` after another program wrote these libraries anew. `None` where it did so before, or one is not whole.
+fn rewritten(state: &State, libraries: &[&str]) -> Option<State> {
+    let mut with = state.clone();
+    for library in libraries.iter().map(PathBuf::from) {
+        let Some(Thing::File { bytes, .. }) = state.get(&library) else { return None };
+        if bytes.starts_with(b"their ") || state.values().any(|thing| *thing == Thing::SameFile(library.clone())) { return None; }
+        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time: LATE });
+    }
+    Some(with)
+}
+
 /// Whether `path` is in what recovery put aside for good.
 fn aside(path: &Path) -> bool {
     path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"))
@@ -534,15 +545,10 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     assert_eq!(stick.harm, Vec::<String>::new());
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
-        let mut both = Some(state.clone());
-        for library in LIBRARIES.map(PathBuf::from) {
-            let (Some(Thing::File { bytes, .. }), false) = (state.get(&library), state.values().any(|thing| *thing == Thing::SameFile(library.clone()))) else { both = None; continue };
-            let theirs = Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time: LATE };
-            if let Some(both) = &mut both { both.insert(library.clone(), theirs.clone()); }
-            let mut state = state.clone();
-            state.insert(library.clone(), theirs);
-            pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()), told: Vec::new() });
+        for library in LIBRARIES {
+            if let Some(state) = rewritten(&state, &[library]) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
         }
+        let both = rewritten(&state, &LIBRARIES);
         // rekordbox writes both as soon as it sees the stick, and it can add songs.
         if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
         for (over, what) in [(false, "songs added"), (true, "songs written over")] {
@@ -801,7 +807,8 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
     assert!(tried > 0, "no pull left a folder under two names");
 }
 
-/// The pulls that `pick` takes, each followed by a second pull at any moment of the recovery.
+/// The pulls that `pick` takes, each followed by a second pull at any moment of the recovery. Before the next one a Mac
+/// can repair the stick, or another program write its libraries.
 /// The model does the same for every pull, but takes hours.
 fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
     for plan in plans().into_iter().filter(of) {
@@ -810,7 +817,8 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         for pull in pulled(&plan).iter().filter(|pull| pick(pull)) {
             let first = follow(pull, &plan, false, true, &synced);
             for (state, at) in first.next {
-                for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                let theirs = rewritten(&state, &LIBRARIES).map(|state| (state, ", then both libraries rewritten"));
+                for (state, how) in mounted(&state).into_iter().chain(theirs).chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);
                     for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), &plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
