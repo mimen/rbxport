@@ -278,7 +278,11 @@ fn new_folders_in_two_spellings_are_one_on_a_real_stick() {
         let stick = image.mount();
         for name in ["WAITS", "THERE"] { std::fs::create_dir(stick.0.join(name)).unwrap(); }
         eprintln!("an empty folder that is renamed to another's name: {:?}", std::fs::rename(stick.0.join("WAITS"), stick.0.join("There")));
+        // Pulled between two such folders: one is in the stage, and the next still waits.
+        for left in [".rbxport-staging-old/Contents/ABBA", "Contents/.rbxport-new-7"] { std::fs::create_dir_all(stick.0.join(left)).unwrap(); }
         let publication = Publication::new(&stick.0, JOURNAL).unwrap();
+        let left: Vec<_> = std::fs::read_dir(stick.0.join("Contents")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!((left, stick.0.join(".rbxport-staging-old").exists()), (Vec::<std::ffi::OsString>::new(), false));
         publication.make_folders(&[Path::new("Contents")]).unwrap();
         publication.stage_folders(folders.map(PathBuf::from)).unwrap();
         for song in &songs {
