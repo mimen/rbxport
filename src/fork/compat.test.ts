@@ -62,4 +62,5 @@ describe("mismatch", () => {
 it("goes back to the same release on both sides", () => {
   const steady = readFileSync(join(import.meta.dirname, "../../src-tauri/src/fork/steady.rs"), "utf8");
   expect(steady).toContain(`pub const VERSION: &str = "${STEADY_VERSION}";`);
+  expect(STEADY_VERSION, "a published release").toMatch(/^\d+\.\d+\.\d+-fork\.\d{8}\.\d{1,4}$/);
 });
