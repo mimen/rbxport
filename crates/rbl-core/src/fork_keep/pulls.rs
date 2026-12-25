@@ -237,6 +237,15 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
         if why.is_empty() { return Ok(name); }
         differ.push(format!("not {name}: {}", why.join(", ")));
     }
+    // Another program's library may list the songs of either set, so all of both may be there. The rest is of one set.
+    let songs = |path: &&PathBuf| !path.starts_with("PIONEER/rekordbox") && *path != Path::new(RECORD);
+    let both = plan.old.iter().chain(&plan.new).filter(|(path, _)| songs(path)).all(|(path, _)| there.get(path).is_some_and(|have| [plan.old.get(path), plan.new.get(path)].contains(&Some(have))))
+        && there.keys().filter(songs).all(|path| plan.old.contains_key(path) || plan.new.contains_key(path));
+    if both && !theirs.is_empty() {
+        let rest = |set: &Files| set.keys().chain(there.keys()).filter(|path| !songs(path) && !theirs.contains(&path.as_path())).all(|path| there.get(path) == set.get(path) || path == Path::new(RECORD) && there.get(path) == Some(&sealed(set)));
+        if rest(&plan.old) { return Ok("old, with the new songs"); }
+        if !plan.old.is_empty() && rest(&plan.new) { return Ok("new, with the old songs"); }
+    }
     differ.sort_by_key(String::len);
     Err(differ.swap_remove(0))
 }
@@ -249,9 +258,12 @@ fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
     for path in said.split(", ").map(PathBuf::from) {
         let there = bytes_at(left, &path);
         if there.is_some() && there.as_ref() != plan.new.get(&path) || whole.contains_key(&path) && there.is_none() { return None; }
-        whole.insert(path.clone(), Thing::File { bytes: Arc::new(plan.old.get(&path)?.clone()), time: OLD });
+        // A renamed song can also go without its new name, which another program's library may list.
+        let renamed = plan.moves.iter().any(|(_, to)| Path::new(to) == path);
+        let bytes = plan.old.get(&path).or_else(|| if renamed { plan.new.get(&path) } else { None })?;
+        whole.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    (which(&whole, plan) == Ok("old")).then(|| said.to_owned())
+    which(&whole, plan).is_ok_and(|set| set.starts_with("old")).then(|| said.to_owned())
 }
 
 /// What following one state gave.
@@ -602,7 +614,7 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
     for pull in pulled(&plan).iter().filter(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
         tried += 1;
         let found = follow(pull, &plan, false, false, &synced);
-        assert_eq!((found.tries, &found.said), (1, &Vec::new()), "{}", pull.trail);
+        assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
     }
     assert!(tried > 0, "no pull left a folder under two names");
 }
