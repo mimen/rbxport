@@ -83,7 +83,6 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
     let (once, twice) = (renamed("Another", 5..10), renamed("A third", 5..10));
     let covers = at.join("PIONEER/Artwork/00003");
     println!("new: {:?}", check(&image, &part));
-    let mut wrong = 0;
     for (what, tracks) in [
         ("a first sync", &all[..30]), ("10 songs more, and a third folder of covers", &all[..]), ("5 songs renamed", &once[..]),
         ("5 songs renamed without room for two of each", &twice[..]), ("nothing new", &twice[..]), ("20 songs fewer", &twice[20..]),
@@ -102,7 +101,6 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
         if code != 0 { println!("STAYS ATTACHED: {said}"); std::process::exit(9); }
         let (code, said) = check(&image, &part);
         println!("after {what}: exit {code}, {} lines, {:#?}", said.len(), said.iter().take(6).collect::<Vec<_>>());
-        wrong += usize::from(code != 0);
+        assert_eq!(code, 0, "after {what} the stick does not pass, so it is not mounted again");
     }
-    assert_eq!(wrong, 0, "syncs after which the stick does not pass");
 }
