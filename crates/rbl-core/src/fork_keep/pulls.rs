@@ -1019,3 +1019,35 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// Try only: what another program writes in a file that has two names, and where it is after recovery.
+#[test]
+fn try_what_is_written_in_a_file_with_two_names() {
+    for plan in plans() {
+        let mut ends = BTreeMap::<String, usize>::new();
+        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("times") && !pull.trail.contains(", then ")) {
+            let pairs: Vec<(PathBuf, PathBuf)> = pull.state.iter().filter_map(|(path, thing)| if let Thing::SameFile(real) = thing { Some((path.clone(), real.clone())) } else { None })
+                .filter_map(|(one, other)| if ours(&one) && !ours(&other) { Some((other, one)) } else if ours(&other) && !ours(&one) { Some((one, other)) } else { None }).collect();
+            for (name, twin) in pairs {
+                for (clock, time) in [("late", LATE), ("early", OLD)] {
+                    let mut state = pull.state.clone();
+                    let bytes = [b"their ".as_slice(), &bytes_at(&state, &name).unwrap()].concat();
+                    for name in [&name, &twin] { if let Some(thing @ Thing::File { .. }) = state.get_mut(name) { *thing = Thing::File { bytes: Arc::new(bytes.clone()), time }; } }
+                    let beside = |state: &State| bytes_at(state, Path::new(LIBRARIES[0])).map_or("none".into(), |bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                        let folder = tempfile::tempdir().unwrap();
+                        let root = folder.path().canonicalize().unwrap();
+                        let mut stick = Stick::lay_out(&root, &state);
+                        stick.watch = false;
+                        let (done, stick) = on(stick, || { let mut said = Vec::new(); for _ in 0..4 { match recover(&root, &plan, false, &mut false) { Ok(()) => { said.push("done".to_owned()); break; } Err(error) => said.push(error.to_string()) } } said.dedup(); said });
+                        let left = stick.state();
+                        let kept: Vec<String> = left.keys().filter(|path| bytes_at(&left, path).is_some_and(|have| have == bytes)).map(|path| path.display().to_string()).collect();
+                        let place = twin.iter().next().unwrap().to_string_lossy().into_owned() + if twin.iter().nth(1).is_some_and(|part| part == ".previous") { "/.previous" } else { "" };
+                        *ends.entry(format!("{} {}, also in {place}, {clock}{how}, library was {:?}: {done:?}, library now {:?}, theirs at {kept:?}, harm {:?}", if kept.is_empty() { "LOST" } else { "kept" }, name.display(), beside(&state), beside(&left), stick.harm)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (end, count) in ends { eprintln!("TWO {}: {count} x {end}", plan.name); }
+    }
+}
