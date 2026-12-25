@@ -1720,7 +1720,7 @@ pub(crate) fn refuse_untold(root: &Path, journal: &Path, steps: &[Step<'_>], sin
             }
             if goes_back == Some(false) { continue; }
         }
-        return Err(std::io::Error::other(format!("An older version's sync of this USB was interrupted, and this version can't repair it. RBXport changed nothing, and the songs may still play. To sync again, format the USB, which erases everything on it. ({} may be the old one or the new one)", step.path.display())));
+        return Err(std::io::Error::other(format!("An older version's sync of this USB was interrupted, and this version can't repair it. RBXport changed nothing, and it may still play on your decks. To sync again, format the USB, which erases everything on it. ({} may be the old one or the new one)", step.path.display())));
     }
     Ok(())
 }
@@ -2085,6 +2085,30 @@ mod tests {
         for at in [root.path(), &journal.join(".sealed")] { put(at, RECORD, b"new, sealed"); }
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!([SONG, RECORD].map(|path| read(root.path(), path)), [None, None]);
+    }
+
+    /// Both names of a doubled new song go aside. When the library that another program wrote stays, it may list the song, and
+    /// nothing said that it was gone. One that never came to its place is not lost.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_song_that_goes_aside_is_named_when_a_library_that_stays_may_list_it() {
+        for (there, waits, lost) in [(true, true, true), (true, false, false), (false, true, false), (false, false, true)] {
+            let root = pulled(6, |root, journal| {
+                as_before(journal);
+                if waits {
+                    std::fs::create_dir_all(journal.join(SONG).parent().unwrap()).unwrap();
+                    std::fs::hard_link(root.join(SONG), journal.join(SONG)).unwrap();
+                }
+                if !there { std::fs::remove_file(root.join(SONG)).unwrap(); }
+                put(root, LIBRARY, b"their new library");
+                super::note_theirs(journal, &[LIBRARY.into()], true, Some(super::Lists::New)).unwrap();
+            });
+            let said = Publication::recover(root.path(), ".journal");
+            let (case, named) = (format!("there: {there}, waits: {waits}"), said.as_ref().err().and_then(back_without));
+            assert_eq!(named, lost.then(|| [PathBuf::from(SONG)]).as_ref().map(|one| &one[..]), "{case}: {said:?}");
+            assert_eq!((read(root.path(), SONG).is_some(), read(root.path(), LIBRARY).unwrap()), (there && !waits, b"their new library".to_vec()), "{case}");
+            assert!(!root.path().join(".journal").exists(), "{case}");
+        }
     }
 
     /// A pull can keep the new name of a file and not that the old one is gone from the journal. By that name the previous file
