@@ -876,7 +876,8 @@ fn a_folder_that_waits_for_its_name_gives_way_when_recovery_is_pulled_too() {
     let back = |pull: &Pull| two(pull, &|path| path.starts_with(JOURNAL), &|path| !ours(path));
     let scrap = |pull: &Pull| pull.state.iter().any(|(path, thing)| waits(path) && matches!(thing, Thing::Scrap(_)));
     pulled_again(|plan| plan.fat && !plan.edit, to_stage);
-    pulled_again(|plan| plan.fat && !plan.edit, to_library);
+    // Folders are made in the library before a first sync, and for a renamed song that the stick has no room for twice.
+    pulled_again(|plan| plan.fat && !plan.edit && (plan.old.is_empty() || plan.full), to_library);
     pulled_again(|plan| plan.fat && !plan.edit, back);
     pulled_again(|plan| plan.fat && !plan.edit, scrap);
 }
