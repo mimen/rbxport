@@ -1358,7 +1358,7 @@ impl Publication {
         let theirs: Vec<bool> = entries
             .iter()
             .zip(&changed)
-            .map(|(entry, this)| *this && base_of(entry).is_none_or(|base| changed[base]))
+            .map(|(entry, this)| base_of(entry).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
             .collect();
         let move_away = |path: &Path, under: &str| -> std::io::Result<()> {
             let to = keep.join(under).join(path);
@@ -1368,7 +1368,7 @@ impl Publication {
             rename(&root.join(path), &to).map_err(at("move aside", &root.join(path)))?;
             fork_keep::moved_away(&root.join(path), &to) // fork: pulled sticks
         };
-        let kept_paths: Vec<PathBuf> = entries.iter().zip(&theirs).filter(|(_, t)| **t).map(|(e, _)| e.path.clone()).collect();
+        let mut kept_paths: Vec<PathBuf> = entries.iter().zip(&theirs).filter(|(_, t)| **t).map(|(e, _)| e.path.clone()).collect();
         let lists = fork_keep::lists(root, &journal, &steps(&entries, &moves), &kept_paths)?; // fork: pulled sticks
         check_rollback_journal_guards(root, &rollback_journals)?;
         // The device's earlier version of what stays theirs is kept.
@@ -1417,6 +1417,7 @@ impl Publication {
             Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
+        kept_paths.retain(|path| root.join(path).exists()); // fork: pulled sticks
         Ok(Some(kept_paths))
     }
 

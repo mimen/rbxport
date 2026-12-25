@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod fork_common;
 
-use fork_common::{analysis, audio, changes, copy_tree, legacy, on_disk, one_library, pull_back, recording, tree, Row, JOURNAL};
+use fork_common::{analysis, audio, changes, copy_tree, legacy, on_disk, one_library, pull_back, recording, tree, write_in_log, Row, JOURNAL};
 use rbl_export::{ExportOptions, ExportReport, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,11 +43,17 @@ impl Case {
     /// Three songs, of which one goes, one gets another artist and with it a new name, and one stays. A new one comes.
     /// `done` is the stick with every change made and none verified, `twin` the one whose sync was not pulled.
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// As [`Self::new`], with something done to the stick between its two syncs.
+    fn with(between: impl FnOnce(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (library, stick) = (dir.path().join("library"), dir.path().join("stick"));
         std::fs::create_dir_all(&stick).unwrap();
         let before = [song(&library, 1, "Ann"), song(&library, 2, "Ann"), song(&library, 3, "Ann")];
         sync(&stick, &before, &mut |_| {}).unwrap();
+        between(&stick);
         let after = vec![SourceTrack { artist: "Zoe".into(), ..before[0].clone() }, before[1].clone(), song(&library, 4, "Bob")];
         copy_tree(&stick, &dir.path().join("before"));
         let done = dir.path().join("done");
@@ -179,4 +185,40 @@ fn songs_kept_for_a_library_rekordbox_changed_never_stand_in_the_way_of_a_later_
         }
     }
     eprintln!("at most {most} files left over");
+}
+
+/// `SQLite` replays the log it finds beside a database, also one that another program has changed without it since.
+#[test]
+fn an_old_log_never_comes_back_beside_a_database_rekordbox_changed() {
+    let logs = ["-wal", "-shm"].map(|end| format!("{}{end}", LIBRARIES[0]));
+    let case = Case::with(|stick| {
+        write_in_log(stick, "update content set djPlayCount = 3");
+        std::fs::write(stick.join(&logs[1]), b"old").unwrap();
+    });
+    let record = changes(&case.at("done")).iter().position(|change| change.path.ends_with("manifest.json")).unwrap();
+    let stick = case.at("pulled");
+    copy_tree(&case.at("done"), &stick);
+    pull_back(&stick, record + 1, false);
+    // The record left the journal, and its name still has the old one. So all goes back but for what rekordbox changed.
+    let kept = stick.join(JOURNAL).join(".previous");
+    std::fs::copy(kept.join("PIONEER/rbxport/manifest.json"), stick.join("PIONEER/rbxport/manifest.json")).unwrap();
+    rekordbox_writes(&stick, LIBRARIES[0]);
+    let theirs = std::fs::read(stick.join(LIBRARIES[0])).unwrap();
+    let played = |log: Option<&[u8]>| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("exportLibrary.db");
+        std::fs::write(&file, &theirs)?;
+        if let Some(log) = log { std::fs::write(file.with_extension("db-wal"), log)?; }
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&file)?;
+        let counts = db.connection().prepare("select djPlayCount from content")?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        Ok(counts)
+    };
+    assert_eq!(played(None).unwrap(), [7; 3]);
+    let old = std::fs::read(kept.join(&logs[0])).unwrap();
+    assert!(played(Some(&old)).map_or(true, |counts| counts != [7; 3]), "the old log is one that would do harm");
+    rbl_export::recover(&stick).unwrap();
+    assert!(std::fs::read(stick.join(LIBRARIES[0])).unwrap() == theirs);
+    assert_eq!(logs.map(|log| stick.join(log).exists()), [false, false]);
+    assert!(sync(&stick, &case.after, &mut |_| {}).unwrap().verified);
+    plays(&stick, &case.after);
 }

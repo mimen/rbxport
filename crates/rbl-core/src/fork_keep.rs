@@ -1401,6 +1401,34 @@ mod tests {
     }
 
     #[test]
+    fn an_old_log_never_comes_back_beside_a_database_another_program_wrote() {
+        const DATABASE: &str = "PIONEER/rekordbox/exportLibrary.db";
+        const LOG: &str = "PIONEER/rekordbox/exportLibrary.db-wal";
+        let root = tempfile::tempdir().unwrap();
+        for path in [LOG, DATABASE, RECORD] { put(root.path(), path, b"old"); }
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for path in [DATABASE, RECORD] { put(publication.stage(), path, b"new"); }
+        publication.commit_retained(&[LOG, DATABASE, RECORD].map(PathBuf::from)).unwrap();
+        drop(publication);
+        // The record is only half in place, so all goes back but for the database.
+        half_a_record(root.path(), &root.path().join(".journal"));
+        settle_theirs(root.path(), &[DATABASE]).unwrap();
+        assert_eq!([DATABASE, LOG, RECORD].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), None, Some(b"old".to_vec())]);
+        assert_eq!(read(&root.path().join("kept/previous"), LOG), Some(b"old".to_vec()));
+
+        // Nor does a new one get there, when a backup that is put back brings one.
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), DATABASE, b"old");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for path in [DATABASE, LOG] { put(publication.stage(), path, b"new"); }
+        publication.commit_retained(&[DATABASE, LOG].map(PathBuf::from)).unwrap();
+        drop(publication);
+        std::fs::rename(root.path().join(LOG), root.path().join(".journal").join(LOG)).unwrap();
+        settle_theirs(root.path(), &[DATABASE]).unwrap();
+        assert_eq!([DATABASE, LOG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), None]);
+    }
+
+    #[test]
     fn a_renamed_song_keeps_both_names_for_another_programs_library() {
         use std::os::unix::fs::MetadataExt as _;
         for (undo, want) in [(no_record_yet as fn(&Path, &Path), "new"), (half_a_record, "old")] {

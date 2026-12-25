@@ -28,6 +28,7 @@ use crate::durable::{back_without, is_device_changed, Publication};
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
 const LIBRARIES: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
+const LOGS: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
 const COVER: &str = "PIONEER/Artwork/00001/a1.jpg";
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
@@ -221,9 +222,11 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
         let Some(bytes) = bytes_at(state, path) else { return Err(format!("{thing:?} at {}", path.display())) };
         there.insert(path.clone(), bytes);
     }
-    // Another writer's library stands for either.
-    there.retain(|path, bytes| !(bytes.starts_with(b"their ") && LIBRARIES.iter().any(|library| Path::new(library) == path)));
-    let theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
+    // Another writer's library stands for either, and its logs are that writer's too: see `follow`.
+    let logs = LOGS.map(PathBuf::from);
+    let mut theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
+    if theirs.contains(&Path::new(LIBRARIES[0])) { theirs.extend(logs.iter().map(PathBuf::as_path)); }
+    there.retain(|path, _| !theirs.contains(&path.as_path()));
     let mut differ = Vec::new();
     for (name, set) in [("old", &plan.old), ("new", &plan.new)] {
         let mut why = Vec::new();
@@ -331,6 +334,13 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     }
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
+    // SQLite replays the log it finds beside a database, whoever wrote either.
+    if bytes_at(&left, Path::new(LIBRARIES[0])).is_some_and(|bytes| bytes.starts_with(b"their ")) {
+        for log in LOGS {
+            let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(log)));
+            if was != is { found.wrong.push(format!("{log} is {} beside another program's database", if is.is_some() { "back" } else { "gone" })); }
+        }
+    }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
     found.wrong.append(&mut stick.harm);
     if !synced.lock().unwrap().insert(mark(&left)) { return found; }
