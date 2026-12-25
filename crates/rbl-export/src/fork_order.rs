@@ -206,7 +206,8 @@ impl Held {
 /// A sync that wrote songs of both stopped before it changed anything, and so
 /// did every one after it. A new song's folder that differs in nothing but
 /// that sigma has the spelling the stick has, or an earlier song.
-/// Capitals stay as they are, since macOS knows those for one name itself.
+/// Capitals stay as they are where macOS knows both for one name itself, as
+/// it does `ΝΙΚΟΣ` and `Νικος`, but not `ΝΙΚΟΣ` and `Νικοσ`.
 ///
 /// `placements` are upstream's, each with whether its name is fixed and
 /// whether it is the one the song has on the stick.

@@ -6424,7 +6424,8 @@ mod tests {
         ).unwrap();
         assert_eq!(placements[0].audio, preserved_path);
         assert_eq!(placements[1].audio, in_place_path);
-        assert_eq!(placements[2].audio, "/Contents/Σ/UnknownAlbum/same-3-1.mp3");
+        // fork: was `Σ`, which is the folder `ς` on exFAT and not found there under its own name.
+        assert_eq!(placements[2].audio, "/Contents/ς/UnknownAlbum/same-3-1.mp3");
     }
 
     #[test]
