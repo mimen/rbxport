@@ -640,3 +640,22 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// What this version makes of the sticks `burn/w-speed-back-new` wrote.
+#[test]
+fn a_stick_pulled_by_a_newer_version_is_recovered_or_refused() {
+    let plan = &plans()[0];
+    let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read("/tmp/rbx-way-back.json").unwrap()).unwrap();
+    let mut told: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for pull in &pulls {
+        let new = LIBRARIES.iter().filter(|library| bytes_at(&pull.state, Path::new(library)).is_some_and(|bytes| bytes.starts_with(b"new"))).count();
+        let journal = pull.state.contains_key(Path::new(JOURNAL));
+        let plays = plays(plan, |path| bytes_at(&pull.state, path)).is_ok();
+        let found = follow(pull, plan, false, false, &Mutex::new(HashSet::new()));
+        let end = if found.wrong.is_empty() { "RECOVERS and syncs".to_owned() } else { found.wrong.join(" AND ") };
+        let kind = format!("journal {journal}, libraries switched {new} of 2, plays before recovery {plays}: {end}");
+        told.entry(kind).or_insert_with(|| (0, pull.trail.clone())).0 += 1;
+    }
+    eprintln!("WAYBACK read {} sticks", pulls.len());
+    for (kind, (count, trail)) in told { eprintln!("WAYBACK {count:4} x {kind} | first at {trail}"); }
+}
