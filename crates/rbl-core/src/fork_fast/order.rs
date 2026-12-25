@@ -104,8 +104,12 @@ mod tests {
         for (path, before, _) in FILES { if before { put(root.path(), path, &format!("old {path}")); } }
         let publication = Publication::new(root.path(), ".journal").unwrap();
         for (path, _, after) in FILES { if after { put(publication.stage(), path, &format!("new {path}")); } }
+        let previous = root.path().join(".journal/.previous");
+        let mut copies = BTreeSet::new();
         let ((), log) = during(|| {
             publication.commit_retained_staged_checked(&FILES.map(|(path, ..)| PathBuf::from(path)), &BTreeSet::new(), || std::io::Result::Ok(())).unwrap();
+            // The record goes aside in one rename. No player reads it.
+            for (path, ..) in FILES.into_iter().filter(|(path, before, after)| *before && *after && *path != RECORD) { copies.insert(number(previous.join(path).metadata())); }
             publication.seal(Path::new(RECORD), b"sealed").unwrap();
             publication.finalize().unwrap();
         });
@@ -115,11 +119,11 @@ mod tests {
         let Did::Journal(staged) = &log[journal] else { unreachable!() };
         let flushed: BTreeSet<u64> = log[..journal].iter().filter_map(|did| if let Did::Flush(number) = did { Some(*number) } else { None }).collect();
         assert!(staged.is_subset(&flushed), "something in the stage was never flushed");
+        assert!(copies.len() == 4 && copies.is_subset(staged), "a file is replaced whose copy was not in the stage");
         assert!(settled(&log, journal), "the journal gets its name before all in it is on the stick: {:?}", &log[..journal]);
         assert_eq!(log[journal + 1], Did::Barrier, "and its name is there before anything it names changes");
 
         // Each library and the record waits for all before it, and so does the first file that goes.
-        let previous = root.path().join(".journal/.previous");
         for (path, _, after) in FILES.into_iter().filter(|(path, ..)| path.contains("rekordbox/") || *path == RECORD || *path == "Contents/Old/gone.mp3") {
             let to = if after { root.path().join(path) } else { previous.join(path) };
             let at = find(&|did| *did == Did::Rename(to.clone()));

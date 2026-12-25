@@ -55,6 +55,62 @@ fn a_spare_copy_is_called_whole_once_it_is() {
     assert_eq!(std::fs::read(spare).unwrap(), b"song");
 }
 
+const CUES: &str = "PIONEER/USBANLZ/P1/ANLZ0000.DAT";
+const LIBRARY: &str = "PIONEER/rekordbox/export.pdb";
+
+/// A stick pulled before the first step of a publication, with the new cues and
+/// library in the journal. The old cues have their copy there too when `copied`,
+/// and not when the stick was nearly full or an older rbxport wrote the journal.
+fn pulled_at_the_start(copied: bool) -> tempfile::TempDir {
+    use crate::durable::Publication;
+    let root = tempfile::tempdir().unwrap();
+    let publication = Publication::new(root.path(), ".journal").unwrap();
+    for (folder, set) in [(root.path(), "old"), (publication.stage(), "new")] {
+        for path in [CUES, LIBRARY] {
+            std::fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
+            std::fs::write(folder.join(path), format!("{set} {path}")).unwrap();
+        }
+    }
+    publication.commit_retained(&[CUES, LIBRARY].map(PathBuf::from)).unwrap();
+    drop(publication);
+    let journal = root.path().join(".journal");
+    for path in [CUES, LIBRARY] {
+        let (target, kept) = (root.path().join(path), journal.join(".previous").join(path));
+        std::fs::rename(&target, journal.join(path)).unwrap();
+        assert!(fill(&target, &kept).unwrap());
+        if path == CUES && !copied { std::fs::remove_file(kept).unwrap(); }
+    }
+    root
+}
+
+#[test]
+fn a_file_whose_copy_was_not_in_the_stage_is_replaced_after_a_barrier() {
+    use crate::durable::Publication;
+    let root = pulled_at_the_start(false);
+    let (cues, kept) = (root.path().join(CUES), root.path().join(".journal/.previous").join(CUES));
+    let ((), log) = during(|| Publication::recover(root.path(), ".journal").unwrap());
+    let replaced = first(&log, |did| *did == Did::Rename(cues.clone()));
+    assert!(log[..replaced].contains(&Did::Flush(number(kept.metadata()))));
+    assert!(settled(&log, replaced), "it is replaced ahead of the barrier: {:?}", &log[..=replaced]);
+    assert_eq!([cues, kept].map(|path| std::fs::read_to_string(path).unwrap()), ["new", "old"].map(|set| format!("{set} {CUES}")));
+}
+
+#[test]
+fn cues_another_program_changed_before_their_turn_stay_whatever_its_clock_says() {
+    use crate::durable::{is_device_changed, Publication};
+    let root = pulled_at_the_start(true);
+    // A player whose clock is years behind.
+    std::fs::write(root.path().join(CUES), "theirs").unwrap();
+    std::fs::File::options().write(true).open(root.path().join(CUES)).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+    let error = Publication::recover(root.path(), ".journal").unwrap_err();
+    assert!(is_device_changed(&error), "{error}");
+    let theirs = Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+    assert_eq!(theirs, Some(vec![PathBuf::from(CUES)]));
+    let read = |path: &str| std::fs::read_to_string(root.path().join(path)).unwrap();
+    assert_eq!([read(CUES), read(LIBRARY), read(&format!("kept/previous/{CUES}"))], ["theirs".into(), format!("old {LIBRARY}"), format!("old {CUES}")]);
+    assert!(!root.path().join(".journal").exists());
+}
+
 #[test]
 fn what_is_kept_from_a_settled_journal_has_left_it_before_that_is_deleted() {
     use crate::durable::Publication;

@@ -70,8 +70,7 @@ fn fill(to: &Path, from: &Path) -> std::io::Result<bool> {
             file.write_all(&buf[..n])?;
         }
         file.set_modified(time)?;
-        // Plain fsync (not F_FULLFSYNC): the source stays intact until a
-        // following change, whose `sync_dir` issues the drive-cache barrier.
+        // Plain fsync (not F_FULLFSYNC). The caller has a drive barrier follow before the source goes.
         plain_sync(&file)
     })();
     drop(file);
@@ -753,10 +752,10 @@ impl Digests {
     }
 
     /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
-    /// A library that is still to be replaced has its copy to tell: a player's clock is often wrong.
+    /// A file that is still to be replaced has its copy to tell: a player's clock is often wrong.
     pub(crate) fn theirs(&self, root: &Path, journal: &Path, path: &Path, present: bool, late: bool) -> std::io::Result<bool> {
         let image = journal.join(path);
-        if present && is_catalog_or_record(path) && !is_manifest(path) && readable(&image)? {
+        if present && !is_manifest(path) && readable(&image)? {
             let (target, kept) = (root.join(path), previous(journal, path)?);
             // The new one can have its name and still be in the journal, when a pull kept half of that rename.
             if readable(&kept)? && target.try_exists()? { return Ok(!same_file_contents(&target, &kept)? && !same_file_contents(&target, &image)?); }
