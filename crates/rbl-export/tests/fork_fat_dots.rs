@@ -31,11 +31,14 @@ fn song(folder: &Path, i: usize) -> SourceTrack {
     }
 }
 
-fn sync(stick: &Path, tracks: &[SourceTrack]) {
+/// Whether `seen` was so at any moment that the sync told of.
+fn sync(stick: &Path, tracks: &[SourceTrack], seen: &dyn Fn() -> bool) -> bool {
+    let mut met = false;
     let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
     let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
     let options = ExportOptions { sync: Some(&source), root: Some(ExportRoot::Standard), ..Default::default() };
-    assert!(export_with_options(stick, tracks, &[list], &[], &options, &mut |_| {}).unwrap().verified);
+    assert!(export_with_options(stick, tracks, &[list], &[], &options, &mut |_| met |= seen()).unwrap().verified);
+    met
 }
 
 fn check(image: &Path, part: &Path) -> (i32, Vec<String>) {
@@ -59,13 +62,27 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
     std::fs::create_dir_all(&at).unwrap();
     let source: PathBuf = dir.path().join("src");
     std::fs::create_dir_all(&source).unwrap();
-    let tracks: Vec<_> = (0..40).map(|i| song(&source, i)).collect();
+    let all: Vec<_> = (0..40).map(|i| song(&source, i)).collect();
+    // Their folders are new, for the songs and for their cues.
+    let renamed = |by: &str, songs: std::ops::Range<usize>| -> Vec<SourceTrack> {
+        all.iter().enumerate().map(|(i, track)| if songs.contains(&i) { SourceTrack { artist: format!("{by} {i}"), ..track.clone() } } else { track.clone() }).collect()
+    };
+    let (once, twice) = (renamed("Another", 5..10), renamed("A third", 5..10));
+    let covers = at.join("PIONEER/Artwork/00003");
     println!("new: {:?}", check(&image, &part));
     let mut wrong = 0;
-    for (what, tracks) in [("a first sync", &tracks[..30]), ("10 songs more", &tracks[..]), ("nothing new", &tracks[..]), ("20 songs fewer", &tracks[20..])] {
+    for (what, tracks) in [
+        ("a first sync", &all[..30]), ("10 songs more, and a third folder of covers", &all[..]), ("5 songs renamed", &once[..]),
+        ("5 songs renamed without room for two of each", &twice[..]), ("nothing new", &twice[..]), ("20 songs fewer", &twice[20..]),
+    ] {
         let (code, said) = run("hdiutil", &["attach", "-quiet", "-nobrowse", "-noverify", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]);
         assert_eq!(code, 0, "{said}");
-        sync(&at, tracks);
+        if what.contains("without room") { std::fs::write(at.join("something else.bin"), vec![1; 30 << 20]).unwrap(); }
+        assert_eq!(covers.is_dir(), !what.contains("first") && !what.contains("covers"), "{what}");
+        let song = |artist: &str| at.join(format!("Contents/{artist} 5/Album 5/t005.mp3")).is_file();
+        // With room a renamed song has its old name too until the libraries have switched.
+        let two = sync(&at, tracks, &|| [song("Artist"), song("Another"), song("A third")] == [true, true, false] || [song("Artist"), song("Another"), song("A third")] == [false, true, true]);
+        println!("{what}: two names {two}, {} MB free", fs2::available_space(&at).unwrap() >> 20);
         // No force: as a person ejects it.
         let (code, said) = run("hdiutil", &["detach", at.to_str().unwrap()]);
         if code != 0 { println!("STAYS ATTACHED: {said}"); std::process::exit(9); }
