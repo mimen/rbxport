@@ -381,6 +381,26 @@ pub async fn sync_state<R: Runtime>(State(ctx): State<Ctx<R>>, body: Bytes) -> R
     answer(result)
 }
 
+/// What the bytes of `path` hash to. It is read in parts, so that a drive too
+/// slow for the client's patience is not read on when the client has left.
+async fn hash_of(path: PathBuf) -> std::io::Result<String> {
+    use std::io::Read as _;
+    const PART: u64 = 8 * 1024 * 1024;
+    let (mut file, mut hash) = (None, blake3::Hasher::new());
+    loop {
+        let (path, opened) = (path.clone(), file.take());
+        let (read, now, so_far) = tokio::task::spawn_blocking(move || {
+            let mut part = opened.map_or_else(|| std::fs::File::open(path), Ok)?.take(PART);
+            hash.update_reader(&mut part)?;
+            std::io::Result::Ok((PART - part.limit(), part.into_inner(), hash))
+        }).await.map_err(std::io::Error::other)??;
+        if read < PART {
+            return Ok(so_far.finalize().to_hex().to_string());
+        }
+        (file, hash) = (Some(now), so_far);
+    }
+}
+
 /// Host: `GET /usb/file?path=&rev=`, only what a selection listed, and only
 /// while it is still the file that was listed. `HEAD` with `&hash=1` says what
 /// its bytes hash to, for a client whose own copy has nothing to vouch for it.
@@ -424,12 +444,9 @@ pub async fn file(request: Request) -> Response {
         return (StatusCode::OK, [("x-rbxport-rev-verified", "1")], bytes).into_response();
     }
     if request.method() == axum::http::Method::HEAD && query_value(request.uri(), "hash").is_some() {
-        let read = path.clone();
-        let hash = tokio::task::spawn_blocking(move || std::io::Result::Ok(blake3::Hasher::new().update_reader(std::fs::File::open(read)?)?.finalize().to_hex().to_string())).await;
-        return match hash {
-            Ok(Ok(hash)) if still_listed(&path) => (StatusCode::OK, [(fetch::HASH, hash)]).into_response(),
-            Ok(Ok(_)) => refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host."),
-            Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
+        return match hash_of(path.clone()).await {
+            Ok(hash) if still_listed(&path) => (StatusCode::OK, [(fetch::HASH, hash)]).into_response(),
+            Ok(_) => refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host."),
             Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
         };
     }
