@@ -224,3 +224,40 @@ fn json(status: StatusCode, body: &impl Serialize) -> Response<Vec<u8>> {
         .body(serde_json::to_vec(body).unwrap_or_default())
         .unwrap_or_default()
 }
+
+/// Fork releases carry `-fork.<yyyymmdd>.<HHMM>` as their semver prerelease tag;
+/// `UpdateChannel::Stable` still accepts them as stable fork builds.
+pub fn is_fork_release(version: &semver::Version) -> bool {
+    version.pre.as_str().starts_with("fork.")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use semver::Version;
+
+    use crate::update::UpdateChannel;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn stable_channel_accepts_newer_fork_releases_and_still_refuses_nightlies() {
+        let stable = UpdateChannel::Stable;
+        let older = v("1.14.1-fork.20261223.2339");
+        let newer = v("1.14.1-fork.20261224.1948");
+        let same_day_later = v("1.14.1-fork.20261224.2015");
+        let next_upstream = v("1.14.2-fork.20261225.905");
+        let nightly = v("1.14.2-nightly.202612250300");
+
+        assert!(stable.allows(&newer));
+        assert!(stable.offers(&older, &newer));
+        assert!(stable.offers(&newer, &same_day_later));
+        assert!(stable.offers(&newer, &next_upstream));
+        assert!(!stable.offers(&newer, &older), "no downgrade");
+        assert!(!stable.offers(&newer, &newer), "same build is up to date");
+        assert!(!stable.allows(&nightly), "upstream nightlies stay off stable");
+        assert!(!stable.offers(&newer, &nightly), "upstream nightlies stay off stable");
+    }
+}

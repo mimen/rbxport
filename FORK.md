@@ -56,6 +56,8 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src/views/settings/Preferences.tsx` | Server mode: the Server pane |
 | `src/app/App.tsx` | Server mode: `useRestartWhenIdle` beside the updater, given the page's running jobs |
 | `src/store/useUpdater.ts` | Server mode: `useRecheck` looks for updates every hour while the app is open, by the same preference |
+| `src/lib/updateChannel.ts` | Fork builds: `isPrerelease` treats `-fork.*` versions as stable releases rather than upstream nightlies |
+| `src-tauri/src/update.rs` | Fork builds: `UpdateChannel::Stable` accepts `-fork.*` versions via `crate::fork::is_fork_release` (`allows` and `offers` are `pub(crate)` for the fork test) |
 | `crates/rbl-db/src/write.rs` | Date Created: `TrackField::DateCreated` (wire name `dateCreated`, `YYYY-MM-DD` only, checked in fork-owned `fork_date_created.rs`) and `DateCreated` in `WRITABLE_COLUMNS` so undo can restore it. `StockDate` is never written |
 | `crates/rbl-db/src/lib.rs` | Date Created: `mod fork_date_created;` |
 | `crates/rbl-index/src/smart.rs` | Upstream fix carried: a Date Created smart rule read `StockDate`; it now reads `DateCreated` |
