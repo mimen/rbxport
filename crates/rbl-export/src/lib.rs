@@ -1737,12 +1737,6 @@ fn export_cancellable_inner(
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let db_dir = destination.join(root_name).join("rekordbox");
     catalogs::require_no_catalog_rollback_journal(&db_dir)?;
-    if expected.is_none() {
-        rbl_core::durable::create_dir_all(destination.join("Contents"))?;
-        // fork: fast-write. `USBANLZ` comes with the cues in it (`fork_order::cue_folder`).
-        rbl_core::durable::create_dir_all(&db_dir)?;
-    }
-
     if destination.join(PUBLICATION).exists() {
         progress(&ExportProgress { stage: "recovering", ..Default::default() });
     }
@@ -1753,7 +1747,11 @@ fn export_cancellable_inner(
         publication
     } else {
         before_sync(destination, expected_volume)?; // fork: pulled sticks
-        rbl_core::durable::Publication::new_bound(destination, PUBLICATION, expected_volume)?
+        let publication = rbl_core::durable::Publication::new_bound(destination, PUBLICATION, expected_volume)?;
+        // fork: pulled sticks. After recovery, and by way of the stage: one half made on the stick could not be used again.
+        // fork: fast-write. `USBANLZ` comes with the cues in it (`fork_order::cue_folder`).
+        publication.make_folders(&[Path::new("Contents"), &Path::new(root_name).join("rekordbox")])?;
+        publication
     };
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
@@ -3100,7 +3098,7 @@ fn export_cancellable_inner(
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
         && empty_history_export_tree(destination, root_name).unwrap_or(false);
     catalogs::protect_player_catalog_publication(&mut files, &mut required_absent);
-    if expected.is_none() { fork_order::cue_folder(destination, &files, root_name)?; } // fork: fast-write
+    if expected.is_none() { fork_order::cue_folder(&publication, &files, root_name)?; } // fork: fast-write
     let published = save_phase("publication", || {
         publication.commit_retained_staged_checked(&files, &required_absent, || {
             catalogs::require_no_catalog_rollback_journal(&db_dir)?;
@@ -3392,9 +3390,8 @@ pub fn create_library_with_root(
             return Err(changed());
         }
     }
-    rbl_core::durable::create_dir_all(destination.join("Contents"))?;
-    rbl_core::durable::create_dir_all(destination.join(root_name).join("USBANLZ"))?;
-    rbl_core::durable::create_dir_all(&db_dir)?;
+    let library = Path::new(root_name);
+    publication.make_folders(&[Path::new("Contents"), &library.join("USBANLZ"), &library.join("rekordbox")])?; // fork: pulled sticks
     let db_dir = publication.stage().join(root_name).join("rekordbox");
     rbl_core::durable::create_dir_all(&db_dir)?;
     let pdb = build_pdb(&PdbTables {

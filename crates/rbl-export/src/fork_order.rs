@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use rbl_core::durable::Publication;
+
 use crate::{fork_sources, incremental, Manifest, ManifestTrack, SourceTrack};
 
 /// The player libraries, in the order they switch over. Each one's `-wal` and
@@ -75,13 +77,13 @@ pub(crate) fn leave_equal(files: &mut Vec<PathBuf>, destination: &Path, stage: &
 /// Makes the folder for cues when no published file brings it, since every
 /// export leaves one. Else it comes with its files, and on a blank stick all
 /// cues arrive in one step (`fork_keep::new_folder`).
-pub(crate) fn cue_folder(destination: &Path, files: &[PathBuf], root_name: &str) -> std::io::Result<()> {
+pub(crate) fn cue_folder(publication: &Publication, files: &[PathBuf], root_name: &str) -> std::io::Result<()> {
     let folder = Path::new(root_name).join("USBANLZ");
     let companion = |path: &Path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("._"));
     if files.iter().any(|path| path.starts_with(&folder) && !companion(path)) {
         return Ok(());
     }
-    rbl_core::durable::create_dir_all(destination.join(folder))
+    publication.make_folders(&[&folder])
 }
 
 /// The old names of songs that only change their name. Removing them in this
