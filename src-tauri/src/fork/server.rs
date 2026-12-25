@@ -14,7 +14,8 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::uri::Authority;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -100,11 +101,22 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Tools on this machine (curl, the host's own scripts) need no token. A
-/// page in a browser here does: it always sends `Origin`, and without this
-/// rule any website could drive the library through 127.0.0.1.
-fn trusted_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
+fn from_this_mac(peer: SocketAddr, headers: &HeaderMap) -> bool {
     peer.ip().is_loopback() && !headers.contains_key(header::ORIGIN)
+}
+
+/// Tools on this machine (curl, the host's own scripts) need no token. A
+/// browser here does, and so does a request to any name but this Mac's own.
+/// `Sec-Fetch-Mode` is no sign of a browser: Node's `fetch` sends it too.
+fn trusted_local(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    let browser = headers.contains_key("sec-fetch-site")
+        || headers.get(header::USER_AGENT).is_some_and(|agent| agent.as_bytes().starts_with(b"Mozilla/"));
+    from_this_mac(peer, headers) && !browser && headers.get_all(header::HOST).iter().all(names_this_mac)
+}
+
+fn names_this_mac(host: &HeaderValue) -> bool {
+    let host = host.to_str().ok().and_then(|host| host.parse::<Authority>().ok());
+    host.is_some_and(|host| ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| host.host().eq_ignore_ascii_case(own)))
 }
 
 async fn authorized<R: Runtime>(
@@ -154,7 +166,8 @@ async fn compatible<R: Runtime>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| query_value(request.uri(), "c"));
-    if theirs.is_none() && number.is_none() && trusted_local(peer, request.headers()) {
+    // Whether it needed a token is settled by now.
+    if theirs.is_none() && number.is_none() && from_this_mac(peer, request.headers()) {
         return next.run(request).await;
     }
     match compat::refusal(number.as_deref(), theirs.as_deref(), &ctx.version) {
@@ -516,6 +529,130 @@ mod tests {
         assert_eq!(send(&router, post("/invoke/playlist_tree", LOOPBACK, &[])).await.0, StatusCode::OK, "local tools");
         let query = format!("/invoke/playlist_tree?token={TOKEN}&v={VERSION}");
         assert_eq!(send(&router, post(&query, TAILNET, &[])).await.0, StatusCode::OK, "token in the query");
+    }
+
+    const BROWSER: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    const READS: [&str; 6] = ["/version", "/rows/1?from=0&len=5", "/artwork/1", "/audio/1", "/usb/file?path=/x", "/answer/x"];
+
+    /// The answer's status, or none where the handler ended because this app has no library: either way it was let in.
+    async fn asked(router: &Router, method: &str, path: &str, headers: &[(&str, &str)]) -> Option<StatusCode> {
+        let mut builder = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let mut request = builder.body(Body::from(if method == "POST" { r#"{"probe":1}"# } else { "" })).unwrap();
+        request.extensions_mut().insert(ConnectInfo(LOOPBACK));
+        let router = router.clone();
+        tokio::spawn(async move { send(&router, request).await.0 }).await.ok()
+    }
+
+    /// What WebKit and Chrome were seen to send for each of these, without the headers that decide nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_web_page_on_the_host_reads_nothing() {
+        let (app, seen) = echo_app();
+        let router = router(ctx(&app));
+        let host = ("host", "127.0.0.1:48650");
+        let agent = ("user-agent", BROWSER);
+        let site = |site| ("sec-fetch-site", site);
+        let pages: [(&str, Vec<(&str, &str)>); 8] = [
+            ("an image, a sound, a script or a style", vec![host, agent, site("cross-site"), ("sec-fetch-mode", "no-cors"), ("referer", "http://page.example/")]),
+            ("an image without a referrer", vec![host, agent, site("cross-site"), ("sec-fetch-mode", "no-cors")]),
+            ("a link, a frame or a redirect", vec![host, agent, site("cross-site"), ("sec-fetch-mode", "navigate"), ("referer", "http://page.example/")]),
+            ("another page on this Mac", vec![host, agent, site("same-site"), ("sec-fetch-mode", "no-cors")]),
+            ("an address typed in", vec![host, agent, site("none"), ("sec-fetch-mode", "navigate")]),
+            ("a browser that says only its name", vec![host, agent]),
+            ("a browser with a name of its own", vec![host, ("user-agent", "Own/1.0"), site("cross-site")]),
+            ("a request with an origin", vec![host, agent, site("cross-site"), ("origin", "http://page.example")]),
+        ];
+        let mut let_in = Vec::new();
+        for (page, headers) in &pages {
+            for path in READS {
+                let status = asked(&router, "GET", path, headers).await;
+                if status != Some(StatusCode::UNAUTHORIZED) { let_in.push(format!("{page}: {path} {status:?}")); }
+            }
+        }
+        assert!(let_in.is_empty(), "{} let in, {let_in:#?}", let_in.len());
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached a command");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_to_another_name_needs_the_token() {
+        let (app, seen) = echo_app();
+        let router = router(ctx(&app));
+        let mut let_in = Vec::new();
+        for host in ["other.example:48650", "other.example", "127.0.0.1.other.example:48650", "localhost.other.example", "page.localhost:48650", "0.0.0.0:48650", "127.0.0.1@other.example", "", "a b"] {
+            for (method, path) in READS.map(|path| ("GET", path)).into_iter().chain([("POST", "/invoke/playlist_tree")]) {
+                let status = asked(&router, method, path, &[("host", host)]).await;
+                if status != Some(StatusCode::UNAUTHORIZED) { let_in.push(format!("{host:?}: {path} {status:?}")); }
+            }
+        }
+        assert!(let_in.is_empty(), "{} let in, {let_in:#?}", let_in.len());
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached a command");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_form_or_a_beacon_reaches_no_command() {
+        let (app, seen) = echo_app();
+        let router = router(ctx(&app));
+        let base = [("host", "127.0.0.1:48650"), ("user-agent", BROWSER), ("sec-fetch-site", "cross-site")];
+        // The browsers seen here send an origin with each. One that sends none is refused as well.
+        for (kind, mode) in [("text/plain", "navigate"), ("application/x-www-form-urlencoded", "navigate"), ("text/plain;charset=UTF-8", "no-cors")] {
+            for origin in [Some("http://page.example"), Some("null"), None] {
+                let mut headers = base.to_vec();
+                headers.extend([("content-type", kind), ("sec-fetch-mode", mode)]);
+                headers.extend(origin.map(|origin| ("origin", origin)));
+                assert_eq!(asked(&router, "POST", "/invoke/playlist_tree", &headers).await, Some(StatusCode::UNAUTHORIZED), "{kind}, {mode}, origin {origin:?}");
+            }
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached a command");
+    }
+
+    /// The headers these really send, as a scratch server saw them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hosts_own_tools_need_no_token() {
+        let (app, seen) = echo_app();
+        let router = router(ctx(&app));
+        let (local, number, json) = (("host", "localhost:48650"), ("host", "127.0.0.1:48650"), ("content-type", "application/json"));
+        let tools: [(&str, Vec<(&str, &str)>); 9] = [
+            ("curl", vec![local, ("user-agent", "curl/8.7.1"), ("accept", "*/*"), ("content-type", "application/x-www-form-urlencoded")]),
+            ("curl with JSON", vec![number, ("user-agent", "curl/8.7.1"), ("accept", "*/*"), json]),
+            ("Python's http.client", vec![local, ("accept-encoding", "identity"), json]),
+            ("Python's urllib", vec![local, ("accept-encoding", "identity"), ("user-agent", "Python-urllib/3.14"), ("connection", "close"), json]),
+            ("Node", vec![number, ("user-agent", "node"), ("accept", "*/*"), ("accept-language", "*"), ("sec-fetch-mode", "cors"), ("content-type", "text/plain;charset=UTF-8")]),
+            ("Bun", vec![number, ("user-agent", "Bun/1.3.14"), ("accept", "*/*")]),
+            ("Deno", vec![number, ("user-agent", "Deno/2.9.7"), ("accept", "*/*"), ("accept-language", "*")]),
+            ("over IPv6", vec![("host", "[::1]:48650"), ("user-agent", "curl/8.7.1")]),
+            ("without a host", vec![]),
+        ];
+        for (tool, headers) in &tools {
+            assert_eq!(asked(&router, "GET", "/version", headers).await, Some(StatusCode::OK), "{tool}");
+            assert_eq!(asked(&router, "POST", "/invoke/playlist_tree", headers).await, Some(StatusCode::OK), "{tool}");
+            assert_eq!(asked(&router, "GET", "/rows/1?from=0&len=5", headers).await, Some(StatusCode::OK), "{tool}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2 * tools.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_right_token_is_enough_from_anywhere() {
+        let (app, _) = echo_app();
+        let router = router(ctx(&app));
+        let (bearer, ours) = (("authorization", "Bearer secret-token"), compat::COMPAT.to_string());
+        let browser = [("user-agent", BROWSER), ("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "cors")];
+        let with = |more: &[(&'static str, &'static str)]| [&browser[..], more].concat();
+        // A client's page, through its forward: another port, an origin and the number of its build.
+        let mut page = vec![("host", "127.0.0.1:50123"), ("origin", "tauri://localhost"), bearer, (compat::HEADER, ours.as_str())];
+        page.extend(browser);
+        // The host's own browser, given the token. It names no build and never had to.
+        let here = with(&[("host", "127.0.0.1:48650"), bearer]);
+        let named = with(&[("host", "other.example:48650"), bearer]);
+        for headers in [&page, &here, &named] {
+            for (method, path) in [("GET", "/version"), ("GET", "/rows/1?from=0&len=5"), ("POST", "/invoke/playlist_tree")] {
+                assert_eq!(asked(&router, method, path, headers).await, Some(StatusCode::OK), "{path} {headers:?}");
+            }
+        }
+        let bare = with(&[("host", "127.0.0.1:48650")]);
+        assert_eq!(asked(&router, "GET", "/version?token=secret-token", &bare).await, Some(StatusCode::OK), "in the address");
+        assert_eq!(asked(&router, "GET", "/version?token=nope", &bare).await, Some(StatusCode::UNAUTHORIZED));
     }
 
     #[tokio::test(flavor = "multi_thread")]
