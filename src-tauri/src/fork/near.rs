@@ -33,7 +33,7 @@ const SONGS: usize = 200;
 const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Pieces of one song kept in memory when this Mac's disk takes no more, enough for any one chunk from the host.
 const UNWRITTEN: usize = 32;
-/// Songs warmed from one screen view.
+/// Songs on one screen, and the most that are warmed for it.
 const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
 /// Before a question that failed is asked again, and before a player hears that it is refused.
@@ -132,7 +132,8 @@ pub struct Near {
     /// The name the page gave each play (`remoteAudioUrl`), and the revision it began with.
     plays: Mutex<Vec<(String, String)>>,
     warm: tokio::sync::Semaphore,
-    warm_gen: AtomicU64,
+    /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
+    shown: Mutex<Vec<String>>,
     usual: Usual,
 }
 
@@ -156,7 +157,7 @@ impl Near {
             songs: Songs::default(),
             plays: Mutex::default(),
             warm: tokio::sync::Semaphore::new(WARMING),
-            warm_gen: AtomicU64::new(0),
+            shown: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
         })
     }
@@ -567,10 +568,18 @@ struct Warm {
     token: String,
 }
 
-/// The page shows these tracks. Replaces the request before it.
+/// The page shows these tracks too. One screen can come in several requests, so a song that waits for its turn is only
+/// dropped once `WARM_LIMIT` others were shown after it.
 async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusCode {
-    let generation = near.warm_gen.fetch_add(1, Ordering::Relaxed) + 1;
-    for track in asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
+    let tracks: Vec<String> = asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).collect();
+    {
+        let mut shown = near.shown.lock();
+        shown.retain(|track| !tracks.contains(track));
+        shown.extend(tracks.iter().cloned());
+        let past = shown.len().saturating_sub(WARM_LIMIT);
+        shown.drain(..past);
+    }
+    for track in tracks {
         let (near, token) = (Arc::clone(&near), asked.token.clone());
         tauri::async_runtime::spawn(async move {
             // A stick that is being filled needs the line more.
@@ -578,14 +587,10 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             let Ok(_turn) = near.warm.acquire().await else { return };
-            if near.warm_gen.load(Ordering::Relaxed) != generation {
-                return;
-            }
+            if !near.shown.lock().contains(&track) { return }
             let key = key(&track, &token);
             let Ok(song) = near.hold(&key, &track, &token, 0, 0, false).await else { return };
-            if near.warm_gen.load(Ordering::Relaxed) != generation {
-                return;
-            }
+            if !near.shown.lock().contains(&track) { return }
             let Some(head) = song.piece(0) else { return };
             let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
             // Sound begins after the tag, which holds the cover and can be long.
