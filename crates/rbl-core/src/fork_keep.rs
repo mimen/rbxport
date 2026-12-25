@@ -8,9 +8,10 @@
 //!
 //! A rename across folders changes both, and a stick can keep either change
 //! alone. A file under neither name is lost, and named. A file under both has
-//! one place for two names: removing one frees the place, and what is written
-//! there next is what the other then shows, or loses when that name goes too.
-//! So recovery parts the two before it writes anything ([`settle`]).
+//! one place for two names, and removing one frees the place. On FAT32 the
+//! other can then never be removed, and once a new song has that place, the
+//! next repair of the stick can cut the song down. So recovery takes both
+//! names aside before it writes anything ([`settle`]), and removes neither.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -136,8 +137,9 @@ const SPARE: &str = ".spare-";
 const WHOLE: &str = ".whole-";
 /// Notes of previous files the stick lost.
 const LOST: &str = ".lost-";
-/// Which two names are being parted.
+/// Which two names are being parted, and where both end up.
 const PARTING: &str = ".parting-";
+const TWICE: &str = ".twice-";
 /// When the publication last did something, once another program was seen to have written since.
 const SEEN: &str = ".seen-";
 /// What another program wrote and keeps.
@@ -340,11 +342,14 @@ pub(crate) fn refuse_changed_songs(root: &Path, journal: &Path, moves: &BTreeMap
     Ok(())
 }
 
-/// Removes two names for one place. It is free as soon as one has gone, and a
-/// pull can leave the other. So both are noted first, and [`finish_partings`]
-/// comes before recovery writes anything. The library's name goes first: on
-/// FAT32 the other can then be one that nothing removes or writes over, and
-/// in the journal that is in nobody's way.
+/// Takes two names for one place off the library and out of the way, both into
+/// the journal. Neither is ever removed ([`discard`]): that would free the place
+/// under the other. A file is cut down to the piece of the stick that both names
+/// begin with, so it hardly takes room. That is only done while their numbers
+/// show that they are one ([`one_place`]), and else both stay whole.
+///
+/// A pull can leave some of this undone. So the names are noted first, and
+/// [`finish_partings`] comes before recovery writes anything.
 fn part(root: &Path, journal: &Path, names: [&Path; 2]) -> std::io::Result<()> {
     part_all(root, journal, &names)
 }
@@ -358,17 +363,64 @@ fn part_all(root: &Path, journal: &Path, names: &[&Path]) -> std::io::Result<()>
 fn finish_parting(root: &Path, journal: &Path, note: &Path) -> std::io::Result<()> {
     // A note that does not read was pulled while it was written, before either name went.
     let paths: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(note)?).unwrap_or_default();
-    for path in paths.iter().filter(|path| path.components().all(|part| matches!(part, Component::Normal(_)))) {
-        let name = root.join(path);
-        if name.symlink_metadata().is_ok() {
-            remove(&name)?;
-            left(name.parent())?;
+    let names: Vec<PathBuf> = paths.iter().filter(|path| path.components().all(|part| matches!(part, Component::Normal(_)))).map(|path| root.join(path)).collect();
+    // Files of one folder can be alike and still be two, such as covers.
+    let folder = names.iter().any(|name| name.is_dir());
+    for name in names.iter().filter(|name| name.symlink_metadata().is_ok()) {
+        if names.iter().chain(&set_aside(journal)?).any(|other| one_place(name, other) || !folder && alike(name, other)) {
+            // A pull can leave this name as well as the new one. Then it goes aside once more.
+            rename(name, &free_name(journal, TWICE)?)?;
+            left(Some(journal))?;
+        } else {
+            // What a doubled folder holds has one name in it, and so has a file that a repair parted.
+            remove(name)?;
         }
+        left(name.parent())?;
     }
-    // Without the note nobody would know of a name that is still there, and its place is free.
+    let aside = set_aside(journal)?;
+    for name in aside.iter().filter(|name| aside.iter().any(|other| one_place(name, other))) {
+        if name.symlink_metadata()?.is_dir() || name.metadata()?.len() < 2 { continue; }
+        let file = std::fs::File::options().write(true).open(name)?;
+        file.set_len(1)?;
+        plain_sync(&file)?;
+    }
+    // Without the note nobody would know of a name that is still there.
     barrier_at(note)?;
     remove(note)?;
     left(Some(journal))
+}
+
+/// The names in the journal of what had two.
+fn set_aside(journal: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let names = std::fs::read_dir(journal)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+    Ok(names.into_iter().filter(|name| name.to_string_lossy().starts_with(TWICE)).map(|name| journal.join(name)).collect())
+}
+
+/// What tells a place on the stick from any other. `None` for a scrap, and for a file without bytes, which has no place.
+/// Elsewhere than on macOS nothing tells: see [`doubled`].
+fn place(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        path.symlink_metadata().ok().filter(|meta| meta.is_dir() || meta.is_file() && meta.len() > 0).map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether two names stand for one place. In a folder that has two names itself each file is seen twice, and has one.
+fn one_place(one: &Path, other: &Path) -> bool {
+    place(one).is_some_and(|here| place(other) == Some(here))
+        && !(one.file_name() == other.file_name() && one.parent().and_then(place) == other.parent().and_then(place))
+}
+
+/// Whether two names of a file that only ever moved have a number each. Then a Mac numbers this stick by something
+/// else than the place, and nothing shows whether they have one or two.
+fn alike(one: &Path, other: &Path) -> bool {
+    cfg!(target_os = "macos") && place(one) != place(other) && twins(one, other).unwrap_or(false)
 }
 
 fn finish_partings(root: &Path, journal: &Path) -> std::io::Result<()> {
@@ -831,7 +883,7 @@ pub(crate) fn free_name(root: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other(format!("The stick has no name left for {prefix}")))
 }
 
-/// Where a folder with a scrap in it ends up. Nothing here removes one.
+/// Where a folder ends up that holds a scrap, or two names for one place. Nothing here removes one.
 const DAMAGED: &str = ".rbxport-damaged-";
 
 /// Deletes a finished journal or an old stage, as far as the stick allows.
@@ -840,10 +892,27 @@ const DAMAGED: &str = ".rbxport-damaged-";
 /// on the stick was never taken. macOS 15 will not delete one, and once
 /// another file has that place, deleting the scrap would free it under that
 /// file. So what holds a scrap is put aside for good, with nothing else in it,
-/// for a disk repair to clear.
+/// for a disk repair to clear. The same goes for two names of one place: see [`part`].
 pub(crate) fn discard(root: &Path, folder: &Path) {
-    if crate::durable::remove_tree(folder).is_err() && clear(folder, &refused) {
+    let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
+    find_twice(folder, &mut seen, &mut twice);
+    let aside = set_aside(folder).unwrap_or_default();
+    twice.extend(aside.iter().filter(|name| aside.iter().any(|other| alike(name, other))).filter_map(|name| place(name)));
+    // A pull can leave the folder itself under the name it had before.
+    let shared = std::fs::read_dir(root).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".rbxport-") && one_place(folder, &entry.path()));
+    if twice.is_empty() && !shared && crate::durable::remove_tree(folder).is_ok() { return; }
+    if clear(folder, &|path| refused(path) || place(path).is_some_and(|place| twice.contains(&place))) || shared {
         if let Ok(name) = free_name(root, DAMAGED) { let _ = std::fs::rename(folder, name); }
+    } else {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
+
+/// Adds the places below `folder` that have more than one name there to `twice`.
+fn find_twice(folder: &Path, seen: &mut BTreeSet<(u64, u64)>, twice: &mut BTreeSet<(u64, u64)>) {
+    for path in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+        let Some(place) = place(&path) else { continue };
+        if !seen.insert(place) { twice.insert(place); } else if path.is_dir() { find_twice(&path, seen, twice); }
     }
 }
 
@@ -852,21 +921,18 @@ pub(crate) fn refused(path: &Path) -> bool {
     path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::InvalidInput)
 }
 
-/// Removes all it can below `folder`, and says whether it met a scrap.
-fn clear(folder: &Path, is_scrap: &dyn Fn(&Path) -> bool) -> bool {
-    let mut scrap = false;
+/// Removes all it can below `folder`, and says whether it met anything that `stays`.
+fn clear(folder: &Path, stays: &dyn Fn(&Path) -> bool) -> bool {
+    let mut met = false;
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
-        if is_scrap(&path) {
-            scrap = true;
-        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            scrap |= clear(&path, is_scrap);
+        if stays(&path) || entry.file_type().is_ok_and(|kind| kind.is_dir()) && clear(&path, stays) {
+            met = true;
         } else {
-            let _ = std::fs::remove_file(&path);
+            let _ = if path.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
         }
     }
-    let _ = std::fs::remove_dir(folder);
-    scrap
+    met
 }
 
 /// The highest folder above `path` that the stick does not have yet, when all
@@ -1074,6 +1140,9 @@ mod stick;
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod barriers;
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod image;
 
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
@@ -1175,6 +1244,27 @@ mod tests {
         });
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"old cues"[..]));
+    }
+
+    /// Should a Mac number the files of a stick by something else than their place, nothing shows that two names have one.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn two_names_with_a_number_each_both_stay_whole_and_the_next_sync_goes_through() {
+        let root = pulled(1, |root, journal| {
+            let (song, image) = (root.join(SONG), journal.join(SONG));
+            std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+            std::fs::copy(&song, &image).unwrap();
+            std::fs::File::options().write(true).open(image).unwrap().set_modified(song.metadata().unwrap().modified().unwrap()).unwrap();
+        });
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!([SONG, LIBRARY].map(|path| read(root.path(), path)), [None, Some(b"old library".to_vec())]);
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        put(publication.stage(), SONG, b"song");
+        publication.commit(&[SONG.into()]).unwrap();
+        assert_eq!(read(root.path(), SONG).as_deref(), Some(&b"song"[..]));
+        let folders: Vec<PathBuf> = std::fs::read_dir(root.path()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".rbxport-damaged-")).collect();
+        let aside: Vec<Vec<u8>> = folders.iter().flat_map(|folder| std::fs::read_dir(folder).unwrap()).map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect();
+        assert_eq!(aside, [b"song", b"song"]);
     }
 
     #[test]

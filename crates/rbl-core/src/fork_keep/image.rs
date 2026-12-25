@@ -1,0 +1,251 @@
+//! Two names for one place, on real FAT32 and exFAT images: `stick.rs` can only
+//! play that. The second name is written into the image by hand, as a pull
+//! between the two halves of a rename leaves it.
+
+use std::fs::File;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::durable::Publication;
+
+/// Names that FAT keeps in its short form, so that they can be found there.
+const JOURNAL: &str = "JOURNAL";
+const OLD: [&str; 2] = ["B/OLD.MP3", "C/OLD.MP3"];
+const NEW: [&str; 4] = ["B/SONG.MP3", "C/LAST.MP3", "C/NEW/ONE.MP3", "C/NEW/TWO.MP3"];
+
+fn run(program: &str, args: &[&str]) -> String {
+    let done = Command::new(program).args(args).output().unwrap();
+    assert!(done.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    String::from_utf8(done.stdout).unwrap()
+}
+
+fn attach(args: &[&str], image: &Path) -> String {
+    let said = run("hdiutil", &[&["attach", "-nobrowse", "-imagekey", "diskimage-class=CRawDiskImage"], args, &[image.to_str().unwrap()]].concat());
+    said.split_whitespace().next().unwrap().to_owned()
+}
+
+/// The stick, plugged in.
+struct Stick(PathBuf, String);
+
+impl Drop for Stick {
+    fn drop(&mut self) {
+        if !Command::new("hdiutil").args(["detach", "-quiet", &self.1]).status().unwrap().success() { let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force", &self.1]).status(); }
+    }
+}
+
+/// The stick, unplugged.
+struct Image {
+    folder: tempfile::TempDir,
+    fat: bool,
+}
+
+/// A name as it lies in the image.
+struct Entry {
+    name: String,
+    /// The slots of 32 bytes it takes.
+    slots: Vec<u64>,
+    place: u32,
+    folder: bool,
+}
+
+impl Image {
+    fn new(fat: bool) -> Self {
+        let image = Self { folder: tempfile::tempdir().unwrap(), fat };
+        File::create(image.path()).unwrap().set_len(40 << 20).unwrap();
+        let device = attach(&["-nomount"], &image.path());
+        let raw = device.replace("/dev/disk", "/dev/rdisk");
+        if fat { run("/sbin/newfs_msdos", &["-F", "32", "-c", "1", "-v", "TWICE", &raw]) } else { run("/sbin/newfs_exfat", &["-v", "TWICE", &raw]) };
+        run("hdiutil", &["detach", "-quiet", &device]);
+        image
+    }
+
+    fn path(&self) -> PathBuf {
+        self.folder.path().join("stick.img")
+    }
+
+    fn mount(&self) -> Stick {
+        let at = self.folder.path().canonicalize().unwrap().join("stick");
+        std::fs::create_dir_all(&at).unwrap();
+        let device = attach(&["-mountpoint", at.to_str().unwrap()], &self.path());
+        Stick(at, device)
+    }
+
+    fn file(&self) -> File {
+        File::options().read(true).write(true).open(self.path()).unwrap()
+    }
+
+    fn read<const N: usize>(&self, at: u64) -> [u8; N] {
+        let mut bytes = [0; N];
+        self.file().read_exact_at(&mut bytes, at).unwrap();
+        bytes
+    }
+
+    fn number(&self, at: u64) -> u64 {
+        u32::from_le_bytes(self.read(at)).into()
+    }
+
+    /// Bytes in a cluster, where the first one is, where their table is, and the cluster of the top folder.
+    fn layout(&self) -> (u64, u64, u64, u32) {
+        let boot: [u8; 512] = self.read(0);
+        let short = |at: usize| u64::from(u16::from_le_bytes([boot[at], boot[at + 1]]));
+        if self.fat {
+            let (sector, table) = (short(11), short(14) * short(11));
+            (sector * u64::from(boot[13]), table + u64::from(boot[16]) * self.number(36) * sector, table, self.number(44) as u32)
+        } else {
+            let sector = 1 << boot[108];
+            (sector << boot[109], self.number(88) * sector, self.number(80) * sector, self.number(96) as u32)
+        }
+    }
+
+    /// What the names of the folder at `place` are, and the slots left after them.
+    fn list(&self, place: u32) -> (Vec<Entry>, Vec<u64>) {
+        let (size, first, table, _) = self.layout();
+        let mut clusters = vec![u64::from(place)];
+        while self.fat {
+            let next = self.number(table + 4 * clusters[clusters.len() - 1]) & 0x0FFF_FFFF;
+            if !(2..0x0FFF_FFF7).contains(&next) { break; }
+            clusters.push(next);
+        }
+        let slots: Vec<u64> = clusters.iter().flat_map(|cluster| (0..size / 32).map(move |slot| first + (cluster - 2) * size + slot * 32)).collect();
+        let (mut found, mut at, mut start) = (Vec::new(), 0, 0);
+        while at < slots.len() {
+            let slot: [u8; 32] = self.read(slots[at]);
+            let half = |at: usize| u32::from(u16::from_le_bytes([slot[at], slot[at + 1]]));
+            at += 1;
+            match slot[0] {
+                0 => return (found, slots[at - 1..].to_vec()),
+                0x85 if !self.fat => {
+                    let end = at + usize::from(slot[1]);
+                    let stream: [u8; 32] = self.read(slots[at]);
+                    let name: Vec<u16> = slots[at + 1..end].iter().flat_map(|at| self.read::<32>(*at)[2..].chunks(2).map(|two| u16::from_le_bytes([two[0], two[1]])).collect::<Vec<_>>()).take(stream[3].into()).collect();
+                    found.push(Entry { name: String::from_utf16(&name).unwrap(), slots: slots[at - 1..end].to_vec(), place: u32::from_le_bytes([stream[20], stream[21], stream[22], stream[23]]), folder: slot[4] & 0x10 != 0 });
+                    at = end;
+                }
+                // A long name comes in slots of its own before the short one.
+                _ if !self.fat || slot[0] != 0xE5 && slot[11] == 0x0F => continue,
+                0xE5 | b'.' => {}
+                _ if slot[11] & 8 != 0 => {}
+                _ => {
+                    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_owned();
+                    let name = [text(&slot[..8]), text(&slot[8..11])].join(".");
+                    found.push(Entry { name: name.trim_end_matches('.').to_owned(), slots: slots[start..at].to_vec(), place: half(20) << 16 | half(26), folder: slot[11] & 0x10 != 0 });
+                }
+            }
+            start = at;
+        }
+        (found, Vec::new())
+    }
+
+    fn find(&self, path: &str) -> Entry {
+        let mut place = self.layout().3;
+        let mut found = None;
+        for part in path.split('/') {
+            let entry = self.list(place).0.into_iter().find(|entry| entry.name == part).unwrap_or_else(|| panic!("no {part} of {path} in the image"));
+            place = entry.place;
+            found = Some(entry);
+        }
+        found.unwrap()
+    }
+
+    /// Gives what is at `path` the name `twin` as well.
+    fn twice(&self, path: &str, twin: &str) {
+        let (entry, free) = (self.find(path), self.list(self.find(twin.rsplit_once('/').unwrap().0).place).1);
+        assert!(entry.slots.len() <= free.len(), "no room for {twin}");
+        for (from, to) in entry.slots.iter().zip(free) { self.file().write_all_at(&self.read::<32>(*from), to).unwrap(); }
+    }
+
+    /// Marks the stick as pulled while it was in use, or as ejected. macOS repairs the first before it mounts it.
+    fn mark(&self, pulled: bool) {
+        let (_, first, table, _) = self.layout();
+        if self.fat {
+            for table in [table, table + (first - table) / 2] {
+                let mark = self.number(table + 4) as u32;
+                self.file().write_all_at(&if pulled { mark & !0x0800_0000 } else { mark | 0x0800_0000 }.to_le_bytes(), table + 4).unwrap();
+            }
+        } else {
+            let [mark] = self.read(106);
+            self.file().write_all_at(&[if pulled { mark | 2 } else { mark & !2 }], 106).unwrap();
+        }
+    }
+
+    /// The names below the folder at `place` whose place counts as free.
+    fn dead(&self, place: u32, above: &str) -> Vec<String> {
+        let (size, first, table, root) = self.layout();
+        let taken = |place: u32| if self.fat { self.number(table + 4 * u64::from(place)) & 0x0FFF_FFFF != 0 } else {
+            let map = (0..).map(|slot| self.read::<32>(first + u64::from(root - 2) * size + slot * 32)).find(|slot| slot[0] == 0x81).unwrap();
+            let map = first + u64::from(u32::from_le_bytes([map[20], map[21], map[22], map[23]]) - 2) * size;
+            let [byte] = self.read(map + u64::from(place - 2) / 8);
+            byte >> ((place - 2) % 8) & 1 == 1
+        };
+        self.list(place).0.into_iter().filter(|entry| entry.place != 0).flat_map(|entry| {
+            let name = format!("{above}{}", entry.name);
+            if !taken(entry.place) { vec![name] } else if entry.folder { self.dead(entry.place, &format!("{name}/")) } else { Vec::new() }
+        }).collect()
+    }
+}
+
+fn song(path: &str) -> Vec<u8> {
+    format!("{path} ").into_bytes().repeat(8000)
+}
+
+fn publish(root: &Path) -> Publication {
+    let publication = Publication::new(root, JOURNAL).unwrap();
+    for path in NEW {
+        std::fs::create_dir_all(publication.stage().join(path).parent().unwrap()).unwrap();
+        std::fs::write(publication.stage().join(path), song(path)).unwrap();
+    }
+    publication
+}
+
+/// Recovery removed one name and then the other. On FAT32 the second stayed, for a place that was free: every sync was
+/// refused if it was a folder, and if it was a song, the next repair could cut down whatever had that place by then.
+#[test]
+fn a_new_folder_and_a_new_song_under_two_names_harm_nothing_on_a_real_stick() {
+    for fat in [true, false] {
+        let image = Image::new(fat);
+        let paths = NEW.map(PathBuf::from);
+        {
+            let stick = image.mount();
+            for path in OLD {
+                std::fs::create_dir_all(stick.0.join(path).parent().unwrap()).unwrap();
+                std::fs::write(stick.0.join(path), song(path)).unwrap();
+            }
+            publish(&stick.0).commit_retained(&paths).unwrap();
+            for path in ["B/SONG.MP3", "C/LAST.MP3", "C/NEW"] { std::fs::rename(stick.0.join(path), stick.0.join(JOURNAL).join(path)).unwrap(); }
+        }
+        let doubled = ["B/SONG.MP3", "C/NEW"];
+        for path in doubled { image.twice(&format!("{JOURNAL}/{path}"), path); }
+        let left = std::fs::read(image.path()).unwrap();
+        for pulled in [false, true] {
+            let how = format!("{}, {}", if fat { "FAT32" } else { "exFAT" }, if pulled { "marked as pulled" } else { "marked clean" });
+            std::fs::write(image.path(), &left).unwrap();
+            image.mark(pulled);
+            let places = doubled.map(|path| u64::from(image.find(path).place));
+            {
+                let stick = image.mount();
+                // Recovery takes two names for one place when their numbers are equal. The number is the place, not made up from where the entry is.
+                let numbers = |path: &str| [stick.0.join(path), stick.0.join(JOURNAL).join(path)].map(|path| path.metadata().map(|meta| if meta.len() > 0 { meta.ino() } else { 0 }).unwrap_or(0));
+                for (path, place) in doubled.iter().zip(places) {
+                    let found = numbers(path);
+                    if pulled { assert!(found.contains(&place) && found.contains(&0), "{how}: {path} has {found:?} and is at {place}"); } else { assert_eq!(found, [place; 2], "{how}: {path}"); }
+                }
+                Publication::recover(&stick.0, JOURNAL).unwrap_or_else(|error| panic!("{how}: {error}"));
+                assert_eq!(NEW.map(|path| stick.0.join(path).exists()), [false; 4], "{how}");
+                publish(&stick.0).commit(&paths).unwrap_or_else(|error| panic!("{how}, the next sync: {error}"));
+                // One song for all that is free, so that it takes every place that was given back.
+                let big = File::create(stick.0.join("C/BIG.MP3")).unwrap();
+                let mut at = 0;
+                while let Ok(written) = big.write_at(&[7; 1 << 16], at) { at += written as u64; }
+                assert!(at > 30 << 20, "{how}: only {at} bytes were free");
+                big.sync_all().unwrap();
+            }
+            assert_eq!(image.dead(image.layout().3, ""), Vec::<String>::new(), "{how}: names for a place that is free");
+            image.mark(true);
+            let stick = image.mount();
+            for path in OLD.iter().chain(&NEW) { assert!(std::fs::read(stick.0.join(path)).unwrap() == song(path), "{how}: {path} after the next repair"); }
+            let big = std::fs::read(stick.0.join("C/BIG.MP3")).unwrap();
+            assert!(big.len() > 30 << 20 && big.iter().all(|byte| *byte == 7), "{how}: the big song has {} bytes after the next repair", big.len());
+        }
+    }
+}

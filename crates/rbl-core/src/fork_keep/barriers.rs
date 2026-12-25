@@ -23,11 +23,16 @@ fn is_note(path: &Path, kind: &str) -> bool {
     path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(kind))
 }
 
+/// The name `path` goes aside, or off the stick on a system that can't tell two names for one place.
+fn goes(did: &Did, path: &Path) -> bool {
+    matches!(did, Did::Rename(to) if is_note(to, TWICE)) || *did == Did::Remove(path.to_owned())
+}
+
 #[test]
 fn a_note_is_there_under_its_name_before_anything_is_done_by_it() {
     let (root, [journal, song, kept]) = doubled_song();
     let ((), log) = during(|| part(root.path(), &journal, [&song, &kept]).unwrap());
-    let gone = first(&log, |did| *did == Did::Remove(song.clone()));
+    let gone = first(&log, |did| goes(did, &song));
     assert!(settled(&log, gone), "the first name goes ahead of the barrier: {:?}", &log[..=gone]);
     assert!(log[..gone].contains(&Did::Flush(number(journal.metadata()))), "the note's own name is part of it");
     assert!(!song.exists() && !kept.exists());
@@ -37,7 +42,7 @@ fn a_note_is_there_under_its_name_before_anything_is_done_by_it() {
 fn a_note_stays_until_both_names_are_gone_for_certain() {
     let (root, [journal, song, kept]) = doubled_song();
     let ((), log) = during(|| part(root.path(), &journal, [&song, &kept]).unwrap());
-    let last = first(&log, |did| *did == Did::Remove(kept.clone()));
+    let last = log.iter().rposition(|did| goes(did, &kept)).unwrap();
     let note = first(&log, |did| matches!(did, Did::Remove(path) if is_note(path, PARTING)));
     assert!(last < note && settled(&log, note), "the note goes ahead of the barrier: {:?}", &log[..=note]);
 }
