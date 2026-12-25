@@ -484,8 +484,13 @@ impl Drop for Claim {
 
 const MARK: &std::ffi::CStr = c"com.mimen.rbxport.revision";
 
-/// The host revision a cached copy was fetched at, kept on the file itself so
-/// the two can never come apart.
+/// On a whole copy, the host revision it was fetched at and the hash of the
+/// bytes that came. On a half, how many came and their hash. It is kept on the
+/// file itself, so the two can never come apart.
+///
+/// Nothing is flushed for it. After a power cut a copy can have its name, its
+/// size and its mark, and a block of nothing inside. The hash finds that, and
+/// the copy comes again.
 #[allow(unsafe_code)]
 fn mark(path: &Path, tag: &str) -> std::io::Result<()> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
@@ -497,16 +502,79 @@ fn mark(path: &Path, tag: &str) -> std::io::Result<()> {
 #[allow(unsafe_code)]
 fn marked(path: &Path) -> Option<String> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
-    let mut value = [0_u8; 160];
+    let mut value = [0_u8; 256];
     // SAFETY: the buffer is as long as the length given.
     let length = unsafe { libc::getxattr(path.as_ptr(), MARK.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };
     String::from_utf8(value.get(..usize::try_from(length).ok()?)?.to_vec()).ok()
 }
 
-/// The cached copy is the host's file at that revision, and readable.
+/// The cached copy claims to be the host's file at that revision, and is readable.
 pub fn fresh(local: &Path, file: &HostFile) -> bool {
     std::fs::metadata(local).is_ok_and(|meta| meta.is_file() && meta.len() == file.size && meta.permissions().mode() & 0o400 != 0)
-        && marked(local).is_some_and(|mark| mark == tag(&file.revision()))
+        && marked(local).is_some_and(|mark| mark.split_once(' ').is_some_and(|(revision, _)| revision == tag(&file.revision())))
+}
+
+/// Copies this run of the app has fetched or read through, with their marks.
+static SOUND: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+
+fn known_sound(local: &Path) -> bool {
+    marked(local).is_some_and(|mark| SOUND.lock().get(local) == Some(&mark))
+}
+
+/// Whether a fresh copy still has the bytes that came. It is read once for each
+/// run of the app, right before the exporter reads it too.
+fn sound(local: &Path, quit: impl Fn() -> bool) -> Result<bool, Stop> {
+    use std::io::Read as _;
+    if known_sound(local) {
+        return Ok(true);
+    }
+    let Some(mark) = marked(local) else { return Ok(false) };
+    let Ok(mut copy) = std::fs::File::open(local) else { return Ok(false) };
+    let (mut hash, mut some) = (blake3::Hasher::new(), vec![0; 1024 * 1024]);
+    loop {
+        if quit() {
+            return Err(Stop::Cancelled);
+        }
+        match copy.read(&mut some) {
+            Ok(0) => break,
+            Ok(n) => { hash.update(&some[..n]); }
+            Err(_) => return Ok(false),
+        }
+    }
+    let same = mark.split_once(' ').is_some_and(|(_, theirs)| theirs == hash.finalize().to_hex().as_str());
+    if same {
+        SOUND.lock().insert(local.to_path_buf(), mark);
+    }
+    Ok(same)
+}
+
+/// What has come of a file so far.
+#[derive(Default)]
+struct Half {
+    have: u64,
+    hash: blake3::Hasher,
+}
+
+/// How much may come before a half is marked again. As much may have to come twice.
+const VOUCH: u64 = 256 * 1024;
+
+impl Half {
+    /// What `part` holds, as far as its mark vouches for it.
+    fn found(part: &Path) -> Self {
+        let sound = || {
+            let mark = marked(part)?;
+            let (have, theirs) = mark.split_once(' ')?;
+            let mut half = Self { have: have.parse().ok()?, hash: blake3::Hasher::new() };
+            let read = std::io::copy(&mut std::io::Read::take(std::fs::File::open(part).ok()?, half.have), &mut half.hash).ok()?;
+            (read == half.have && half.hash.finalize().to_hex().as_str() == theirs).then_some(half)
+        };
+        sound().unwrap_or_default()
+    }
+
+    /// Without the mark, all of it comes again, which is no error.
+    fn vouch(&self, part: &Path) {
+        let _ = mark(part, &format!("{} {}", self.have, self.hash.finalize().to_hex()));
+    }
 }
 
 fn stamp(path: &Path, file: &HostFile) -> std::io::Result<()> {
@@ -579,13 +647,19 @@ fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
             taken.all.push(local.to_path_buf());
         }
     }
-    if fresh(local, &file) {
+    if fresh(local, &file) && known_sound(local) {
         return Ok(());
     }
     let since = Instant::now();
     let _claim = Claim::take(local, &|| session.quit())?;
     if fresh(local, &file) {
-        return Ok(());
+        if sound(local, || session.quit())? {
+            return Ok(());
+        }
+        tracing::warn!(path = %local.display(), "a copy of the host's file was damaged here, and is fetched again");
+        // Nobody may read it meanwhile.
+        let _ = std::fs::remove_file(local);
+        placeholder(local, &file).map_err(|e| Stop::Failed(AppError::internal(e.to_string())))?;
     }
     let outcome = tauri::async_runtime::block_on(download(session, &file, local, needed, since));
     if let Err(stop @ (Stop::Changed(_) | Stop::Failed(_))) = &outcome {
@@ -640,12 +714,13 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
     };
     let (mut unread, mut filled) = (0, 0);
     let mut silent;
+    let mut half = Half::found(&part);
     make_room(local, file.size);
     loop {
         if !(session.stick)() {
             return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
         }
-        let tried = attempt(session, file, &part, &here, &mut || say(&title, false)).await;
+        let tried = attempt(session, file, &part, &mut half, &here, &mut || say(&title, false)).await;
         // Something else took the last of the disk meanwhile.
         if tried.is_err() && full.swap(false, Ordering::Relaxed) && filled < READS {
             filled += 1;
@@ -677,15 +752,20 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
         unless_cancelled(&|| session.quit(), tokio::time::sleep(Duration::from_millis(500))).await?;
     }
     stamp(&part, file).map_err(|e| here(&e))?;
-    mark(&part, &tag(&file.revision())).map_err(|e| here(&e))?;
-    std::fs::rename(&part, local).map_err(|e| here(&e))
+    let vouched = format!("{} {}", tag(&file.revision()), half.hash.finalize().to_hex());
+    mark(&part, &vouched).map_err(|e| here(&e))?;
+    std::fs::rename(&part, local).map_err(|e| here(&e))?;
+    SOUND.lock().insert(local.to_path_buf(), vouched);
+    Ok(())
 }
 
-async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl Fn(&std::io::Error) -> Stop + Sync), moved: &mut (impl FnMut() + Send)) -> Result<Try, Stop> {
-    let mut have = std::fs::metadata(part).map_or(0, |meta| meta.len());
-    if have > file.size {
-        std::fs::remove_file(part).map_err(|e| here(&e))?;
-        have = 0;
+async fn attempt(session: &Session, file: &HostFile, part: &Path, half: &mut Half, here: &(impl Fn(&std::io::Error) -> Stop + Sync), moved: &mut (impl FnMut() + Send)) -> Result<Try, Stop> {
+    // What a full disk did not take was counted all the same.
+    if std::fs::metadata(part).map_or(0, |meta| meta.len()) < half.have || half.have > file.size {
+        *half = Half::found(part);
+    }
+    if half.have > file.size {
+        *half = Half::default();
     }
     let revision = tag(&file.revision());
     let ask = |method| session.host.request(method, "/usb/file").map(|r| r.query(&[("path", &*file.path.to_string_lossy()), ("rev", revision.as_str())])).map_err(Stop::Failed);
@@ -698,13 +778,13 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
         _ => Ok(None),
     };
     let mut verified_on_get = false;
-    if have < file.size || file.size == 0 {
-        let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={have}-"));
+    if half.have < file.size || file.size == 0 {
+        let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={}-", half.have));
         let asked = if file.size == 0 { ask(reqwest::Method::GET)? } else { asked };
         let Ok(Ok(mut response)) = unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, asked.send())).await? else { return Ok(Try::Dropped) };
         match response.status() {
             StatusCode::OK => {
-                have = 0;
+                *half = Half::default();
                 verified_on_get = response.headers().get("x-rbxport-rev-verified").is_some();
             }
             StatusCode::PARTIAL_CONTENT => {}
@@ -717,35 +797,51 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, here: &(impl F
             }
         }
         let mut arriving = false;
-        let file_out = std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).append(have > 0).open(part).map_err(|e| here(&e))?;
+        let mut file_out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(part).map_err(|e| here(&e))?;
+        // Past what is vouched for, a half may hold anything.
+        file_out.set_len(half.have).and_then(|()| std::io::Seek::seek(&mut file_out, std::io::SeekFrom::End(0))).map_err(|e| here(&e))?;
         let mut out = std::io::BufWriter::with_capacity(256 * 1024, file_out);
-        let mut checked = Instant::now();
-        loop {
-            let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, response.chunk())).await? {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
-                Ok(Err(_)) | Err(_) if arriving => return Ok(Try::Dropped),
-                // It broke off where it did the last time. With the network shown to be fine, that is
-                // the host unable to read on. Otherwise it is the network.
-                Ok(Err(_)) => return Ok(if unless_cancelled(&|| session.quit(), session.host.alive()).await? { Try::Unreadable } else { Try::Dropped }),
-                Err(_) => return Ok(Try::Silent),
-            };
-            arriving = true;
-            out.write_all(&chunk).map_err(|e| here(&e))?;
-            have += chunk.len() as u64;
-            session.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            *session.heard.lock() = Instant::now();
-            moved();
-            if checked.elapsed() > Duration::from_secs(1) {
-                checked = Instant::now();
-                if !(session.stick)() {
-                    return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
+        let (mut checked, mut vouched) = (Instant::now(), half.have);
+        let ended = async {
+            loop {
+                let chunk = match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, response.chunk())).await? {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => return Ok(Try::Done),
+                    Ok(Err(_)) | Err(_) if arriving => return Ok(Try::Dropped),
+                    // It broke off where it did the last time. With the network shown to be fine, that is
+                    // the host unable to read on. Otherwise it is the network.
+                    Ok(Err(_)) => return Ok(if unless_cancelled(&|| session.quit(), session.host.alive()).await? { Try::Unreadable } else { Try::Dropped }),
+                    Err(_) => return Ok(Try::Silent),
+                };
+                arriving = true;
+                out.write_all(&chunk).map_err(|e| here(&e))?;
+                half.hash.update(&chunk);
+                half.have += chunk.len() as u64;
+                if half.have - vouched >= VOUCH {
+                    vouched = half.have;
+                    out.flush().map_err(|e| here(&e))?;
+                    half.vouch(part);
+                }
+                session.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                *session.heard.lock() = Instant::now();
+                moved();
+                if checked.elapsed() > Duration::from_secs(1) {
+                    checked = Instant::now();
+                    if !(session.stick)() {
+                        return Err(Stop::Failed(AppError::new(ErrorKind::NotFound, "The USB was disconnected during the sync.")));
+                    }
                 }
             }
-        }
+        }.await;
+        // However it ended, the next try goes on from here.
         out.flush().map_err(|e| here(&e))?;
-        if have != file.size {
-            return if have > file.size { Err(changed()) } else { Ok(Try::Dropped) };
+        half.vouch(part);
+        match ended? {
+            Try::Done => {}
+            broken => return Ok(broken),
+        }
+        if half.have != file.size {
+            return if half.have > file.size { Err(changed()) } else { Ok(Try::Dropped) };
         }
         if verified_on_get {
             return Ok(Try::Done);
@@ -861,7 +957,7 @@ fn copies(cache: &Path) -> Vec<Copy> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Read as _;
 
@@ -1078,6 +1174,19 @@ mod tests {
 
     fn quick() -> Waits { Waits { silent: Duration::from_millis(200), patience: Duration::from_secs(1), word: Duration::from_millis(200) } }
 
+    /// As after this app, or this Mac, has stopped and started again.
+    pub fn restarted() { SOUND.lock().clear(); }
+
+    /// Loses a block of `path` at `at`, as a power cut can: same size, same date, same marks.
+    pub fn spoil(path: &Path, at: u64) {
+        use std::io::Seek as _;
+        let time = filetime::FileTime::from_last_modification_time(&std::fs::metadata(path).unwrap());
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(std::io::SeekFrom::Start(at)).unwrap();
+        file.write_all(&[0; 4096]).unwrap();
+        filetime::set_file_mtime(path, time).unwrap();
+    }
+
     /// Whether `work` ends in time. It goes on by itself if it does not.
     fn ends<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         let (say, said) = std::sync::mpsc::channel();
@@ -1163,6 +1272,39 @@ mod tests {
         host.waits = quick();
         let came = ends(Duration::from_secs(15), move || host.post::<u32>("/x", &(), &AtomicBool::new(false))).expect("it hangs");
         assert!(matches!(came, Ok(7)), "{:?}", came.map_err(|stop| stop.into_error().message));
+    }
+
+    #[test]
+    fn a_half_song_damaged_since_is_not_gone_on_with() {
+        let bytes: Vec<u8> = (0..900_000_u32).map(|n| (n / 7) as u8).collect();
+        let (sent, broken) = (bytes.clone(), Arc::new(AtomicBool::new(true)));
+        let breaks = Arc::clone(&broken);
+        let host = fake(move |head, socket, _| {
+            if head.starts_with("HEAD") { return respond(socket, "200 OK", sent.len(), b"") }
+            let at = from(head);
+            let end = if breaks.load(Ordering::SeqCst) { 600_000.max(at) } else { sent.len() };
+            respond(socket, "206 Partial Content", sent.len() - at, &sent[at..end]);
+        });
+        for damaged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (local, file) = song(dir.path(), bytes.len());
+            broken.store(true, Ordering::SeqCst);
+            let mut once = session(&host.base);
+            Arc::get_mut(&mut once).unwrap().host.waits = quick();
+            get(&once, &local, true).unwrap_err();
+            let part = partial(&local, &file);
+            assert_eq!(std::fs::metadata(&part).unwrap().len(), 600_000);
+            // The Mac loses power, and a block of what was here never reached the disk.
+            restarted();
+            if damaged { spoil(&part, 300_000) }
+            broken.store(false, Ordering::SeqCst);
+            host.asked.lock().clear();
+            FILES.lock().insert(local.clone(), file.clone());
+            get(&session(&host.base), &local, true).unwrap();
+            assert!(std::fs::read(&local).unwrap() == bytes, "damaged {damaged}: the song is whole");
+            let first = host.asked.lock().iter().find(|head| head.starts_with("GET /usb/file")).map(|head| from(head)).unwrap();
+            assert_eq!(first, if damaged { 0 } else { 600_000 }, "a sound half is gone on with");
+        }
     }
 
     #[test]

@@ -955,3 +955,17 @@ async fn counting_open_files() {
     assert!(after[7].1 <= after[1].1 + 2, "they grow: {after:?}");
     assert!(most < 150, "{most} of the 256 an app gets, and the app itself needs some");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_damaged_on_this_macs_disk_never_reaches_a_stick() {
+    let mut world = World::new(|_, _| None).await;
+    world.sync().await.unwrap();
+    // This Mac loses power. Two of its copies come back with a block of nothing in them.
+    let copy = |world: &World, path: &str| world.cache().join(world.dir.path().join(path).strip_prefix("/").unwrap());
+    fetch::tests::restarted();
+    fetch::tests::spoil(&copy(&world, "music/Träck 1.wav"), 100_000);
+    fetch::tests::spoil(&copy(&world, "share/PIONEER/Artwork/002/00000002/artwork_m.jpg"), 0);
+    world.stick = tempfile::tempdir().unwrap();
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "from copies of which two were damaged").await;
+}
