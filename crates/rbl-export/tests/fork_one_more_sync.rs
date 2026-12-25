@@ -138,7 +138,106 @@ fn a_lost_song_whose_file_is_away_is_named_in_the_report() {
     assert!(media(&stick) == media(&case.at("twin")), "and it comes back with its file");
 }
 
+/// The journal as an older version wrote it, which says nothing of the files it replaces.
+fn as_before(journal: &Path) {
+    let record = journal.join("publication.json");
+    let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    for entry in &mut entries { entry.retain(|field, _| ["path", "present", "had_target", "exact"].contains(&field.as_str())); }
+    let time = record.metadata().unwrap().modified().unwrap();
+    std::fs::write(&record, serde_json::to_vec(&entries).unwrap()).unwrap();
+    std::fs::File::options().write(true).open(&record).unwrap().set_modified(time).unwrap();
+}
+
+/// A journal of an older version doesn't say what it replaces. When a pull took a cover's previous file and its image, the one
+/// in its place may be either, and so may none of them be there: the sync writes what the library has.
+#[test]
+fn a_cover_that_an_older_journal_lost_is_written_by_the_same_sync() {
+    let case = Case::new();
+    let twin = media(&case.at("twin"));
+    let steps = changes(&case.at("done"));
+    let covers: Vec<usize> = (0..steps.len()).filter(|at| steps[*at].path.contains("/Artwork/") && case.at("done").join(JOURNAL).join(".previous").join(&steps[*at].path).exists()).collect();
+    assert!(covers.len() > 1, "{steps:?}");
+    // Two of the sizes of one cover.
+    for at in covers.into_iter().take(2) { for done in [at + 1, steps.len()] { for there in ["old", "new", "none"] { for tried in [false, true] {
+        let said = format!("{} lost after change {done}, {there} in its place, tried by the older version: {tried}", steps[at].path);
+        let stick = case.at(&said.replace('/', " "));
+        copy_tree(&case.at("done"), &stick);
+        pull_back(&stick, done, false);
+        let journal = stick.join(JOURNAL);
+        as_before(&journal);
+        let (target, previous) = (stick.join(&steps[at].path), journal.join(".previous").join(&steps[at].path));
+        match there { "old" => std::fs::rename(&previous, &target).unwrap(), "new" => std::fs::remove_file(&previous).unwrap(), _ => { std::fs::remove_file(&previous).unwrap(); std::fs::remove_file(&target).unwrap(); } }
+        if tried { std::fs::write(journal.join(".incomplete"), &steps[at].path).unwrap(); }
+        let report = sync(&stick, &case.after, &mut |_| {}).unwrap_or_else(|error| panic!("{said}: {error}"));
+        assert!(report.verified && media(&stick) == twin, "{said}: not the twin");
+        plays(&stick, &case.after);
+        std::fs::remove_dir_all(&stick).unwrap();
+    } } } }
+}
+
 const LIBRARIES: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
+const RECORD: &str = "PIONEER/rbxport/manifest.json";
+
+/// All that is on a stick, with the time of each file and folder.
+fn everything(stick: &Path) -> BTreeMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)> {
+    let (mut all, mut folders) = (BTreeMap::new(), vec![stick.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        all.insert(folder.clone(), (folder.metadata().unwrap().modified().unwrap(), None));
+        for entry in std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()) {
+            if entry.is_dir() { folders.push(entry); } else { all.insert(entry.clone(), (entry.metadata().unwrap().modified().unwrap(), Some(std::fs::read(&entry).unwrap()))); }
+        }
+    }
+    all
+}
+
+/// Every change made, but the previous file of `path` never came to the journal, and a new song is gone.
+fn without(case: &Case, name: &str, path: &str) -> PathBuf {
+    let stick = case.at(name);
+    copy_tree(&case.at("done"), &stick);
+    std::fs::remove_file(stick.join(JOURNAL).join(".previous").join(path)).unwrap();
+    let new = media(&stick).into_keys().find(|path| path.to_lowercase().starts_with("contents/bob/")).unwrap();
+    std::fs::remove_file(stick.join(new)).unwrap();
+    stick
+}
+
+/// Whether the library in place is the old one or the new one, nothing tells. The stick went back around it, no later sync got
+/// past "changed on the USB", and the journal was gone.
+#[test]
+fn a_library_that_an_older_journal_lost_refuses_the_sync_and_nothing_on_the_stick_changes() {
+    let case = Case::new();
+    for path in [LIBRARIES[0], LIBRARIES[1], RECORD] {
+        let stick = without(&case, &path.replace('/', " "), path);
+        as_before(&stick.join(JOURNAL));
+        let before = everything(&stick);
+        for turn in 1..=2 {
+            let said = sync(&stick, &case.after, &mut |_| {}).unwrap_err().to_string();
+            assert!(said.contains("format the USB, which erases everything on it") && said.contains(path), "{path}, sync {turn}: {said}");
+            assert!(everything(&stick) == before, "{path}, sync {turn}: the stick changed");
+        }
+    }
+}
+
+/// A drive that ignores a flush can lose the copy of the previous library. A journal of ours says that the one in place is
+/// the new one, so it goes, and the same recovery that says so lets the next sync write it.
+#[test]
+fn a_library_whose_previous_one_is_lost_is_written_again() {
+    for log in [false, true] {
+        let case = Case::with(false, |stick| if log { write_in_log(stick, "update content set djPlayCount = 7;") });
+        for path in [LIBRARIES[0], LIBRARIES[1], RECORD] {
+            let stick = without(&case, &path.replace('/', " "), path);
+            let first = sync(&stick, &case.after, &mut |_| {});
+            if let Err(error) = &first { assert!(error.to_string().to_lowercase().starts_with("missing publication image contents/bob/"), "{path}, log {log}: {error}"); }
+            let report = first.or_else(|_| sync(&stick, &case.after, &mut |_| {})).unwrap_or_else(|error| panic!("{path}, log {log}: {error}"));
+            assert!(report.verified && report.failed.is_empty(), "{path}, log {log}: {report:?}");
+            // Without its record a sync takes no song off a stick or out of its libraries, and gives none another name.
+            let left = case.before[2..].iter().filter(|_| path == RECORD);
+            plays(&stick, &case.after.iter().chain(left).cloned().collect::<Vec<_>>());
+            assert!(path == RECORD || media(&stick) == media(&case.at("twin")), "{path}, log {log}: not the twin");
+            assert!(!stick.join(JOURNAL).exists());
+            sync(&stick, &case.after, &mut |_| {}).unwrap();
+        }
+    }
+}
 
 /// Rekordbox changes a library half a minute after the sync: play counts in the one, the count of changes in the other.
 /// A change to a song itself stops the next sync until it is imported, pull or not.
