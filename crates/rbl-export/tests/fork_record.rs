@@ -1,11 +1,13 @@
-//! What becomes of a stick when its record goes wrong during a sync.
+//! What becomes of a stick when its record goes wrong during a sync, or is
+//! there and cannot be read at one moment, as a stick gives it now and then.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
 
 mod fork_common;
 
-use fork_common::audio;
+use fork_common::{audio, tree, World};
 use rbl_export::{cbm, export_with_options, ExportOptions, ExportReport, ExportRoot, Manifest, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -125,4 +127,55 @@ fn a_record_that_went_wrong_before_a_pull_does_not_stop_the_next_sync() {
             assert_eq!(kept, usize::from(late), "{case}: told apart by its digest once its time is late");
         }
     }
+}
+
+fn lock(path: &Path, locked: bool) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if locked { 0o000 } else { 0o644 })).unwrap();
+}
+
+/// What a sync makes of a stick whose record does not open until the sync first says how far it is.
+/// Taken for a stick without one, it no longer knows which songs, playlists and files are its own.
+fn one_bad_read(seed: u64) -> Result<String, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let stick = dir.path().join("stick");
+    std::fs::create_dir_all(&stick).unwrap();
+    let cache = rbl_export::cache::PreparationCache::new(dir.path().join("cache"));
+    let mut world = World::new(seed, dir.path());
+    let sync = |world: &World, look: &mut dyn FnMut(&str)| fork_common::sync(&stick, &world.tracks(), &world.playlists(), world.compatibility, &cache, look);
+    sync(&world, &mut |_| {}).unwrap();
+    world.synced();
+    for _ in 0..5 {
+        world.edit();
+    }
+    let record = Manifest::path(&stick);
+    let before = tree(&stick);
+    lock(&record, true);
+    let mut stages = Vec::new();
+    let done = sync(&world, &mut |stage| { lock(&record, false); stages.push(stage.to_owned()); });
+    lock(&record, false);
+    let log = world.log.join("\n");
+    let told = |what: String| format!("seed {seed}: {what}\n{log}");
+    match done {
+        Err(error) => {
+            if tree(&stick) != before { return Err(told(format!("said {error}, and changed the stick"))); }
+            let said = error.to_string();
+            sync(&world, &mut |_| {}).map_err(|e| told(format!("after {said}: {e}")))?;
+            world.synced();
+            world.check(&stick).map_err(|e| told(format!("after {said}: {e}")))?;
+            Ok(said)
+        }
+        Ok(report) => {
+            world.synced();
+            world.check(&stick).map_err(|e| told(format!("verified {}, failed {:?}, skipped {:?}, warnings {:?}, and yet: {e}", report.verified, report.failed, report.skipped, report.warnings)))?;
+            Ok(format!("finished, first stage {:?}", stages.first()))
+        }
+    }
+}
+
+#[test]
+fn a_record_that_does_not_open_is_not_a_stick_without_one() {
+    let told: Vec<_> = (1..=8).map(one_bad_read).collect();
+    for told in &told { eprintln!("{told:?}"); }
+    let wrong: Vec<_> = told.into_iter().filter_map(Result::err).collect();
+    assert!(wrong.is_empty(), "{} of 8. {}", wrong.len(), wrong.join("\n\n"));
 }
