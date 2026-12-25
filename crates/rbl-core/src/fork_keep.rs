@@ -775,6 +775,13 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
     Ok(())
 }
 
+/// Makes the folder for what settling moves off the library. On a stick whose first
+/// sync was pulled the record's folder above it is new too, and a half-made one
+/// there could never hold a record: see [`make_folders`].
+pub(crate) fn make_keep(root: &Path, journal: &Path, keep: &Path) -> std::io::Result<()> {
+    keep.strip_prefix(root).map_or_else(|_| std::fs::create_dir_all(keep), |inside| make_folders(root, journal, inside))
+}
+
 /// Whether each file staged in `folder` is one the stick did not have. A `._`
 /// file is macOS's own and goes where its file goes, so with `companions` it
 /// does not count. Beside a library it does: a publication brings none there.

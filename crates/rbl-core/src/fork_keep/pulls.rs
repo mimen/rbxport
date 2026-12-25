@@ -183,7 +183,9 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
 fn recover(root: &Path, plan: &Plan, refuse: bool, asked: &mut bool) -> std::io::Result<()> {
     match Publication::recover(root, JOURNAL) {
         Err(error) if is_device_changed(&error) => {
-            let keep = (1..).map(|n| root.join(format!("PIONEER/rbxport/recovered-{n}"))).find(|keep| keep.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)).unwrap();
+            // The exporter names it by the time, so a scrap under one name is no reason to stop. One above them all is.
+            let free = |keep: &PathBuf| keep.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let keep = (1..100).map(|n| root.join(format!("PIONEER/rbxport/recovered-{n}"))).find(free).ok_or_else(|| std::io::Error::other("no folder can be made in PIONEER/rbxport"))?;
             Publication::set_aside(root, JOURNAL, &keep).map(|_| ())
         }
         other => other,
@@ -262,6 +264,8 @@ struct Found {
     limit: Option<&'static str>,
     /// How many syncs it takes until one goes through.
     tries: usize,
+    /// The errors on the way. A sync goes on after some of them.
+    said: Vec<String>,
     /// Whether the new set was to be verified, so that a refusal makes a difference.
     asked: bool,
     next: Vec<(State, String)>,
@@ -298,6 +302,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     });
     found.next = std::mem::take(&mut stick.states);
     found.tries = stopped + 1;
+    found.said = said.1.clone();
     if said.0 && stopped > 0 && !refuse { found.wrong.push(format!("one more sync is not enough: {}", said.1.join(" THEN "))); }
     stick.watch = false;
     if !said.0 {
@@ -423,6 +428,9 @@ struct Tally {
     limits: BTreeMap<String, usize>,
     /// What recovery said was lost, and was.
     named: BTreeMap<String, usize>,
+    /// What recovery said on the way, and how often.
+    #[serde(default)]
+    said: BTreeMap<String, usize>,
     /// How often it took so many syncs. More than one only for a set that is made not to verify.
     tries: BTreeMap<usize, usize>,
 }
@@ -456,6 +464,7 @@ impl Tally {
     fn report(&self, plan: &Plan) -> String {
         let mut report = format!("{}: {} states of the sync, {} in all, {} left, {} faults\n", plan.name, self.states, self.seen.len(), self.left.len(), self.wrong.len());
         report += &format!("  so many syncs until one went through: {:?}\n", self.tries);
+        for (said, count) in &self.said { report += &format!("  said, {count} times: {said}\n"); }
         for (lost, count) in &self.named { report += &format!("  named as lost, {count} times: {lost}\n"); }
         for (why, count) in &self.limits { report += &format!("  known limit, {count} states: {why}\n"); }
         for (why, trails) in &self.wrong {
@@ -591,6 +600,7 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
                         for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
                         if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
                         *work.0.tries.entry(found.tries).or_default() += 1;
+                        for said in found.said { *work.0.said.entry(format!("{}{said}", if trail.ends_with("(refused)") { "when the new set is made not to verify: " } else { "" })).or_default() += 1; }
                         if let Some(reason) = found.limit { *work.0.limits.entry(format!("the next sync is refused, for {reason}")).or_default() += 1; }
                         for (mut state, at) in found.next {
                             forget_scraps(&mut state);

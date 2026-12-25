@@ -1338,7 +1338,7 @@ impl Publication {
         fork_keep::refuse_changed_songs(root, &journal, &moves, "Relocated audio is ambiguous")?;
         fork_keep::begin(root, &journal, files(&entries), &moves)?;
         fork_keep::settle_record(root, &journal, files(&entries))?;
-        create_dir_all(keep).map_err(at("create the folder", keep))?;
+        fork_keep::make_keep(root, &journal, keep).map_err(at("create the folder", keep))?; // fork: pulled sticks
         write(&keep.join("publication.json"), &bytes)?;
         let since = published_at(&journal)?;
         let changed: Vec<bool> = entries
