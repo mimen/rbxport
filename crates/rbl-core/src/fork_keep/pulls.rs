@@ -818,7 +818,8 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
             let first = follow(pull, &plan, false, true, &synced);
             for (state, at) in first.next {
                 let theirs = rewritten(&state, &LIBRARIES).map(|state| (state, ", then both libraries rewritten"));
-                for (state, how) in mounted(&state).into_iter().chain(theirs).chain([(state, "")]) {
+                let added = with_guests(&state, false).map(|state| (state, ", then songs added"));
+                for (state, how) in mounted(&state).into_iter().chain(theirs).chain(added).chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);
                     for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), &plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
