@@ -55,7 +55,7 @@ fn one_life(seed: u64) -> Result<(), String> {
             }
         }).map_err(|e| told(&world, e.to_string()))?;
         world.synced();
-        world.check(&stick).map_err(|e| told(&world, e))?;
+        world.check(&stick).map_err(|e| told(&world, format!("{e}, warnings {:?}", report.warnings)))?;
         moments.map_err(|e| told(&world, e))?;
         if !report.failed.is_empty() {
             return Err(told(&world, format!("left out: {:?}", report.failed)));

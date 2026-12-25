@@ -65,13 +65,13 @@ fn one_life(seed: u64) -> Result<(), String> {
         let report = by(mac, &world).map_err(|e| told(&world, e))?;
         let own = fork_common::sync(&twin, &world.tracks(), &world.playlists(), world.compatibility, &caches[3], &mut |_| {}).map_err(|e| told(&world, format!("on the twin: {e}")))?;
         world.synced();
-        world.check(&twin).map_err(|e| told(&world, format!("on the twin: {e}")))?;
+        world.check(&twin).map_err(|e| told(&world, format!("on the twin: {e}, warnings {:?}", own.warnings)))?;
         world.check(&stick).map_err(|e| told(&world, format!("{e}, warnings {:?}", report.warnings)))?;
         let music = |stick: &Path| { let mut files = tree(stick); files.retain(|path, _| path.starts_with("Contents/") || path.contains("USBANLZ") || path.contains("Artwork")); files };
         let (here, there) = (music(&stick), music(&twin));
         if here != there {
             let differ: Vec<_> = here.keys().chain(there.keys()).filter(|path| here.get(*path) != there.get(*path)).collect();
-            return Err(told(&world, format!("not what the library's Mac would write: {differ:?}")));
+            return Err(told(&world, format!("not what the library's Mac would write: {differ:?}, warnings {:?} and {:?}", report.warnings, own.warnings)));
         }
         let away: Vec<_> = world.songs.iter().filter(|song| song.away).map(|song| format!("#{}", song.id)).collect();
         let (mine, theirs) = (record(&stick, &away), record(&twin, &away));
