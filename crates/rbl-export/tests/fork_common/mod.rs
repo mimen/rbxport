@@ -179,6 +179,12 @@ pub fn walk(root: &Path, look: &mut dyn FnMut(String, &Path)) {
     }
 }
 
+/// Two spellings that are one name on some stick are one here.
+fn one_spelling(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    path.nfc().collect::<String>().to_lowercase().to_uppercase()
+}
+
 /// The one name two spellings of a song's file have where the disk takes them
 /// for one, as a Mac's does and every stick. `Ann` and `ANN` are one folder
 /// there, under the spelling that came first. Linux keeps them apart.
@@ -190,7 +196,7 @@ pub fn on_disk(path: &str) -> String {
         dir.path().join("ANN").exists()
     });
     match path.find("Contents/").filter(|_| one_name) {
-        Some(at) => { use unicode_normalization::UnicodeNormalization as _; path[..at + 9].chars().chain(path[at + 9..].nfc().collect::<String>().to_lowercase().chars()).collect() }
+        Some(at) => format!("{}{}", &path[..at + 9], one_spelling(&path[at + 9..])),
         None => path.to_owned(),
     }
 }
@@ -382,6 +388,8 @@ pub struct Song {
     pub away: bool,
     pub rating: u8,
     pub words: String,
+    /// What its title says after its number.
+    pub called: String,
 }
 
 /// A playlist, or a folder of them.
@@ -396,7 +404,7 @@ pub struct List {
 
 impl Song {
     pub fn title(&self) -> String {
-        format!("Song {}", self.id)
+        format!("Song {} {}", self.id, self.called)
     }
     pub fn source(&self) -> PathBuf {
         self.folder.join(&self.file)
@@ -425,15 +433,88 @@ pub struct World {
     pub compatibility: Option<rbl_export::CompatibilityFormat>,
     pub own: Tree,
     pub log: Vec<String>,
+    /// The names this library's files, artists, albums and playlists have.
+    pub files: Vec<String>,
+    pub artists: Vec<String>,
+    pub albums: Vec<String>,
+    pub called: Vec<String>,
 }
 
-const FILES: [&str; 4] = ["same", "Same", "other", "Kafé"];
-const ARTISTS: [&str; 4] = ["Ann", "ANN", "Zoë", ""];
+/// Names real libraries have, in groups whose members come out alike on a
+/// stick or nearly so. A library takes its names from a few groups, so its
+/// songs still get in each other's way.
+pub fn names() -> Vec<Vec<String>> {
+    let plain: [&[&str]; 14] = [
+        // Capitals, and none at all.
+        &["Ann", "ANN", "Zoë", ""],
+        &["same", "Same", "other", "Kafé"],
+        // What FAT refuses.
+        &["AC/DC", "AC_DC", "AC:DC", "ac\\dc"],
+        &["What?", "What*", "<What>", "\"What|"],
+        // An accent as one character and as two.
+        &["Zoe\u{308}", "Zoë", "ZOË", "Zoe"],
+        // Windows' own names.
+        &["CON", "con.live", "_CON", "Com¹"],
+        // Dots and spaces at the ends.
+        &["Vol.", "Vol", "Vol . ", " Vol"],
+        // Nothing left of it.
+        &["...", " ", "Unknown", ".hidden"],
+        // Other scripts, some written right to left, and four-byte characters.
+        &["山下達郎", "Дима", "אבי", "🎧🔥"],
+        &["が", "か\u{3099}", "👩‍🎤", "ไทย"],
+        // Letters whose capitals are not one to one.
+        &["ΣΑΣ", "σας", "σασ", "Straße"],
+        &["İstanbul", "istanbul", "ISTANBUL", "ıstanbul"],
+        // Control characters.
+        &["Tab\there", "Line\nbreak", "Bell\u{7}", "Tab_here"],
+        // What a FAT stick's short names look like, and signs links use.
+        &["KAFELA~1", "KAFELANGLANG", "100% #1 & more", "it's 'it'"],
+    ];
+    let mut groups: Vec<Vec<String>> = plain.iter().map(|group| group.iter().map(|&name| name.to_owned()).collect()).collect();
+    // At a folder's 48 characters and a file's 120 bytes, over them only at the end, and the longest a Mac's disk takes.
+    let long = |unit: &str, bytes: usize, end: &str| format!("{}{end}", unit.repeat((bytes - end.len()) / unit.len()));
+    groups.push(vec![long("a", 48, ""), long("a", 49, "b"), long("a", 49, "c"), long("a", 153, "z")]);
+    groups.push(vec![long("a", 116, ""), long("a", 120, "b"), long("a", 121, "c"), long("é", 240, "")]);
+    groups.push(vec![long("山", 153, ""), long("山", 153, "x"), long("🔥", 200, ""), long(".", 60, "a")]);
+    groups
+}
+
+/// Two groups' names together.
+fn some_names(rng: &mut Rng) -> Vec<String> {
+    let groups = names();
+    let mut names = rng.pick(&groups);
+    // Most libraries keep to the plain names, so what is edited has plain neighbours.
+    names.extend(if rng.one_in(2) { groups[0].clone() } else { rng.pick(&groups) });
+    names
+}
+
+/// What a library's rows say of a song starts with its number.
+pub fn number_of(title: &str) -> u64 {
+    title.split(' ').nth(1).and_then(|number| number.parse().ok()).unwrap_or_else(|| panic!("whose title is {title:?}?"))
+}
+
+/// Why a stick could not hold a file of this name, if it could not.
+pub fn refused_by_fat(path: &str) -> Option<String> {
+    path.trim_start_matches('/').split('/').find_map(|part| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+        let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || stem.strip_prefix("COM").or(stem.strip_prefix("LPT")).is_some_and(|port| port.chars().count() == 1 && "123456789¹²³".contains(port));
+        let why = if part.is_empty() { "an empty name" } else if part.ends_with(['.', ' ']) { "a dot or space at the end" }
+            else if part.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) || part.chars().any(|c| (c as u32) < 0x20) { "a character FAT refuses" }
+            else if part.encode_utf16().count() > 255 { "over 255 characters" } else if device { "a device's name" } else { return None };
+        Some(format!("{path:?} has {why}"))
+    })
+}
+
 const ALBUMS: [&str; 2] = ["Early", "Late"];
 
 impl World {
     pub fn new(seed: u64, dir: &Path) -> Self {
-        let mut world = Self { rng: Rng(seed), dir: dir.to_owned(), songs: Vec::new(), lists: Vec::new(), next: 1, held: BTreeMap::new(), compatibility: None, own: Tree::new(), log: Vec::new() };
+        let mut world = Self { rng: Rng(seed), dir: dir.to_owned(), songs: Vec::new(), lists: Vec::new(), next: 1, held: BTreeMap::new(), compatibility: None, own: Tree::new(), log: Vec::new(), files: Vec::new(), artists: Vec::new(), albums: Vec::new(), called: Vec::new() };
+        // A file cannot have these in its name anywhere.
+        world.files = some_names(&mut world.rng).into_iter().map(|name| name.replace('/', ":")).collect();
+        world.artists = some_names(&mut world.rng);
+        world.albums = if world.rng.one_in(2) { ALBUMS.map(str::to_owned).to_vec() } else { some_names(&mut world.rng) };
+        world.called = some_names(&mut world.rng);
         for _ in 0..3 + world.rng.below(4) {
             world.add();
         }
@@ -481,8 +562,8 @@ impl World {
         std::fs::create_dir_all(&folder).unwrap();
         let aiff = self.rng.one_in(3);
         let cover = self.rng.one_in(2).then(|| self.rng.below(4) as u32);
-        let file = format!("{}.{}", self.rng.pick(&FILES), if aiff { "aiff" } else { "wav" });
-        let song = Song { id, folder, file, artist: self.rng.pick(&ARTISTS).into(), album: self.rng.pick(&ALBUMS).into(), aiff, recording, beat, cue, stale: false, cover, selected: true, away: false, rating: 0, words: String::new() };
+        let file = format!("{}.{}", self.rng.pick(&self.files), if aiff { "aiff" } else { "wav" });
+        let song = Song { id, folder, file, artist: self.rng.pick(&self.artists), album: self.rng.pick(&self.albums), aiff, recording, beat, cue, stale: false, cover, selected: true, away: false, rating: 0, words: String::new(), called: self.rng.pick(&self.called) };
         self.log.push(format!("add {id} as {}/{}/{}", song.artist, song.album, song.file));
         self.songs.push(song);
         let at = self.songs.len() - 1;
@@ -519,7 +600,7 @@ impl World {
                 }
             }
             4 | 5 => {
-                (self.songs[at].artist, self.songs[at].album) = (self.rng.pick(&ARTISTS).into(), self.rng.pick(&ALBUMS).into());
+                (self.songs[at].artist, self.songs[at].album) = (self.rng.pick(&self.artists), self.rng.pick(&self.albums));
                 self.log.push(format!("{id} is now {}/{}", self.songs[at].artist, self.songs[at].album));
             }
             6 => {
@@ -575,7 +656,7 @@ impl World {
             }
             14 => {
                 let old = self.songs[at].source();
-                self.songs[at].file = format!("{}.{}", self.rng.pick(&FILES), if self.songs[at].aiff { "aiff" } else { "wav" });
+                self.songs[at].file = format!("{}.{}", self.rng.pick(&self.files), if self.songs[at].aiff { "aiff" } else { "wav" });
                 if !self.songs[at].away && old != self.songs[at].source() {
                     std::fs::rename(old, self.songs[at].source()).unwrap();
                 }
@@ -584,7 +665,7 @@ impl World {
             16 | 17 | 18 | 19 => self.edit_lists(),
             20 => {
                 self.songs[at].rating = self.rng.below(6) as u8;
-                self.songs[at].words = self.rng.pick(&["", "peak time", "Früh"]).into();
+                self.songs[at].words = self.rng.pick(&self.called);
                 self.log.push(format!("{id} is rated {} and called {:?}", self.songs[at].rating, self.songs[at].words));
             }
             _ => {
@@ -602,7 +683,7 @@ impl World {
             let id = u64::from(self.number()) + 1000;
             let folder = self.rng.one_in(4);
             let songs = if folder { Vec::new() } else { some(&mut self.rng, &self.songs) };
-            let name = if folder { format!("Folder {id}") } else { self.rng.pick(&["Warm", "Peak", "Été"]).into() };
+            let name = if folder { format!("Folder {id} {}", self.rng.pick(&self.called)) } else { self.rng.pick(&self.called) };
             let list = List { id, name, folder, parent: self.rng.pick(&folders), songs };
             self.log.push(format!("new {list:?}"));
             self.lists.push(list);
@@ -619,7 +700,7 @@ impl World {
                 self.log.push(format!("delete lists {gone:?}"));
             }
             1 => {
-                self.lists[of].name = if self.lists[of].folder { format!("{}+", self.lists[of].name) } else { self.rng.pick(&["Warm", "Peak", "Été", "Late"]).into() };
+                self.lists[of].name = if self.lists[of].folder { format!("{}+", self.lists[of].name) } else { self.rng.pick(&self.called) };
                 self.log.push(format!("list {} is called {}", self.lists[of].id, self.lists[of].name));
             }
             2 if !self.lists[of].folder => {
@@ -654,10 +735,14 @@ impl World {
         lists
     }
 
+    fn title(&self, id: u64) -> String {
+        self.songs.iter().find(|song| song.id == id).map_or(format!("no song {id}"), Song::title)
+    }
+
     /// The playlists of both libraries, as a player would walk them.
     fn check_lists(&self, stick: &Path) -> Result<(), String> {
         use rbl_export::device_library::{read, Format};
-        let title = |id: &u64| format!("Song {id}");
+        let title = |id: &u64| self.title(*id);
         let mut want: Vec<(String, bool, String, Vec<String>)> = Vec::new();
         let name = |id: u64| self.lists.iter().find(|list| list.id == id).map(|list| list.name.clone()).unwrap_or_default();
         want.push(("Set".into(), false, String::new(), self.songs.iter().map(|song| song.id).filter(|id| self.held.contains_key(id)).map(|id| title(&id)).collect()));
@@ -677,7 +762,7 @@ impl World {
                 return Err(format!("{format:?} has the playlists {has:?}, not {want:?}"));
             }
             for song in &library.tracks {
-                let held = &self.held[&song.title[5..].parse::<u64>().unwrap()];
+                let held = &self.held[&number_of(&song.title)];
                 let facts = (song.artist.clone(), song.album.clone(), song.genre.clone(), song.comment.clone(), song.rating);
                 if facts != held.facts {
                     return Err(format!("{format:?} says {facts:?} of {}, not {:?}", song.title, held.facts));
@@ -731,21 +816,24 @@ impl World {
             return Err(format!("the libraries differ: {old:#?} and {new:#?}"));
         }
         let titles: BTreeSet<_> = new.iter().map(|row| row.title.clone()).collect();
-        let want: BTreeSet<_> = self.held.keys().map(|id| format!("Song {id}")).collect();
+        let want: BTreeSet<_> = self.held.keys().map(|id| self.title(*id)).collect();
         if titles != want || new.len() != want.len() {
             return Err(format!("the stick lists {titles:?}, not {want:?}"));
         }
         self.check_lists(stick)?;
         let mut named = BTreeSet::new();
         for row in &new {
-            let id: u64 = row.title[5..].parse().unwrap();
+            let id = number_of(&row.title);
             let held = &self.held[&id];
             let sound = of(&row.path).ok_or(format!("{} has no file at {}", row.title, row.path))?;
             let plays = recording(&sound).map_err(|e| format!("{}: {e}", row.title))?;
             if plays != held.recording {
                 return Err(format!("{} plays recording {plays}, not {}", row.title, held.recording));
             }
-            if !named.insert(row.path.to_lowercase()) {
+            if let Some(why) = refused_by_fat(&row.path) {
+                return Err(why);
+            }
+            if !named.insert(one_spelling(&row.path)) {
                 return Err(format!("two songs share {}", row.path));
             }
             if row.analysis.is_empty() {
