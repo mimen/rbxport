@@ -343,6 +343,20 @@ mod tests {
         assert!(!is_scrap(&ExportError::Io(std::io::Error::from_raw_os_error(5))));
     }
 
+    /// On FAT a pull can leave a folder that waits for its name, and a repair makes that an empty file.
+    #[test]
+    fn a_blank_stick_with_the_name_of_a_folder_left_on_it_is_still_blank() {
+        for (name, bytes, blank) in [(".rbxport-new-7", None, true), (".rbxport-new-7", Some(&b""[..]), true), (".rbxport-new-7", Some(b"x"), false), (".rbxport-new-x", Some(b""), false), ("empty.mp3", Some(b""), false)] {
+            for above in ["Contents", "PIONEER"] {
+                let stick = tempfile::tempdir().unwrap();
+                let at = stick.path().join(above).join(name);
+                std::fs::create_dir_all(stick.path().join(above)).unwrap();
+                match bytes { Some(bytes) => std::fs::write(at, bytes).unwrap(), None => std::fs::create_dir(at).unwrap() }
+                assert_eq!(crate::empty_history_export_tree(stick.path(), "PIONEER").unwrap(), blank, "{above}/{name}, {bytes:?}");
+            }
+        }
+    }
+
     #[test]
     fn songs_arrive_before_the_libraries_and_leave_after_them() {
         let (stick, stage) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
