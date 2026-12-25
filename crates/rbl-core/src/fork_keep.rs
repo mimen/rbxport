@@ -1448,7 +1448,7 @@ mod image;
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{back_without, before_saying, drop_torn, say};
+    use super::{back_without, before_saying, drop_torn, say, KEPT};
     use crate::durable::Publication;
     use std::path::{Path, PathBuf};
 
@@ -1785,6 +1785,15 @@ mod tests {
                 assert_eq!(kept, files[at + 1..].iter().collect::<Vec<_>>(), "{} was torn", torn.display());
             }
         }
+    }
+
+    #[test]
+    fn songs_of_an_album_called_rekordbox_are_no_libraries() {
+        let mut files: Vec<_> = (0..20).map(|song| PathBuf::from(format!("Contents/a/rekordbox/{song}.mp3"))).collect();
+        files.push(LIBRARY.into());
+        let root = replaced(&files);
+        let notes: Vec<_> = std::fs::read_dir(root.path().join(".journal")).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap()).filter(|name| name.starts_with(KEPT)).collect();
+        assert_eq!(notes.iter().map(|name| name.matches('-').count()).collect::<Vec<_>>(), [1], "only the library is noted: {notes:?}");
     }
 
     const RENAMED: &str = "Contents/b/renamed.mp3";

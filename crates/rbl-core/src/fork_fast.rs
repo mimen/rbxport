@@ -24,12 +24,12 @@ pub(crate) fn is_manifest(path: &Path) -> bool {
 }
 
 /// Whether `path` is a player catalog, its SQLite companion, or the rbxport
-/// manifest. Those always flush individually in publication order.
+/// manifest. Those always flush individually in publication order. A song is
+/// none of them, also in an album called `rekordbox`.
 pub(crate) fn is_catalog_or_record(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "rekordbox")
-        || is_manifest(path)
+    let mut names = path.iter();
+    let library = names.next().is_some_and(|root| root == "PIONEER" || root == ".PIONEER") && names.next().is_some_and(|folder| folder == "rekordbox");
+    library && names.count() == 1 || is_manifest(path)
 }
 
 /// Atomic file write using `plain_sync` (no `F_FULLFSYNC`), for internal
@@ -219,6 +219,8 @@ mod tests {
         assert!(is_catalog_or_record(Path::new("PIONEER/rekordbox/exportLibrary.db-wal")));
         assert!(is_catalog_or_record(Path::new(".PIONEER/rbxport/manifest.json")));
         assert!(!is_catalog_or_record(Path::new("Contents/Artist/Album/song.mp3")));
+        assert!(!is_catalog_or_record(Path::new("Contents/Artist/rekordbox/song.mp3")));
+        assert!(!is_catalog_or_record(Path::new("Contents/rekordbox/song.mp3")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT")));
         assert!(!is_catalog_or_record(Path::new("PIONEER/Artwork/00001/a1.jpg")));
     }
