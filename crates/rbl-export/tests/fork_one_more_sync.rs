@@ -217,6 +217,28 @@ fn a_library_that_an_older_journal_lost_refuses_the_sync_and_nothing_on_the_stic
     }
 }
 
+/// A drive that ignores a flush can lose the copy of the previous library. A journal of ours says that the one in place is
+/// the new one, so it goes, and the same recovery that says so lets the next sync write it.
+#[test]
+fn a_library_whose_previous_one_is_lost_is_written_again() {
+    for log in [false, true] {
+        let case = Case::with(false, |stick| if log { write_in_log(stick, "update content set djPlayCount = 7;") });
+        for path in [LIBRARIES[0], LIBRARIES[1], RECORD] {
+            let stick = without(&case, &path.replace('/', " "), path);
+            let first = sync(&stick, &case.after, &mut |_| {});
+            if let Err(error) = &first { assert!(error.to_string().to_lowercase().starts_with("missing publication image contents/bob/"), "{path}, log {log}: {error}"); }
+            let report = first.or_else(|_| sync(&stick, &case.after, &mut |_| {})).unwrap_or_else(|error| panic!("{path}, log {log}: {error}"));
+            assert!(report.verified && report.failed.is_empty(), "{path}, log {log}: {report:?}");
+            // Without its record a sync takes no song off a stick or out of its libraries, and gives none another name.
+            let left = case.before[2..].iter().filter(|_| path == RECORD);
+            plays(&stick, &case.after.iter().chain(left).cloned().collect::<Vec<_>>());
+            assert!(path == RECORD || media(&stick) == media(&case.at("twin")), "{path}, log {log}: not the twin");
+            assert!(!stick.join(JOURNAL).exists());
+            sync(&stick, &case.after, &mut |_| {}).unwrap();
+        }
+    }
+}
+
 /// Rekordbox changes a library half a minute after the sync: play counts in the one, the count of changes in the other.
 /// A change to a song itself stops the next sync until it is imported, pull or not.
 fn rekordbox_writes(stick: &Path, library: &str) {
