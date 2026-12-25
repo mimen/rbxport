@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rbl_db::fixture;
 use tauri::test::MockRuntime;
 
-use super::tests::whole::{contents, fill, library, load, wav, N};
+use super::tests::whole::{contents, fill, library, library_of, load, wav, N};
 use super::*;
 
 /// What happens to a request instead of its answer, if anything. It gets the library's folder.
@@ -64,7 +64,11 @@ impl World {
     /// One whose library has not finished loading.
     async fn asleep(fault: impl Fn(&Path, &Request) -> Option<Response> + Send + Sync + 'static) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (location, state, app) = library(dir.path());
+        let library = library(dir.path());
+        Self::serving(dir, library, fault).await
+    }
+
+    async fn serving(dir: tempfile::TempDir, (location, state, app): (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<MockRuntime>), fault: impl Fn(&Path, &Request) -> Option<Response> + Send + Sync + 'static) -> Self {
         let (stop, stopped) = tokio::sync::watch::channel(());
         std::mem::forget(stop);
         let ctx = Ctx { app: app.handle().clone(), token: "t".into(), version: "v".into(), stop: stopped };
@@ -810,4 +814,62 @@ async fn one_changed_cue_on_a_full_stick_costs_a_new_mac_little() {
     let (there, back) = (there.load(Ordering::SeqCst) / N, back / N);
     println!("{there} bytes there and {back} back for each song");
     assert!((there + back) * 500 < 3_000_000, "{there} bytes there and {back} back for each song");
+}
+
+/// Another way to `target`, and all bytes that went over it, both ways, headers and all.
+async fn counted(target: &str) -> (String, Arc<[std::sync::atomic::AtomicU64; 2]>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (target, bytes) = (target.trim_start_matches("http://").to_owned(), Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 2]));
+    let count = Arc::clone(&bytes);
+    tokio::spawn(async move {
+        loop {
+            let (near, _) = listener.accept().await.unwrap();
+            let far = tokio::net::TcpStream::connect(&target).await.unwrap();
+            let ((near_in, near_out), (far_in, far_out)) = (near.into_split(), far.into_split());
+            for (way, (mut from, mut to)) in [(near_in, far_out), (far_in, near_out)].into_iter().enumerate() {
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let mut some = vec![0; 65536];
+                    while let Ok(n @ 1..) = from.read(&mut some).await {
+                        count[way].fetch_add(n as u64, Ordering::SeqCst);
+                        if to.write_all(&some[..n]).await.is_err() { break }
+                    }
+                });
+            }
+        }
+    });
+    (base, bytes)
+}
+
+/// C16 at the socket: `cargo test -p rbxport --lib -- --ignored --nocapture what_one_cue_costs`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn what_one_cue_costs_on_the_wire() {
+    let mut totals = Vec::new();
+    for n in [20_usize, 60] {
+        let dir = tempfile::tempdir().unwrap();
+        let made = library_of(dir.path(), n, 17_640);
+        for i in 0..n { for cue in 0..8 { fixture::add_raw_cue(&made.0, i, 500 + 100 * cue).unwrap() } }
+        let mut world = World::serving(dir, made, |_, _| None).await;
+        load(&world.state, &world.location);
+        world.host.waits.patience = Duration::from_secs(600);
+        world.sync().await.unwrap();
+        fixture::add_raw_cue(&world.location, 1, 7777).unwrap();
+        load(&world.state, &world.location);
+        // A Mac that never saw the library.
+        std::fs::remove_dir_all(world.cache()).unwrap();
+        let (base, bytes) = counted(&world.host.base).await;
+        world.host.base = base;
+        let outcome = world.sync().await;
+        assert!(said(&outcome).starts_with("skipped [], failed 0") && outcome.as_ref().unwrap().bytes_copied == 0, "{outcome:?}");
+        let [there, back] = [0, 1].map(|way| bytes[way].load(Ordering::SeqCst));
+        println!("{n} songs, 9 cues each: {there} bytes there, {back} back, {} in all", there + back);
+        totals.push((n as u64, there + back));
+    }
+    let each = (totals[1].1 - totals[0].1) / (totals[1].0 - totals[0].0);
+    let whole = totals[1].1 + (500 - totals[1].0) * each;
+    println!("{each} bytes for each song more, so {whole} for 500");
+    assert!(whole < 5_000_000);
 }

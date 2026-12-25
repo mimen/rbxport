@@ -1214,8 +1214,10 @@ mod tests {
             }
         }
 
-        pub fn wav(path: &Path, seed: u8) {
-            let data: Vec<u8> = (0..352_800_u32).map(|n| (n as u8).wrapping_mul(seed) ^ (n >> 9) as u8).collect();
+        pub fn wav(path: &Path, seed: u8) { wav_of(path, seed, 352_800) }
+
+        pub fn wav_of(path: &Path, seed: u8, length: u32) {
+            let data: Vec<u8> = (0..length).map(|n| (n as u8).wrapping_mul(seed) ^ (n >> 9) as u8).collect();
             let mut out = b"RIFF".to_vec();
             out.extend((36 + data.len() as u32).to_le_bytes());
             out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
@@ -1243,12 +1245,15 @@ mod tests {
         }
 
         /// `N` songs with a grid and a cover each in one playlist, and the app that will serve them once `load` has run.
-        pub fn library(dir: &Path) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
-            let location = fixture::build(dir, Shape { tracks: N, playlists: 1, tracks_per_playlist: N, history_sessions: 0, start_usn: 1000 }).unwrap();
-            for i in 0..N {
+        pub fn library(dir: &Path) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) { library_of(dir, N, 352_800) }
+
+        /// The same with `n` songs of `length` bytes each.
+        pub fn library_of(dir: &Path, n: usize, length: u32) -> (rbl_db::LibraryLocation, Arc<AppState>, tauri::App<tauri::test::MockRuntime>) {
+            let location = fixture::build(dir, Shape { tracks: n, playlists: 1, tracks_per_playlist: n, history_sessions: 0, start_usn: 1000 }).unwrap();
+            for i in 0..n {
                 let path = dir.join(format!("music/Träck {i}.wav"));
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                wav(&path, 3 + 2 * i as u8);
+                wav_of(&path, (3 + 2 * i % 251) as u8, length);
                 fixture::point_at_audio(&location, i, path.to_str().unwrap(), 2).unwrap();
                 let rel = format!("/PIONEER/USBANLZ/{i:03}/0000{i:04}/ANLZ0000.DAT");
                 let dat = location.share_root.join(rel.trim_start_matches('/'));
