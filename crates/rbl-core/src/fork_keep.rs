@@ -109,7 +109,7 @@ const SEEN: &str = ".seen-";
 const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
 pub(crate) const SETTLED: &str = ".settled";
-pub(crate) const ROLLBACK: &str = ".rollback";
+const ROLLBACK: &str = ".rollback";
 
 fn named_after(path: &Path) -> String {
     let hash = path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
@@ -134,6 +134,12 @@ pub(crate) fn note(journal: &Path, name: &str) -> std::io::Result<()> {
     if note.try_exists()? { return Ok(()); }
     std::fs::File::create(note)?;
     sync_dir(journal)
+}
+
+/// Says that the publication goes back. Never written again: a mark replaced on a stick can be pulled away, halfway back.
+pub(crate) fn mark_rollback(journal: &Path) -> std::io::Result<()> {
+    let mark = journal.join(ROLLBACK);
+    if mark.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) { crate::durable::write(&mark, b"1") } else { Ok(()) }
 }
 
 /// Writes `bytes` to a new file in the journal, whole before anything after it begins.
@@ -236,8 +242,39 @@ fn doubled(one: &Path, other: &Path) -> std::io::Result<bool> {
 /// As [`doubled`], where the file only ever moved from one name to the other.
 /// The same bytes and time then say it on every system.
 fn twins(one: &Path, other: &Path) -> std::io::Result<bool> {
+    // macOS 15 can have moved the time under one of the two names.
+    #[cfg(target_os = "macos")]
+    if doubled(one, other)? { return Ok(true); }
     let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return Ok(false) };
     Ok(a.is_file() && b.is_file() && a.len() > 0 && a.modified()? == b.modified()? && same_file_contents(one, other)?)
+}
+
+/// Whether a renamed song is the same under its old and its new name, both of which are there. Then either can go.
+fn same_song(old: &Path, new: &Path) -> std::io::Result<bool> {
+    let (Ok(a), Ok(b)) = (old.symlink_metadata(), new.symlink_metadata()) else { return Ok(false) };
+    Ok(a.is_file() && b.is_file() && a.len() > 0 && same_file_contents(old, new)?)
+}
+
+/// Refuses to touch anything while a renamed song is under both names with different bytes: one of
+/// them is someone else's file. `what` is how upstream names it. The message says which, as far as
+/// its time tells, for the wrong one of the two would be played as the song from then on.
+pub(crate) fn refuse_changed_songs(root: &Path, journal: &Path, moves: &BTreeMap<PathBuf, PathBuf>, what: &str) -> std::io::Result<()> {
+    for (to, from) in moves {
+        let (old, new) = (root.join(from), root.join(to));
+        let (Ok(a), Ok(b)) = (old.symlink_metadata(), new.symlink_metadata()) else { continue };
+        // One that a repair cut to nothing is no file: see `drop_emptied`.
+        if [&a, &b].iter().any(|meta| meta.is_file() && meta.len() == 0) || same_song(&old, &new)? { continue; }
+        // With two seconds' grace for FAT, as in `published_at`.
+        let since = journal.join("publication.json").metadata()?.modified()? + Duration::from_secs(2);
+        let (from, to) = (from.display(), to.display());
+        let advice = match (a.modified()? > since, b.modified()? > since) {
+            (true, false) => format!("{from} was written by another program while a sync was unfinished, and the song itself is {to}. Move {from} off the stick, then sync again"),
+            (false, true) => format!("{to} was changed by another program while a sync was unfinished, and the song itself is {from}. Move {to} off the stick, then sync again"),
+            _ => format!("{from} and {to} should be one song and are two different files. Keep the right one and move the other off the stick, then sync again"),
+        };
+        return Err(std::io::Error::other(format!("{what}. {advice}. Nothing was changed")));
+    }
+    Ok(())
 }
 
 /// Removes two names for one place. It is free as soon as one has gone, and a
@@ -317,7 +354,7 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
     for (to, from) in moves {
         settle_outgoing(root, journal, from)?;
         let (old, new) = (root.join(from), root.join(to));
-        if twins(&old, &new)? {
+        if same_song(&old, &new)? {
             separate(root, journal, from, [&new, &old])?;
         } else if is_spare(journal, from)? && !old.try_exists()? && !new.try_exists()? {
             put_copy(root, journal, &previous(journal, from)?, from)?;
@@ -995,6 +1032,106 @@ mod tests {
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"old cues".to_vec()), None]);
         assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
+    }
+
+    const RENAMED: &str = "Contents/b/renamed.mp3";
+
+    /// A stick after a sync that renamed `GONE` to `RENAMED`, not verified yet. Both names are then
+    /// there, with these bytes, each written before that sync or, when `true`, an hour after it.
+    fn renamed(old: (&[u8], bool), new: (&[u8], bool)) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for path in [CUES, LIBRARY, RECORD] { put(root.path(), path, b"old"); }
+        put(root.path(), GONE, b"song");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for path in [CUES, LIBRARY, RECORD] { put(publication.stage(), path, b"new"); }
+        publication.stage_move(Path::new(GONE), Path::new(RENAMED)).unwrap();
+        publication.commit_retained(&[CUES, RENAMED, LIBRARY, RECORD].map(PathBuf::from)).unwrap();
+        drop(publication);
+        let hour = std::time::Duration::from_secs(3600);
+        for (path, (bytes, later)) in [(GONE, old), (RENAMED, new)] {
+            put(root.path(), path, bytes);
+            let time = if later { std::time::SystemTime::now() + hour } else { std::time::SystemTime::now() - hour };
+            std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(time).unwrap();
+        }
+        root
+    }
+
+    fn all(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let (mut found, mut folders) = (std::collections::BTreeMap::new(), vec![root.to_owned()]);
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+                if path.is_dir() { folders.push(path) } else { found.insert(path.strip_prefix(root).unwrap().to_owned(), std::fs::read(&path).unwrap()); }
+            }
+        }
+        found
+    }
+
+    /// As upstream has it, whose own test of this runs on Linux only (rbl-export, `retained_single_move_recovery.rs`).
+    #[test]
+    fn a_renamed_song_someone_else_changed_stops_a_rollback_before_anything_is_touched() {
+        let root = renamed((b"song", false), (b"theirs", true));
+        let before = all(root.path());
+        for _ in 0..2 {
+            let error = Publication::rollback_pending(root.path(), ".journal").unwrap_err();
+            assert!(error.to_string().starts_with("Relocated audio changed during rollback"), "{error}");
+            assert_eq!([GONE, RENAMED].map(|path| read(root.path(), path)), [Some(b"song".to_vec()), Some(b"theirs".to_vec())]);
+            let mut after = all(root.path());
+            assert_eq!(after.remove(Path::new(".journal/.rollback")), Some(b"1".to_vec()));
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn it_stops_the_way_forward_and_the_settling_as_early() {
+        // The stick was pulled before the new cues were in place.
+        let root = renamed((b"song", false), (b"theirs", true));
+        let journal = root.path().join(".journal");
+        std::fs::rename(root.path().join(CUES), journal.join(CUES)).unwrap();
+        std::fs::rename(journal.join(".previous").join(CUES), root.path().join(CUES)).unwrap();
+        let before = all(root.path());
+        Publication::recover(root.path(), ".journal").unwrap_err();
+        assert_eq!(all(root.path()), before);
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap_err();
+        assert_eq!(all(root.path()), before);
+        assert!(!root.path().join("kept").exists());
+    }
+
+    #[test]
+    fn doing_what_the_message_says_lets_the_next_sync_go_through() {
+        let goes_on = |root: &Path, back: bool| {
+            let recovered = if back { Publication::rollback_pending(root, ".journal") } else { Publication::recover(root, ".journal").and_then(|()| Publication::finalize_pending(root, ".journal")) };
+            recovered.unwrap();
+            assert!(!root.join(".journal").exists());
+            let next = Publication::new(root, ".journal").unwrap();
+            put(next.stage(), SONG, b"next");
+            next.commit(&[PathBuf::from(SONG)]).unwrap();
+            assert_eq!(read(root, SONG).as_deref(), Some(&b"next"[..]));
+        };
+        for back in [false, true] {
+            // (what stands under the old name, under the new one, what the message has moved off the stick)
+            for (old, new, off) in [((&b"song"[..], false), (&b"theirs"[..], true), vec![RENAMED]), ((b"theirs", true), (b"song", false), vec![GONE]), ((b"song", false), (b"theirs", false), vec![RENAMED, GONE])] {
+                for &moved in &off {
+                    let root = renamed(old, new);
+                    let error = if back { Publication::rollback_pending(root.path(), ".journal") } else { Publication::recover(root.path(), ".journal") }.unwrap_err().to_string();
+                    assert!(error.contains(GONE) && error.contains(RENAMED) && error.contains("then sync again"), "{error}");
+                    assert_eq!(error.contains(&format!("Move {moved} off the stick")), off.len() == 1, "{error}");
+                    std::fs::remove_file(root.path().join(moved)).unwrap();
+                    let left = if moved == GONE { new.0 } else { old.0 };
+                    goes_on(root.path(), back);
+                    // The one that is left is the song: under its old name when all goes back, else under the name it has.
+                    let library: &[u8] = if back { b"old" } else { b"new" };
+                    assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(library));
+                    assert_eq!(read(root.path(), if back { GONE } else { RENAMED }).as_deref(), Some(left), "back {back}, moved {moved}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_renamed_song_under_both_names_goes_back_whatever_their_times_say() {
+        let root = renamed((b"song", false), (b"song", true));
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!([GONE, RENAMED, LIBRARY, CUES].map(|path| read(root.path(), path)), [Some(b"song".to_vec()), None, Some(b"old".to_vec()), Some(b"old".to_vec())]);
     }
 
     #[test]

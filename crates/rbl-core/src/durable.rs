@@ -889,7 +889,7 @@ impl Publication {
     /// Restore the complete previous generation, with replayable rollback intent.
     pub fn rollback(&self) -> std::io::Result<()> {
         self.check_root()?;
-        fork_keep::note(&self.journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
+        fork_keep::mark_rollback(&self.journal)?; // fork: pulled sticks
         Self::rollback_at(&self.root, &self.journal)
     }
 
@@ -902,7 +902,7 @@ impl Publication {
     pub fn rollback_pending_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
         let _lock = lock_bound(root, bound)?;
         let journal = root.join(name);
-        fork_keep::note(&journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
+        fork_keep::mark_rollback(&journal)?; // fork: pulled sticks
         Self::rollback_at(root, &journal)
     }
 
@@ -935,6 +935,7 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // fork: pulled sticks. A song that moved goes back in its turn below, after the libraries that name it.
         let moves = Self::moves(journal)?;
+        fork_keep::refuse_changed_songs(root, journal, &moves, "Relocated audio changed during rollback")?;
         if retire {
             fork_keep::begin(root, journal, files(&entries), &moves)?;
             fork_keep::settle(root, journal, &steps(&entries, &moves), &moves, true)?;
@@ -1333,6 +1334,7 @@ impl Publication {
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
         let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
+        fork_keep::refuse_changed_songs(root, &journal, &moves, "Relocated audio is ambiguous")?;
         fork_keep::begin(root, &journal, files(&entries), &moves)?;
         fork_keep::settle_record(root, &journal, files(&entries))?;
         create_dir_all(keep).map_err(at("create the folder", keep))?;
@@ -1404,7 +1406,7 @@ impl Publication {
                 Self::retire(root, &journal)?;
             }
         } else {
-            fork_keep::note(&journal, fork_keep::ROLLBACK)?; // fork: pulled sticks
+            fork_keep::mark_rollback(&journal)?; // fork: pulled sticks
             Self::rollback_at(root, &journal)?;
         }
         sync_dir(keep)?;
@@ -1443,12 +1445,13 @@ impl Publication {
         if mode == FinishMode::Replay {
             // fork: pulled sticks
             let digests = fork_keep::Digests::of(journal)?;
+            fork_keep::refuse_changed_songs(root, journal, &moves, "Relocated audio is ambiguous")?;
             fork_keep::begin(root, journal, files(&entries), &moves)?;
             fork_keep::settle_record(root, journal, files(&entries))?;
             check_external_changes(root, journal, &entries, &digests)?;
             // fork: pulled sticks. The new generation cannot be completed, and the old one is all here.
             if Self::half_done(root, journal, &entries, &moves)? {
-                fork_keep::note(journal, fork_keep::ROLLBACK)?;
+                fork_keep::mark_rollback(journal)?;
                 return Self::rollback_at(root, journal);
             }
         }
