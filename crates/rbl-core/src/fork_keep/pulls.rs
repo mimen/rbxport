@@ -980,3 +980,31 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// The sticks a pull during a sync leaves, for an older version to recover: `burn/w-speed-back-old2`.
+#[test]
+fn the_sticks_a_pull_leaves_are_written_for_another_version() {
+    let mut pulls = pulled(&plans()[0]);
+    pulls.retain(|pull| !pull.trail.contains(", then ") && !pull.trail.contains("times moved"));
+    std::fs::write("/tmp/rbx-way-back.json", serde_json::to_vec(&pulls).unwrap()).unwrap();
+    eprintln!("WAYBACK wrote {} sticks", pulls.len());
+}
+
+/// What this version makes of the sticks the older one refused and left.
+#[test]
+fn a_stick_an_older_version_refused_is_recovered() {
+    let plan = &plans()[0];
+    let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read("/tmp/rbx-way-back-refused.json").unwrap()).unwrap();
+    let mut told: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for pull in &pulls {
+        let mut parts = pull.trail.splitn(3, " | ");
+        let (group, said, trail) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let plays = plays(plan, |path| bytes_at(&pull.state, path)).is_ok();
+        let bare = Pull { state: pull.state.clone(), trail: trail.to_owned(), told: Vec::new() };
+        let found = follow(&bare, plan, false, false, &Mutex::new(HashSet::new()));
+        let end = if !found.wrong.is_empty() { found.wrong.join(" AND ") } else if let Some(lost) = &found.named { format!("RECOVERS and syncs, names as lost: {lost}") } else { "RECOVERS and syncs".to_owned() };
+        told.entry(format!("{group}, plays when refused {plays}: {end}")).or_insert_with(|| (0, format!("{trail} | the old one had said: {said}"))).0 += 1;
+    }
+    eprintln!("WAYBACK read {} refused sticks", pulls.len());
+    for (kind, (count, first)) in told { eprintln!("WAYBACK {count:4} x {kind} | first at {first}"); }
+}
