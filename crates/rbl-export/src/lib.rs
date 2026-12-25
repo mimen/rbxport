@@ -22,6 +22,7 @@ mod fork_away; // fork: upstream fix
 mod fork_cues; // fork: upstream fix
 mod fork_cut; // fork: pulled sticks
 mod fork_inside; // fork: fast-write
+mod fork_look; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 mod fork_record; // fork: fast-write, upstream fix
 mod fork_recover; // fork: pulled sticks
