@@ -992,6 +992,55 @@ pub(crate) fn lock_file(root: &Path) -> PathBuf {
     if refused(&file) { root.join(".rbxport-write-2.lock") } else { file }
 }
 
+// ---- A journal under two names ----
+
+/// The other names of a journal, see [`one_journal`].
+fn others(journal: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let start = format!("{}-", journal.file_name().unwrap_or_default().to_string_lossy());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(journal.parent().unwrap_or(Path::new(".")))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&start) && !refused(&entry.path()) { found.push(entry.path()); }
+    }
+    Ok(found)
+}
+
+/// Whether a publication waits for recovery, under whatever name.
+pub(crate) fn pending(journal: &Path) -> std::io::Result<bool> {
+    Ok(journal.try_exists()? || journal.parent().is_some_and(Path::is_dir) && !others(journal)?.is_empty())
+}
+
+/// Sees to it that the journal is found again, before recovery changes anything in it.
+///
+/// A pull can leave it under the name of its stage as well, or under that of a finished one. When a Mac
+/// repairs the stick only one of the two names stays, and a stage or a finished journal is deleted. So the
+/// other name becomes one that is known for a journal's, and `journal` gets its name back when that is lost.
+pub(crate) fn one_journal(root: &Path, journal: &Path) -> std::io::Result<()> {
+    let start = format!("{}-", journal.file_name().unwrap_or_default().to_string_lossy());
+    if !journal.try_exists()? {
+        let Some(other) = others(journal)?.pop() else { return Ok(()) };
+        rename(&other, journal)?;
+        return sync_dir(root);
+    }
+    for entry in std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()? {
+        let (name, other) = (entry.file_name(), entry.path());
+        if other != journal && name.to_string_lossy().starts_with(".rbxport-") && !name.to_string_lossy().starts_with(&start) && same_folder(&other, journal) {
+            rename(&other, &free_name(root, &start)?)?;
+            sync_dir(root)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lets go of a finished journal's other names as well, and gives the names that they are deleted by.
+pub(crate) fn retire_others(root: &Path, journal: &Path, retired: &str) -> std::io::Result<Vec<PathBuf>> {
+    others(journal)?.into_iter().map(|other| {
+        let name = free_name(root, retired)?;
+        std::fs::rename(other, &name)?;
+        Ok(name)
+    }).collect()
+}
+
 // ---- Names and folders ----
 
 /// A name in `root` nothing has yet. The finished journal is renamed to it,

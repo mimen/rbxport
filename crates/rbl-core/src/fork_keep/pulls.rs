@@ -826,7 +826,7 @@ fn new_folder_doubled(pull: &Pull) -> bool {
 /// write over what is in it. All of that stays, whatever recovery does with the folder, and also when that is pulled.
 #[test]
 fn what_another_program_puts_in_a_folder_with_two_names_stays() {
-    pulled_again(|plan| !plan.edit, |pull| pull.trail.ends_with(", then songs added") && new_folder_doubled(pull));
+    pulled_again(|plan| !plan.edit, |pull| pull.trail.ends_with(", then songs added") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_))));
     pulled_again(|plan| !plan.edit, |pull| pull.trail.ends_with("songs written over") && new_folder_doubled(pull));
 }
 
@@ -884,6 +884,11 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
         }
     }
     assert!(tried > 0, "no pull left the folder under two names");
+}
+
+#[test]
+fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
+    pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
 }
 
 #[test]
