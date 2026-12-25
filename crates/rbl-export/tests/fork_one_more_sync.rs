@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod fork_common;
 
-use fork_common::{analysis, audio, changes, copy_tree, pull_back, tree, JOURNAL};
+use fork_common::{analysis, audio, changes, copy_tree, legacy, on_disk, one_library, pull_back, recording, tree, Row, JOURNAL};
 use rbl_export::{ExportOptions, ExportReport, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ fn media(stick: &Path) -> BTreeMap<String, Vec<u8>> {
 
 struct Case {
     dir: tempfile::TempDir,
+    before: Vec<SourceTrack>,
     after: Vec<SourceTrack>,
 }
 
@@ -52,7 +53,7 @@ impl Case {
         let done = dir.path().join("done");
         sync(&stick, &after, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
         std::fs::rename(&stick, dir.path().join("twin")).unwrap();
-        Self { dir, after }
+        Self { dir, before: before.to_vec(), after }
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -64,7 +65,7 @@ impl Case {
         let stick = self.at(name);
         copy_tree(&self.at("done"), &stick);
         std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap();
-        let old = changes(&stick).into_iter().map(|change| change.path).find(|path| path.contains("Ann") && !self.at("twin").join(path).exists() && media(&self.at("before"))[path] == audio(false, 1, 1501)).unwrap();
+        let old = changes(&stick).into_iter().map(|change| change.path).find(|path| path.contains("Ann") && !self.at("twin").join(path).exists() && media(&self.at("before"))[&on_disk(path)] == audio(false, 1, 1501)).unwrap();
         std::fs::remove_file(stick.join(JOURNAL).join(".previous").join(&old)).unwrap();
         stick
     }
@@ -113,4 +114,69 @@ fn a_lost_song_whose_file_is_away_is_named_in_the_report() {
     std::fs::rename(case.at("away.wav"), &case.after[0].source_path).unwrap();
     sync(&stick, &case.after, &mut |_| {}).unwrap();
     assert!(media(&stick) == media(&case.at("twin")), "and it comes back with its file");
+}
+
+const LIBRARIES: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
+
+/// Rekordbox changes a library half a minute after the sync: play counts in the one, the count of changes in the other.
+/// A change to a song itself stops the next sync until it is imported, pull or not.
+fn rekordbox_writes(stick: &Path, library: &str) {
+    let at = stick.join(library);
+    if library == LIBRARIES[0] {
+        let file = stick.with_extension("db");
+        std::fs::copy(&at, &file).unwrap();
+        let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+        db.execute_batch("update content set djPlayCount = 7; pragma wal_checkpoint(truncate);").unwrap();
+        drop(db);
+        std::fs::write(&at, std::fs::read(&file).unwrap()).unwrap();
+    } else {
+        let mut bytes = std::fs::read(&at).unwrap();
+        bytes[20] = bytes[20].wrapping_add(1);
+        std::fs::write(&at, bytes).unwrap();
+    }
+    std::fs::File::options().write(true).open(&at).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+}
+
+/// Each library lists these songs and no other, and each name it lists plays that very song.
+fn plays(stick: &Path, tracks: &[SourceTrack]) {
+    let read = |path: &str| std::fs::read(stick.join(path.trim_start_matches('/')));
+    let want: std::collections::BTreeSet<String> = tracks.iter().map(|track| track.title.clone()).collect();
+    let rows: [Vec<Row>; 2] = [one_library(&read(LIBRARIES[0]).unwrap(), read(&format!("{}-wal", LIBRARIES[0])).ok().as_deref()).unwrap().0, legacy(&read(LIBRARIES[1]).unwrap()).unwrap()];
+    for rows in rows {
+        assert_eq!((rows.len(), rows.iter().map(|row| row.title.clone()).collect::<std::collections::BTreeSet<_>>()), (want.len(), want.clone()));
+        for row in rows { assert_eq!(format!("Song {}", recording(&read(&row.path).unwrap()).unwrap()), row.title, "{}", row.path); }
+    }
+}
+
+/// Recovery leaves the songs of both sets when it can't tell which of them a library lists that rekordbox changed
+/// after the pull. They may take room, and no more than that.
+#[test]
+fn songs_kept_for_a_library_rekordbox_changed_never_stand_in_the_way_of_a_later_sync() {
+    let case = Case::new();
+    let steps = changes(&case.at("done"));
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let last = steps.iter().position(|change| change.path.ends_with("manifest.json")).unwrap();
+    let twin = media(&case.at("twin"));
+    let mut most = 0;
+    for at in first..=last + 1 {
+        for (name, libraries) in [("one", &LIBRARIES[..1]), ("the other", &LIBRARIES[1..]), ("both", &LIBRARIES[..])] {
+            let said = format!("pulled after change {at}, {name} rewritten");
+            let stick = case.at(&said);
+            copy_tree(&case.at("done"), &stick);
+            pull_back(&stick, at, false);
+            for library in libraries { rekordbox_writes(&stick, library); }
+            // Then the old set again, whose names what stayed may have taken, and the new one once more.
+            for (tracks, set) in [(&case.after, "new"), (&case.before, "old"), (&case.after, "new")] {
+                let report = sync(&stick, tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{said}, {set} set: {error}"));
+                assert!(report.verified && report.failed.is_empty(), "{said}, {set} set: {report:?}");
+                plays(&stick, tracks);
+                if set == "new" {
+                    let more: Vec<_> = media(&stick).into_keys().filter(|path| !twin.contains_key(path)).collect();
+                    eprintln!("{said}: left over {more:?}");
+                    most = most.max(more.len());
+                }
+            }
+        }
+    }
+    eprintln!("at most {most} files left over");
 }

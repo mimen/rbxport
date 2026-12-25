@@ -947,6 +947,7 @@ impl Publication {
             let source = root.join(from);
             let moved = root.join(to);
             if moved.try_exists()? && !source.try_exists()? {
+                if notes.keeps_new_name() { return Ok(true); } // fork: pulled sticks. No room for both: see `one_name` below.
                 if let Some(parent) = source.parent() { create_dir_all(parent)?; }
                 rename(&moved, &source)?;
                 sync_dir(source.parent().unwrap_or(root))?;
@@ -954,7 +955,7 @@ impl Publication {
                 check(from, RecoveryPoint::After)?;
             } else if retire && !moved.try_exists()? && !source.try_exists()? {
                 return Ok(false); // fork: pulled sticks. The stick kept neither name.
-            } else if moved.try_exists()? && source.try_exists()? {
+            } else if moved.try_exists()? && source.try_exists()? && !notes.stays(to, true) { // fork: pulled sticks. Another program's library may list either.
                 return Err(std::io::Error::other("Relocated audio changed during rollback; recovery data retained"));
             }
             Ok(true)
@@ -976,7 +977,7 @@ impl Publication {
             recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
             // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps those below.
             if retire {
-                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target)? && !is_appledouble(&path) { gone.push(path.clone()); }
+                if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target, &notes)? && !is_appledouble(&path) { gone.push(path.clone()); }
                 check(&path, RecoveryPoint::After)?;
                 continue;
             }
@@ -1006,6 +1007,7 @@ impl Publication {
                 return Err(std::io::Error::other(format!("Previous generation is unavailable for {}; recovery data retained", path.display())));
             }
         }
+        for (to, from) in &moves { gone.extend(fork_keep::one_name(root, &notes, to, from)?.map(Path::to_owned)); } // fork: pulled sticks
         if retire { Self::retire(root, journal)?; }
         if gone.is_empty() { Ok(()) } else { Err(std::io::Error::other(BackWithout { lost: gone })) }
     }
@@ -1367,6 +1369,7 @@ impl Publication {
             fork_keep::moved_away(&root.join(path), &to) // fork: pulled sticks
         };
         let kept_paths: Vec<PathBuf> = entries.iter().zip(&theirs).filter(|(_, t)| **t).map(|(e, _)| e.path.clone()).collect();
+        let lists = fork_keep::lists(root, &journal, &steps(&entries, &moves), &kept_paths)?; // fork: pulled sticks
         check_rollback_journal_guards(root, &rollback_journals)?;
         // The device's earlier version of what stays theirs is kept.
         for path in &kept_paths {
@@ -1393,7 +1396,7 @@ impl Publication {
             .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
             .collect();
         // fork: pulled sticks. The record stays as it is. What the pull left halfway is settled first, and going back is a rollback like any other.
-        fork_keep::note_theirs(&journal, &kept_paths, !forward)?;
+        fork_keep::note_theirs(&journal, &kept_paths, !forward, lists)?;
         if forward && !Self::half_done(root, &journal, &rest, &moves)? {
             // Finish the rest as a run's own publication would.
             Self::finish(root, &journal, FinishMode::Publish)?;
@@ -1489,7 +1492,7 @@ impl Publication {
                     rename(&source, &target)?;
                     sync_dir(source.parent().unwrap_or(root))?;
                     sync_dir(target.parent().unwrap_or(root))?;
-                } else if source.try_exists()? || !target.try_exists()? {
+                } else if (source.try_exists()? && !notes.stays(from, false)) || !target.try_exists()? { // fork: pulled sticks. Another program's library may list either.
                     return Err(std::io::Error::other("Relocated audio is ambiguous; recovery data retained"));
                 }
                 return Ok(());
@@ -1604,7 +1607,7 @@ impl Publication {
                         entry.path.display()
                     )));
                 }
-            } else if target.try_exists()? {
+            } else if target.try_exists()? && !notes.stays(&entry.path, false) { // fork: pulled sticks. Another program's library may list it.
                 if entry.had_target == Some(false) {
                     return Err(std::io::Error::other(format!(
                         "Publication target appeared at {}; recovery data was retained",
@@ -1654,8 +1657,8 @@ impl Publication {
     /// fork: pulled sticks. Settles what a pull left under two names, and says whether the publication can only go back.
     fn half_done(root: &Path, journal: &Path, entries: &[PublicationEntry], moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<bool> {
         let steps = steps(entries, moves);
-        fork_keep::settle(root, journal, &steps, moves, false)?;
-        fork_keep::lost(root, journal, &steps)
+        let fits = fork_keep::settle(root, journal, &steps, moves, false)?;
+        Ok(!fits || fork_keep::lost(root, journal, &steps)?)
     }
 
     fn retire(root: &Path, journal: &Path) -> std::io::Result<()> {
