@@ -18,6 +18,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 
 use super::fetch;
@@ -101,6 +102,27 @@ type Songs = Mutex<(HashMap<String, Arc<Song>>, Vec<String>)>;
 /// Plays remembered, the oldest forgotten first. One page plays one song at a time.
 const PLAYS: usize = 64;
 
+/// How long the host usually takes to begin an answer, in microseconds: the
+/// median, more or less. It goes a tenth up for an answer that took longer
+/// and a tenth down for one that did not.
+struct Usual(AtomicU64);
+
+impl Usual {
+    fn saw(&self, took: Duration) {
+        let usual = self.0.load(Ordering::Relaxed);
+        let next = if took.as_micros() > u128::from(usual) { usual + usual / 10 } else { usual - usual / 10 };
+        self.0.store(next.clamp(10_000, 2_000_000), Ordering::Relaxed);
+    }
+
+    /// When a question has taken long enough to be asked again.
+    fn late(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed) * 3 / 2)
+    }
+}
+
+/// How often one question is asked at most while no answer to it has begun.
+const ASKS: usize = 3;
+
 /// The road to one host.
 pub struct Near {
     base: String,
@@ -109,6 +131,7 @@ pub struct Near {
     plays: Mutex<Vec<(String, String)>>,
     warm: tokio::sync::Semaphore,
     warm_gen: AtomicU64,
+    usual: Usual,
 }
 
 /// Why a song could not be read from the host.
@@ -132,6 +155,7 @@ impl Near {
             plays: Mutex::default(),
             warm: tokio::sync::Semaphore::new(WARMING),
             warm_gen: AtomicU64::new(0),
+            usual: Usual(AtomicU64::new(80_000)),
         })
     }
 
@@ -191,15 +215,43 @@ impl Near {
         songs.1.retain(|k| k != key);
     }
 
+    /// Asks a question that someone waits for. Wi-Fi holds up one in twenty for
+    /// half a second, and seldom the next. So one that is late is asked again
+    /// beside the first, over another connection, and the answer that begins
+    /// first is taken. The others are broken off.
+    async fn soonest(&self, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        let since = Instant::now();
+        let mut asked = futures_util::stream::FuturesUnordered::new();
+        asked.push(question().send());
+        let mut times = 1;
+        loop {
+            tokio::select! {
+                Some(answer) = asked.next() => {
+                    if answer.is_ok() {
+                        self.usual.saw(since.elapsed());
+                    }
+                    if answer.is_ok() || asked.is_empty() {
+                        return answer;
+                    }
+                }
+                () = tokio::time::sleep(self.usual.late()), if times < ASKS => {
+                    times += 1;
+                    asked.push(question().send());
+                }
+            }
+        }
+    }
+
     /// Asks the host for `from..=to` of a track, and says what song it is.
-    async fn ask(&self, track: &str, token: &str, song: Option<&Song>, from: u64, to: Option<u64>) -> Result<(Option<Song>, reqwest::Response), Lost> {
+    async fn ask(&self, track: &str, token: &str, song: Option<&Song>, from: u64, to: Option<u64>, awaited: bool) -> Result<(Option<Song>, reqwest::Response), Lost> {
         let client = CLIENT.as_ref().ok_or(Lost::Gone)?;
         let mut query = vec![("token", token)];
         if let Some(song) = song {
             query.push(("rev", &song.revision));
         }
         let range = format!("bytes={from}-{}", to.map_or(String::new(), |to| to.to_string()));
-        let sent = client.get(format!("{}/audio/{track}", self.base)).query(&query).header("range", range).send();
+        let question = || client.get(format!("{}/audio/{track}", self.base)).query(&query).header("range", &range);
+        let sent = async { if awaited { self.soonest(question).await } else { question().send().await } };
         let response = tokio::time::timeout(ANSWER, sent).await.map_err(|_| Lost::Gone)?.map_err(|_| Lost::Gone)?;
         match response.status() {
             StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => return Err(Lost::Replaced),
@@ -235,15 +287,49 @@ impl Near {
         *checked = Some(Instant::now());
         let (near, song, track, token, key) = (Arc::clone(self), Arc::clone(song), track.to_owned(), token.to_owned(), key.to_owned());
         tauri::async_runtime::spawn(async move {
-            if matches!(near.ask(&track, &token, Some(&song), 0, Some(0)).await, Err(Lost::Replaced)) {
+            if matches!(near.ask(&track, &token, Some(&song), 0, Some(0), false).await, Err(Lost::Replaced)) {
                 song.replaced.store(true, Ordering::Relaxed);
                 near.forget(&key);
             }
         });
     }
 
+    /// Meets a song that someone waits for and nobody warmed. Its end is asked
+    /// for together with its start, so a format whose player needs both waits once.
+    async fn open(&self, key: &str, track: &str, token: &str) -> Result<Arc<Song>, Lost> {
+        let (start, end) = (self.hold(key, track, token, 0, 0, true), self.end(track, token));
+        tokio::pin!(start, end);
+        let mut came = None;
+        let song = loop {
+            tokio::select! {
+                song = &mut start => break song?,
+                got = &mut end, if came.is_none() => came = Some(got),
+            }
+        };
+        if song.piece(0).is_some_and(|head| end_needed(&head) > 0) {
+            let end = match came { Some(end) => end, None => end.await };
+            if let Some((_, from, bytes)) = end.filter(|(revision, ..)| *revision == song.revision) {
+                let first = from.div_ceil(PIECE);
+                if let Some(whole) = usize::try_from(first * PIECE - from).ok().and_then(|before| bytes.get(before..)) {
+                    Pieces { song: Arc::clone(&song), index: first, waiting: Vec::new() }.take(whole);
+                }
+            }
+        }
+        Ok(song)
+    }
+
+    /// The last bytes of a track, where they begin, and which recording they are of.
+    async fn end(&self, track: &str, token: &str) -> Option<(String, u64, Bytes)> {
+        let client = CLIENT.as_ref()?;
+        let question = || client.get(format!("{}/audio/{track}", self.base)).query(&[("token", token)]).header("range", format!("bytes=-{}", 2 * PIECE));
+        let response = tokio::time::timeout(ANSWER, self.soonest(question)).await.ok()?.ok().filter(|response| response.status() == StatusCode::PARTIAL_CONTENT)?;
+        let text = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
+        let from = text("content-range")?.strip_prefix("bytes ")?.split('-').next()?.parse().ok()?;
+        Some((text(REVISION).unwrap_or_default(), from, response.bytes().await.ok()?))
+    }
+
     /// Fetches pieces `first..=last` unless they are held.
-    async fn hold(&self, key: &str, track: &str, token: &str, first: u64, last: u64) -> Result<Arc<Song>, Lost> {
+    async fn hold(&self, key: &str, track: &str, token: &str, first: u64, last: u64, awaited: bool) -> Result<Arc<Song>, Lost> {
         let known = self.known(key);
         if let Some(song) = &known {
             let last = last.min(song.size.saturating_sub(1) / PIECE);
@@ -251,7 +337,7 @@ impl Near {
                 return Ok(Arc::clone(song));
             }
         }
-        let (new, mut response) = self.ask(track, token, known.as_deref(), first * PIECE, Some((last + 1) * PIECE - 1)).await?;
+        let (new, mut response) = self.ask(track, token, known.as_deref(), first * PIECE, Some((last + 1) * PIECE - 1), awaited).await?;
         let song = match (new, known) {
             (Some(new), _) => {
                 let new = Arc::new(new);
@@ -318,7 +404,7 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
     for _ in 0..2 {
         let song = match near.known(&key) {
             Some(song) => song,
-            None => match near.hold(&key, &track, &token, 0, 0).await {
+            None => match near.open(&key, &track, &token).await {
                 Ok(song) => song,
                 Err(Lost::Said(response)) => return *response,
                 Err(_) => return unreachable(),
@@ -347,7 +433,7 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
                 }
                 piece
             }
-            None => match near.hold(&key, &track, &token, from / PIECE, from / PIECE).await {
+            None => match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
                 Ok(song) => match song.piece(from / PIECE) {
                     Some(piece) => piece,
                     None => return unreachable(),
@@ -418,7 +504,7 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
             continue;
         }
         if coming.is_none() || pieces.index > index {
-            match near.ask(&track, &token, Some(&song), index * PIECE, None).await {
+            match near.ask(&track, &token, Some(&song), index * PIECE, None, true).await {
                 Ok((_, response)) => {
                     coming = Some(response);
                     pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };
@@ -470,7 +556,7 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
                 return;
             }
             let key = key(&track, &token);
-            let Ok(song) = near.hold(&key, &track, &token, 0, 0).await else { return };
+            let Ok(song) = near.hold(&key, &track, &token, 0, 0, false).await else { return };
             if near.warm_gen.load(Ordering::Relaxed) != generation {
                 return;
             }
@@ -478,11 +564,11 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
             let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
             // Sound begins after the tag, which holds the cover and can be long.
             if (1..=last).contains(&sound) {
-                let _ = near.hold(&key, &track, &token, sound, sound).await;
+                let _ = near.hold(&key, &track, &token, sound, sound, false).await;
             }
             let end = end_needed(&head);
             if end > 0 {
-                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last).await;
+                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last, false).await;
             }
         });
     }
@@ -789,6 +875,90 @@ mod tests {
         let since = Instant::now();
         while asked.load(Ordering::SeqCst) == played && since.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(50)).await }
         assert!(asked.load(Ordering::SeqCst) > played, "and the song is warmed after it");
+    }
+
+    /// A host that takes as long for its n-th question, and for its range, as `takes` says, and the ranges it was asked for.
+    async fn moody(song: PathBuf, revision: impl Fn(usize) -> &'static str + Send + Sync + 'static, takes: impl Fn(usize, &str) -> Duration + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (log, how) = (Arc::clone(&asked), Arc::new((revision, takes)));
+        let app = Router::new().route("/audio/{track}", get(move |request: Request| {
+            let (song, how) = (song.clone(), Arc::clone(&how));
+            let range = request.headers()["range"].to_str().unwrap()["bytes=".len()..].to_owned();
+            let n = { let mut log = log.lock(); log.push(range.clone()); log.len() - 1 };
+            async move {
+                tokio::time::sleep(how.1(n, &range)).await;
+                let revision = how.0(n);
+                if super::super::server::query_value(request.uri(), "rev").is_some_and(|rev| rev != revision) {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                let mut response = ServeFile::new(song.with_extension(revision)).oneshot(request).await.unwrap().map(Body::new);
+                response.headers_mut().insert(REVISION, HeaderValue::from_str(revision).unwrap());
+                response
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (target, asked)
+    }
+
+    /// A WAV of a million bytes, as recording `revision`.
+    fn wav(dir: &std::path::Path, revision: &str, fill: u8) -> (PathBuf, Vec<u8>) {
+        let bytes: Vec<u8> = b"RIFF".iter().copied().chain((4..1_000_000).map(|_| fill)).collect();
+        std::fs::write(dir.join("a").with_extension(revision), &bytes).unwrap();
+        (dir.join("a"), bytes)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_song_nobody_warmed_has_its_start_and_end_asked_for_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(90)).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        // They go out together, so either may arrive first.
+        assert!(asked.lock()[..2].contains(&"0-65535".into()) && asked.lock()[..2].contains(&"-131072".into()), "{asked:?}");
+        assert_eq!(read(&base, Some("bytes=983040-999999")).await.1, bytes[983_040..]);
+        assert!(!asked.lock().iter().any(|range| range.starts_with("983040")), "the end is here already: {asked:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_another_recording_is_not_put_to_the_start_of_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((song, _), (_, new)) = (wav(dir.path(), "one", 1), wav(dir.path(), "two", 2));
+        // The song is replaced between the first question and the second.
+        let (target, asked) = moody(song, |n| if n == 0 { "one" } else { "two" }, |_, _| Duration::ZERO).await;
+        let base = near(&target).await;
+        let _ = read(&base, Some("bytes=0-1")).await;
+        let (status, end) = read(&base, Some("bytes=983040-999999")).await;
+        assert!(status == StatusCode::PARTIAL_CONTENT && end == new[983_040..], "{status} {asked:?}");
+        assert_eq!(read(&base, None).await.1, new, "all of it is the new one");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_the_network_holds_up_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        // The first two questions get stuck, as on Wi-Fi.
+        let (target, asked) = moody(song, |_| "one", |n, _| Duration::from_millis(if n < 2 { 2_000 } else { 5 })).await;
+        let base = near(&target).await;
+        let since = Instant::now();
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        assert!(since.elapsed() < Duration::from_millis(1_500), "{:?} {asked:?}", since.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_that_is_always_slow_is_not_asked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, _) = wav(dir.path(), "one", 1);
+        let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(250)).await;
+        let near = Near::new(&target);
+        // Until it is known how slow, some are.
+        for _ in 0..15 { let _ = near.ask("7", "t", None, 0, Some(0), true).await; }
+        let before = asked.lock().len();
+        for _ in 0..5 { let _ = near.ask("7", "t", None, 0, Some(0), true).await; }
+        // One may be late on a busy Mac.
+        assert!(asked.lock().len() <= before + 6, "{} for 5", asked.lock().len() - before);
     }
 
     /// Plays of track 7, each with the name the page gives it.
