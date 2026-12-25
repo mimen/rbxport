@@ -201,6 +201,39 @@ impl Held {
     }
 }
 
+/// exFAT takes `Νικος` and `Νικοσ` for one folder, and macOS 26 does so on the
+/// disk only: a file made through one spelling is not there under the other,
+/// so no sync with both ever finished. A new song's folder that differs in
+/// nothing but that sigma has the spelling the stick has, or an earlier song.
+/// Capitals stay as they are, since macOS knows those for one name itself.
+///
+/// `placements` are upstream's, each with whether its name is fixed and
+/// whether it is the one the song has on the stick.
+pub(crate) fn one_sigma(placements: &mut [(crate::Layout, bool, bool)], previous: Option<&Manifest>) {
+    let greek = |audio: &str| audio.contains(['σ', 'ς', 'Σ']);
+    let mut spellings = BTreeMap::<String, String>::new();
+    let mut settle = |audio: &str| {
+        let (folders, file) = audio.rsplit_once('/').unwrap_or(("", audio));
+        let mut path = String::new();
+        for folder in folders.split('/').filter(|folder| !folder.is_empty()) {
+            let here = format!("{path}/{folder}");
+            let key = crate::path_key(&here);
+            let first = spellings.entry(key.replace('ς', "σ")).or_insert_with(|| here.clone());
+            path = if crate::path_key(first) == key { here } else { first.clone() };
+        }
+        format!("{path}/{file}")
+    };
+    for old in previous.into_iter().flat_map(|manifest| &manifest.tracks).filter(|old| greek(&old.audio)) {
+        settle(&old.audio);
+    }
+    for (place, ..) in placements.iter().filter(|(place, fixed, _)| *fixed && greek(&place.audio)) {
+        settle(&place.audio);
+    }
+    for (place, ..) in placements.iter_mut().filter(|(place, fixed, on_stick)| !fixed && !on_stick && greek(&place.audio)) {
+        place.audio = settle(&place.audio);
+    }
+}
+
 /// The songs whose source is another recording than the one on the stick.
 fn replaced(tracks: &[SourceTrack], previous: Option<&Manifest>, unchanged: &BTreeSet<String>) -> BTreeSet<String> {
     let inputs = previous.and_then(|manifest| manifest.generation.as_ref()).map(|generation| &generation.inputs);

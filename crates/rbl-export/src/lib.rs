@@ -972,6 +972,7 @@ fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, 
         }
         (place, false, managed)
     }).collect();
+    fork_order::one_sigma(&mut placements, previous); // fork: upstream fix
     // Give verified existing managed files priority only where the extra
     // upcase comparison finds a collision. Normal layouts need no disk probe.
     let conflicts = upcase_conflicts(
