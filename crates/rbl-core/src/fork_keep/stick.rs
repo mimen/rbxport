@@ -17,6 +17,7 @@
 // `open` and `fcntl` below spell out where arm64 passes a variable argument. Newer Rust checks for the C form.
 #![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
@@ -125,6 +126,8 @@ pub struct Stick {
 }
 
 thread_local! {
+    /// A name as recovery may spell it, and as the stick has it. A Mac finds a file by either.
+    pub static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
     static ON: Cell<bool> = const { Cell::new(false) };
     static STICK: RefCell<Option<Stick>> = const { RefCell::new(None) };
 }
@@ -565,8 +568,12 @@ fn ask<T>(answer: impl FnOnce(&mut Stick) -> T) -> Option<T> {
     answer
 }
 
-fn path<'a>(at: *const c_char) -> &'a Path {
-    Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(at) }.to_bytes()))
+fn path<'a>(at: *const c_char) -> Cow<'a, Path> {
+    let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(at) }.to_bytes()));
+    match SPELLED.try_with(Cell::get) {
+        Ok(Some([other, here])) => Cow::Owned(path.to_string_lossy().replace(other, here).into()),
+        _ => Cow::Borrowed(path),
+    }
 }
 
 fn fail(code: c_int) -> c_int {
@@ -582,7 +589,7 @@ type OnePath = unsafe extern "C" fn(*const c_char) -> c_int;
 
 #[no_mangle]
 unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
-    match ask(|stick| stick.rename(path(from), path(to))) {
+    match ask(|stick| stick.rename(&path(from), &path(to))) {
         Some(done) => ended(done),
         None => unsafe { system!("rename", unsafe extern "C" fn(*const c_char, *const c_char) -> c_int)(from, to) },
     }
@@ -590,18 +597,18 @@ unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
 
 #[no_mangle]
 unsafe extern "C" fn unlink(at: *const c_char) -> c_int {
-    ask(|stick| stick.unlink(path(at))).map_or_else(|| unsafe { system!("unlink", OnePath)(at) }, ended)
+    ask(|stick| stick.unlink(&path(at))).map_or_else(|| unsafe { system!("unlink", OnePath)(at) }, ended)
 }
 
 #[no_mangle]
 unsafe extern "C" fn rmdir(at: *const c_char) -> c_int {
-    ask(|stick| stick.rmdir(path(at))).map_or_else(|| unsafe { system!("rmdir", OnePath)(at) }, ended)
+    ask(|stick| stick.rmdir(&path(at))).map_or_else(|| unsafe { system!("rmdir", OnePath)(at) }, ended)
 }
 
 #[no_mangle]
 unsafe extern "C" fn mkdir(at: *const c_char, mode: u16) -> c_int {
     let make = system!("mkdir", unsafe extern "C" fn(*const c_char, c_int) -> c_int);
-    let done = ask(|stick| stick.mkdir(path(at), |real| {
+    let done = ask(|stick| stick.mkdir(&path(at), |real| {
         let real = CString::new(real.as_os_str().as_bytes()).unwrap();
         if unsafe { make(real.as_ptr(), c_int::from(mode)) } == 0 { Ok(()) } else { Err(unsafe { *__error() }) }
     }));
@@ -610,7 +617,7 @@ unsafe extern "C" fn mkdir(at: *const c_char, mode: u16) -> c_int {
 
 /// `path` as the system finds it: through a doubled folder, or `Err` through a scrap.
 fn found(at: *const c_char) -> Option<Result<CString, c_int>> {
-    ask(|stick| stick.real(path(at)).map(|real| CString::new(real.as_os_str().as_bytes()).unwrap()).ok_or(EINVAL))
+    ask(|stick| stick.real(&path(at)).map(|real| CString::new(real.as_os_str().as_bytes()).unwrap()).ok_or(EINVAL))
 }
 
 /// Runs one call that takes a path first and says -1 (or null) when it fails.
@@ -645,7 +652,7 @@ unsafe extern "C" fn opendir(at: *const c_char) -> *mut c_void {
 #[no_mangle]
 unsafe extern "C" fn open(at: *const c_char, flags: c_int, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, mode: c_int) -> c_int {
     const O_TRUNC: c_int = 0x400;
-    if flags & O_TRUNC != 0 { ask(|stick| stick.emptied(path(at))); }
+    if flags & O_TRUNC != 0 { ask(|stick| stick.emptied(&path(at))); }
     by_path!(at, -1, |real| system!("open", unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int)(real, flags, mode))
 }
 
@@ -662,7 +669,7 @@ fn path_of(file: c_int) -> PathBuf {
     let mut buffer = [0_u8; 1024];
     let asked = unsafe { system!("fcntl", unsafe extern "C" fn(c_int, c_int, ...) -> c_int)(file, F_GETPATH, buffer.as_mut_ptr()) };
     assert_eq!(asked, 0);
-    path(buffer.as_ptr().cast()).to_owned()
+    path(buffer.as_ptr().cast()).into_owned()
 }
 
 #[no_mangle]
