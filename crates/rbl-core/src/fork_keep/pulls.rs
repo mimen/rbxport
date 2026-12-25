@@ -782,3 +782,32 @@ fn try_the_list_of_a_newer_version_changes_nothing() {
     }
     assert_eq!(differ, 0);
 }
+
+/// Try only: where a log goes that has two names, when another program wrote in it, and in its library or not.
+#[test]
+fn try_where_a_log_with_two_names_goes() {
+    let log = Path::new("PIONEER/rekordbox/exportLibrary.db-wal");
+    let twin = Path::new(JOURNAL).join(".previous").join(log);
+    for plan in plans().into_iter().filter(|plan| plan.name.starts_with("a sync")) {
+        let mut ends = BTreeMap::<String, usize>::new();
+        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("times") && (!pull.trail.contains(", then ") || pull.trail.ends_with(", then both libraries rewritten"))) {
+            if ![log, &twin].iter().any(|name| matches!(pull.state.get(*name), Some(Thing::SameFile(other)) if other == log || *other == twin)) { continue; }
+            let mut state = pull.state.clone();
+            for name in [log, &twin] { if let Some(thing @ Thing::File { .. }) = state.get_mut(name) { *thing = Thing::File { bytes: Arc::new(b"their log".to_vec()), time: LATE }; } }
+            for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                let folder = tempfile::tempdir().unwrap();
+                let root = folder.path().canonicalize().unwrap();
+                let mut stick = Stick::lay_out(&root, &state);
+                stick.watch = false;
+                
+                let (done, stick) = on(stick, || { let mut said = Vec::new(); for _ in 0..4 { match recover(&root, &plan, false, &mut false) { Ok(()) => { said.push("done".to_owned()); break; } Err(error) => said.push(error.to_string()) } } said });
+                let left = stick.state();
+                let kept: Vec<String> = left.keys().filter(|path| bytes_at(&left, path).is_some_and(|bytes| bytes == b"their log")).map(|path| path.display().to_string()).collect();
+                let text = |path: &Path| bytes_at(&left, path).map_or("none".into(), |bytes| String::from_utf8_lossy(&bytes).into_owned());
+                let library = if pull.trail.contains(", then ") { "their library" } else { "our library" };
+                *ends.entry(format!("{library}, {} bytes beside it{how}: {done:?}, now {:?} with {:?}, their log at {kept:?}, harm {:?}", bytes_at(&state, log).map_or(0, |bytes| bytes.len()), text(Path::new("PIONEER/rekordbox/exportLibrary.db")), text(log), stick.harm)).or_default() += 1;
+            }
+        }
+        for (end, count) in ends { eprintln!("LOG {}: {count} x {end}", plan.name); }
+    }
+}
