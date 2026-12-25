@@ -1386,7 +1386,7 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
 /// change. A playlist with no library id and no history id is not a session.
 fn held_with_histories(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, Vec<u64>, bool)> {
     let none = || Ok((Vec::new(), Vec::new(), false));
-    let Some(manifest) = rbl_export::Manifest::load(stick) else { return none() };
+    let Some(manifest) = rbl_export::Manifest::load_to_write(stick).map_err(|e| sync_error(&e))? else { return none() }; // fork: upstream fix
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     if db_id == 0 {
         return none();
@@ -1885,7 +1885,7 @@ pub(crate) fn track_export_selection( // fork: remote-usb
     // An unreadable id is an error and no id owns nothing, never 0 matching a
     // legacy manifest's 0 (#774).
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
-    let mut loose = rbl_export::Manifest::load(stick)
+    let mut loose = rbl_export::Manifest::load_to_write(stick).map_err(|e| sync_error(&e))? // fork: upstream fix
         .filter(|_| db_id != 0)
         .and_then(|mut manifest| {
             manifest.verify_legacy_owner(stick, db_id);
@@ -2375,7 +2375,7 @@ impl ExportSelection {
         if delete_unlisted_music {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        let recorded = rbl_export::Manifest::load(destination)
+        let recorded = rbl_export::Manifest::load_to_write(destination).map_err(|e| sync_error(&e))? // fork: upstream fix
             .and_then(|mut manifest| {
                 manifest.verify_legacy_owner(destination, self.sync.db_id);
                 (manifest.db_id == self.sync.db_id).then_some(manifest.loose)
