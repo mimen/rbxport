@@ -258,7 +258,7 @@ fn check(image: &Path, repair: bool) -> (Option<i32>, String) {
 }
 
 /// The FAT32 stick in a sparse image's file, read as it is: nothing attaches it.
-struct Raw { file: std::fs::File, bands: BTreeMap<u64, u64>, band: u64, first: u64, block: u64, table: Vec<u8> }
+struct Raw { file: std::fs::File, bands: BTreeMap<u64, u64>, band: u64, first: u64, block: u64, tables: Vec<u64>, table: Vec<u8> }
 
 impl Raw {
     fn of(image: &Path) -> Self {
@@ -270,14 +270,15 @@ impl Raw {
         let big = |at: usize| u64::from(u32::from_be_bytes(head[at..at + 4].try_into().unwrap()));
         let band = big(8) * 512;
         let bands = (0..1008).filter(|k| big(64 + 4 * k) != 0).map(|k| (big(64 + 4 * k) - 1, 4096 + k as u64 * band)).collect();
-        let mut raw = Self { file, bands, band, first: 0, block: 0, table: Vec::new() };
+        let mut raw = Self { file, bands, band, first: 0, block: 0, tables: Vec::new(), table: Vec::new() };
         let start = u64::from(u32::from_le_bytes(raw.at(454, 4).try_into().unwrap())) * 512;
         let boot = raw.at(start, 64);
         let two = |at: usize| u64::from(u16::from_le_bytes([boot[at], boot[at + 1]]));
         let table = u64::from(u32::from_le_bytes(boot[36..40].try_into().unwrap())) * 512;
         raw.block = u64::from(boot[13]) * 512;
         raw.first = start + two(14) * 512 + u64::from(boot[16]) * table - 2 * raw.block;
-        raw.table = raw.at(start + two(14) * 512, table);
+        raw.tables = (0..u64::from(boot[16])).map(|k| start + two(14) * 512 + k * table).collect();
+        raw.table = raw.at(raw.tables[0], table);
         raw
     }
 
@@ -313,17 +314,32 @@ impl Raw {
         if self.table[at..at + 4] == [0; 4] { "without a place" } else if self.at(self.first + u64::from(place) * self.block, 512)[..2] == *b". " { "whole" } else { "without its list" }
     }
 
-    /// What this moment caught: the folder that waits for its name, if one does, and whether the stage has a folder that is not whole.
-    fn kind(&self) -> String {
+    /// The places of the folders that wait for their names.
+    fn waiting(&self) -> Vec<u32> {
         let root = self.folders(2);
         let within = |of: &[(String, u32)], name: &str| of.iter().find(|(is, _)| is == name).map_or_else(Vec::new, |(_, place)| self.folders(*place));
         let library = [root.clone(), within(&root, "Contents"), within(&root, "PIONEER"), within(&within(&root, "PIONEER"), "USBANLZ")];
+        library.iter().flatten().filter(|(name, _)| name.starts_with(".rbxport-new-")).map(|(_, place)| *place).collect()
+    }
+
+    /// Takes the list of the folder at `place` off `image`, or its place. macOS writes the name, the place and the list
+    /// of a new folder one after another, and a pull is seldom so quick as to fall between two of them.
+    fn unmake(&self, image: &Path, place: u32, list: bool) {
+        use std::os::unix::fs::FileExt as _;
+        let file = std::fs::File::options().write(true).open(image).unwrap();
+        let clear = |from: u64, count: u64| file.write_all_at(&vec![0; usize::try_from(count).unwrap()], self.bands[&(from / self.band)] + from % self.band).unwrap();
+        if list { clear(self.first + u64::from(place) * self.block, self.block) } else { for table in &self.tables { clear(table + 4 * u64::from(place), 4) } }
+    }
+
+    /// What this moment caught: the folder that waits for its name, if one does, and whether the stage has a folder that is not whole.
+    fn kind(&self) -> String {
+        let root = self.folders(2);
         let (mut staged, mut left) = (Vec::new(), root.iter().filter(|(name, _)| name.starts_with(".rbxport-staging-")).map(|(_, place)| *place).collect::<Vec<_>>());
         while let Some(place) = left.pop() {
             staged.push(place);
             if self.made(place) == "whole" { left.extend(self.folders(place).into_iter().map(|(_, place)| place)); }
         }
-        let waits: Vec<String> = library.iter().flatten().filter(|(name, _)| name.starts_with(".rbxport-new-")).map(|(_, place)| format!("one waits, {}{}", self.made(*place), if staged.contains(place) { ", and is in the stage too" } else { "" })).collect();
+        let waits: Vec<String> = self.waiting().iter().map(|place| format!("one waits, {}{}", self.made(*place), if staged.contains(place) { ", and is in the stage too" } else { "" })).collect();
         let half: BTreeSet<&str> = staged.iter().map(|place| self.made(*place)).filter(|made| *made != "whole").collect();
         format!("{}{}", if waits.is_empty() { "none waits".to_owned() } else { waits.join(" and ") }, half.iter().map(|made| format!(", one in the stage is {made}")).collect::<String>())
     }
@@ -334,7 +350,8 @@ impl Raw {
 /// set, the next sync goes through, and a Mac that repairs it before or after that loses no song.
 ///
 /// The moments are sorted by what each caught, as [`Raw`] reads it. `FOLDER_PULLS` sets how many of each kind are read
-/// (12). Then all are read that caught a folder which is not whole: those are few.
+/// (12). Then all are read that caught a folder which is not whole. Those are few, one in a thousand or none, so as many
+/// more are made from moments that caught it whole.
 #[test]
 fn a_stick_pulled_while_new_folders_are_made_still_plays() {
     let asked: Option<usize> = std::env::var("FOLDER_PULLS").ok().and_then(|n| n.parse().ok());
@@ -381,6 +398,16 @@ fn a_stick_pulled_while_new_folders_are_made_still_plays() {
     let count = moments.len();
     let mut kinds = BTreeMap::<String, Vec<PathBuf>>::new();
     for moment in moments { kinds.entry(Raw::of(&moment).kind()).or_default().push(moment); }
+    let whole = spread(kinds.get("one waits, whole").map_or(&[][..], Vec::as_slice), asked.unwrap_or(12));
+    for (k, moment) in whole.iter().enumerate() {
+        for (list, part) in [(true, "without its list"), (false, "without a place")] {
+            let (raw, made) = (Raw::of(moment), dir.path().join(format!("made{k}-{list}.sparseimage")));
+            std::fs::copy(moment, &made).unwrap();
+            raw.unmake(&made, raw.waiting()[0], list);
+            assert_eq!(Raw::of(&made).kind(), format!("one waits, {part}"));
+            kinds.entry(format!("one waits, {part}, made here")).or_default().push(made);
+        }
+    }
     let mut chosen = Vec::new();
     for (kind, moments) in &kinds {
         let these = spread(moments, if asked.is_some() && kind.contains("without") { moments.len() } else { asked.unwrap_or(12) });
