@@ -781,11 +781,12 @@ fn part_folders(root: &Path, journal: &Path, inside: &Path, staged_files: &Stage
         }
         // By both names: a repair can take either of them away before the parting is finished.
         list(&published, &mut names)?;
-        mark_rollback(journal)?;
+        // Before the mark, which says that all is known. The note has it too.
         if note_kept(root, journal, &names, |path, name| staged_files.theirs(path, name, last) != Some(false))? {
             let_go(root, journal, &staged, &folder)?;
             continue;
         }
+        mark_rollback(journal)?;
         list(&staged, &mut names)?;
         names.extend([published, staged]);
         part_all(root, journal, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
@@ -961,6 +962,7 @@ pub(crate) fn with_digests(stage: &Path, record: &[u8], sizes: &BTreeMap<PathBuf
 /// it. By time alone they then look like another program's.
 pub(crate) struct Digests {
     libraries: BTreeMap<PathBuf, String>,
+    staged: Staged,
     /// When the publication last did something.
     last: SystemTime,
 }
@@ -973,12 +975,16 @@ impl Digests {
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         let libraries = entries.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["digest"].as_str()?.to_owned()))).collect();
         let seen = std::fs::read_dir(journal)?.flatten().find_map(|entry| entry.file_name().to_str()?.strip_prefix(SEEN)?.parse().ok());
-        Ok(Self { libraries, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)) })
+        Ok(Self { libraries, staged: Staged::of(journal)?, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)) })
     }
 
-    /// Keeps that time for the settling to come: by then recovery may have changed the journal itself.
+    /// Keeps that time before recovery changes anything, for its own steps look like the publication's.
     pub(crate) fn note(&self, journal: &Path) -> std::io::Result<()> {
-        note(journal, &format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()))
+        match note(journal, &format!("{SEEN}{}", self.last.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs())) {
+            // It does without on a stick that has no room even for this.
+            Err(error) if error.kind() == ErrorKind::StorageFull => Ok(()),
+            other => other,
+        }
     }
 
     /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
@@ -996,13 +1002,15 @@ impl Digests {
     /// Whether the file at `path`, though its time is late, is this
     /// publication's own, or one that finishing it leaves as it is. A library
     /// is known by what it reads as, which would take too long for all the
-    /// others: those are another program's when they are later than macOS makes them.
+    /// others: those are another program's when they are not as long as they
+    /// were, or later than macOS makes them.
     fn ours(&self, root: &Path, journal: &Path, path: &Path, present: bool) -> std::io::Result<bool> {
         if !present || journal.join(path).try_exists()? { return Ok(false); }
         if is_catalog_or_record(path) {
             return Ok(self.libraries.get(path).is_some_and(|known| digest(&root.join(path)).is_ok_and(|now| now == *known)));
         }
-        Ok(root.join(path).metadata()?.modified()? <= self.last + RESTLESS)
+        let target = root.join(path);
+        Ok(!self.staged.theirs(path, &target, self.last).unwrap_or(target.metadata()?.modified()? > self.last + RESTLESS))
     }
 }
 
@@ -2015,6 +2023,44 @@ mod tests {
         assert_eq!([LIBRARY, RECORD, CUES, GONE].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"new record".to_vec()), Some(b"new cues".to_vec()), Some(b"old song".to_vec())]);
     }
 
+    fn written_ago(path: &Path, seconds: u64) {
+        std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds)).unwrap();
+    }
+
+    /// All that is on the stick was written an hour earlier.
+    fn an_hour_ago(root: &Path) {
+        let mut names = Vec::new();
+        super::list(root, &mut names).unwrap();
+        for name in names {
+            let time = name.metadata().unwrap().modified().unwrap();
+            std::fs::File::open(name).unwrap().set_modified(time - std::time::Duration::from_secs(3600)).unwrap();
+        }
+    }
+
+    /// What recovery does to the journal must not make a file look older than the publication's last step.
+    #[test]
+    fn cues_another_program_wrote_over_stay_when_recovery_was_there_before() {
+        let root = pulled(4, |_, _| {});
+        let journal = root.path().join(".journal");
+        an_hour_ago(root.path());
+        // Recovery is pulled when it has written down the time.
+        super::Digests::of(&journal).unwrap().note(&journal).unwrap();
+        // As long as ours.
+        put(root.path(), CUES, b"new cuez");
+        written_ago(&root.path().join(CUES), 600);
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!([CUES, LIBRARY].map(|path| read(root.path(), path)), [&b"new cuez"[..], b"new library"].map(|bytes| Some(bytes.to_vec())));
+        // Recovery writes the time down itself. This one waits to be verified, with the journal still there.
+        let root = pulled(4, |_, _| {});
+        an_hour_ago(root.path());
+        Publication::recover(root.path(), ".journal").unwrap();
+        put(root.path(), CUES, b"new cuez");
+        written_ago(&root.path().join(CUES), 600);
+        assert!(crate::durable::is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+    }
+
     #[test]
     fn cues_another_program_changed_since_stay_though_recovery_changed_the_journal_first() {
         // The new song was also pulled halfway, so the way is back, and recovery begins with an old parting.
@@ -2022,16 +2068,10 @@ mod tests {
             std::fs::remove_file(root.join(SONG)).unwrap();
             put(journal, ".parting-1", b"[]");
         });
-        let time = |path: &str, seconds: u64| {
-            let file = std::fs::File::open(root.path().join(path)).unwrap();
-            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds)).unwrap();
-        };
-        put(root.path(), CUES, b"theirs");
         // The sync was an hour ago, and theirs ten minutes.
-        for path in [".journal/publication.json", ".journal/.previous/PIONEER/USBANLZ/P1", ".journal/.previous/PIONEER/USBANLZ", ".journal/.previous/PIONEER/Artwork/00001", ".journal/.previous/PIONEER/Artwork", ".journal/.previous/PIONEER/rekordbox", ".journal/.previous/PIONEER/rbxport", ".journal/.previous/PIONEER", ".journal/.previous/Contents/a", ".journal/.previous/Contents", ".journal/.previous", ".journal/.sealed/PIONEER/rbxport", ".journal/.sealed/PIONEER", ".journal/.sealed", ".journal/Contents/a", ".journal/Contents", ".journal/PIONEER/USBANLZ/P1", ".journal/PIONEER/USBANLZ", ".journal/PIONEER/Artwork/00001", ".journal/PIONEER/Artwork", ".journal/PIONEER/rekordbox", ".journal/PIONEER/rbxport", ".journal/PIONEER", ".journal"] {
-            if root.path().join(path).exists() { time(path, 3600); }
-        }
-        time(CUES, 600);
+        an_hour_ago(root.path());
+        put(root.path(), CUES, b"theirs");
+        written_ago(&root.path().join(CUES), 600);
         let error = Publication::recover(root.path(), ".journal").unwrap_err();
         assert!(crate::durable::is_device_changed(&error), "{error}");
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();

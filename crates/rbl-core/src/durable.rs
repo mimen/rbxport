@@ -1464,6 +1464,7 @@ impl Publication {
             // fork: pulled sticks
             let digests = fork_keep::Digests::of(journal)?;
             fork_keep::refuse_changed_songs(root, journal, &moves, "Relocated audio is ambiguous")?;
+            digests.note(journal)?;
             fork_keep::begin(root, journal, files(&entries), &moves)?;
             fork_keep::settle_record(root, journal, files(&entries))?;
             check_external_changes(root, journal, &entries, &digests)?;
@@ -1847,7 +1848,6 @@ fn check_external_changes(
             None
         };
         if !expected.is_some_and(|path| same_file_contents(&target, path).unwrap_or(false)) {
-            digests.note(journal)?; // fork: pulled sticks
             return Err(std::io::Error::other(DeviceChanged { path: entry.path.clone() }));
         }
     }
