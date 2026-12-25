@@ -121,4 +121,22 @@ mod tests {
         assert!(settled(&log, retire), "the journal is needed until the record is in place");
         assert!(settled(&log, find(&|did| *did == Did::Delete)), "the previous files are needed until the journal is none");
     }
+
+    #[test]
+    fn a_rollback_puts_no_file_in_place_that_may_not_be_whole() {
+        let root = tempfile::tempdir().unwrap();
+        for (path, before, _) in FILES { if before { put(root.path(), path, &format!("old {path}")); } }
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for (path, _, after) in FILES { if after { put(publication.stage(), path, &format!("new {path}")); } }
+        publication.commit_retained(&FILES.map(|(path, ..)| PathBuf::from(path))).unwrap();
+        LOG.set(Some(Vec::new()));
+        publication.rollback().unwrap();
+        let log = LOG.take().unwrap();
+        for (path, ..) in FILES.into_iter().filter(|(_, before, after)| *before && *after) {
+            let at = log.iter().position(|did| *did == Did::Rename(root.path().join(path))).unwrap();
+            assert!(settled(&log, at), "{path} goes back ahead of a barrier: {:?}", &log[..=at]);
+        }
+        let retire = log.iter().position(|did| *did == Did::Retire).unwrap();
+        assert!(log[..retire].iter().rposition(|did| *did == Did::Barrier) > log[..retire].iter().rposition(|did| matches!(did, Did::Rename(_))), "the journal is needed until all is back");
+    }
 }

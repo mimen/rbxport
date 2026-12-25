@@ -84,6 +84,11 @@ fn fill(to: &Path, from: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Has all of a file on the stick for certain, not only handed to the drive.
+fn settle_file(path: &Path) -> std::io::Result<()> {
+    flush(&std::fs::File::options().write(true).open(path)?)
+}
+
 fn no_room(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge)
 }
@@ -373,7 +378,6 @@ fn separate(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std:
         let mut file = std::fs::File::create(out)?;
         file.write_all(&bytes)?;
         file.set_modified(time)?;
-        flush(&file)?;
         Ok(true)
     }).map(drop)
 }
@@ -392,6 +396,8 @@ fn settle_outgoing(root: &Path, journal: &Path, path: &Path) -> std::io::Result<
 fn put_with(root: &Path, journal: &Path, path: &Path, fill: impl FnOnce(&Path) -> std::io::Result<bool>) -> std::io::Result<bool> {
     let (out, target) = (aside(journal, OUTGOING, path)?, root.join(path));
     if !fill(&out)? { return Ok(false); }
+    // The drive may keep the rename first, and the file would then have its name without its bytes.
+    settle_file(&out)?;
     if let Some(folder) = path.parent() { make_folders(root, journal, folder)?; }
     rename(&out, &target).map_err(at("put back", path))?;
     left(Some(journal))?;
@@ -404,7 +410,6 @@ pub(crate) fn put(root: &Path, journal: &Path, path: &Path, bytes: &[u8]) -> std
     put_with(root, journal, path, |out| {
         let mut file = std::fs::File::create(out)?;
         file.write_all(bytes)?;
-        flush(&file)?;
         Ok(true)
     }).map(drop)
 }
