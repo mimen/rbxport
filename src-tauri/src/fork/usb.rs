@@ -670,7 +670,8 @@ fn write_from_host<R: Runtime>(
             _ => break written,
         }
     };
-    fetch::prune();
+    // On its own time: the stick is done, and Cancel wants an answer.
+    std::thread::spawn(fetch::prune);
     result
 }
 

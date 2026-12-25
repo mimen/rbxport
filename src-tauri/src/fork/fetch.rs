@@ -409,11 +409,11 @@ fn make_room(local: &Path, need: u64) -> bool {
     if missing() == 0 {
         return true;
     }
-    // All held throughout, so none is asked for or taken up meanwhile.
+    let mut unused = copies(&cache());
+    // All held from here on, so none is asked for or taken up meanwhile.
     let (held, taken, files) = (HELD.0.lock(), TAKEN.lock(), FILES.lock());
     let device = std::fs::metadata(disk).map_or(0, |meta| meta.dev());
     let coming: HashSet<PathBuf> = files.iter().map(|(local, file)| partial(local, file)).collect();
-    let mut unused = copies(&cache());
     unused.retain(|copy| copy.device == device && copy.size > 0 && !held.contains_key(&fold(&copy.path)) && !coming.contains(&copy.path));
     for copy in unused {
         if missing() == 0 {
@@ -785,15 +785,21 @@ pub fn exporting<T>(session: &Arc<Session>, ahead: Vec<PathBuf>, export: impl Fn
 /// Takes the least recently used copies out of the cache until it fits, unless
 /// another stick's sync is using it: the last one to end does it.
 pub fn prune() {
-    // Held throughout, so none begins meanwhile.
+    prune_within(CACHE_LIMIT);
+}
+
+fn prune_within(limit: u64) {
+    // Reading the folders takes longest, and keeps nobody waiting.
+    let copies = copies(&cache());
+    // Held from here on, so none begins meanwhile.
     let held = HELD.0.lock();
     if held.is_empty() {
-        prune_to(&cache(), CACHE_LIMIT);
+        prune_to(copies, limit);
     }
 }
 
-fn prune_to(cache: &Path, limit: u64) {
-    let copies = copies(cache);
+/// `copies` with the least recently used first.
+fn prune_to(copies: Vec<Copy>, limit: u64) {
     let mut total: u64 = copies.iter().map(|copy| copy.size).sum();
     for copy in copies {
         if total <= limit {
@@ -1095,6 +1101,24 @@ mod tests {
     }
 
     #[test]
+    fn tidying_the_cache_takes_nothing_from_a_sync_that_begins_meanwhile() {
+        let host = fake(|head, socket, _| if head.starts_with("HEAD") { respond(socket, "200 OK", 10, b"") } else { respond(socket, "206 Partial Content", 10, &[1; 10]) });
+        let ours = cache().join(format!("tidy-{}.ts.net", uuid::Uuid::new_v4()));
+        let (local, _) = song(&ours, 10);
+        let over = Arc::new(AtomicBool::new(false));
+        // As after one sync, again and again, and as if nothing may be kept.
+        let tidying = std::thread::spawn({ let over = Arc::clone(&over); move || while !over.load(Ordering::Relaxed) { prune_within(0) } });
+        for _ in 0..20 {
+            get(&session(&host.base), &local, true).unwrap();
+            assert_eq!(std::fs::read(&local).unwrap(), [1; 10]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        over.store(true, Ordering::Relaxed);
+        tidying.join().unwrap();
+        let _ = std::fs::remove_dir_all(ours);
+    }
+
+    #[test]
     fn a_library_still_loading_is_asked_again() {
         let host = fake(|_, socket, n| if n < 2 {
             let body = br#"{"kind":"notFound","message":"The library has not finished loading yet."}"#;
@@ -1126,7 +1150,7 @@ mod tests {
             std::fs::write(dir.path().join(name), vec![1; 100_000]).unwrap();
             std::thread::sleep(Duration::from_millis(1100));
         }
-        prune_to(dir.path(), 250_000);
+        prune_to(copies(dir.path()), 250_000);
         let left: HashSet<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left.len(), 2);
         assert!(!left.contains(std::ffi::OsStr::new("old")), "{left:?}");
