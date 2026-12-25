@@ -1473,6 +1473,9 @@ impl Publication {
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
         let arrivals = fork_keep::Arrivals::new(entries.iter().filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))));
+        // EXPERIMENT: the library right before a record that has an older one is flushed with the older one's way out.
+        let before_record: Option<PathBuf> = entries.windows(2).find(|pair| fork_fast::is_manifest(&pair[1].path) && pair[1].had_target == Some(true) && pair[1].present
+            && pair[0].present && fork_fast::is_catalog_or_record(&pair[0].path)).map(|pair| pair[0].path.clone());
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
@@ -1556,8 +1559,10 @@ impl Publication {
                                 create_dir_all(parent)?;
                             }
                             rename(&target, &previous).map_err(at("set aside the previous", &target))?;
+                            if !(before_record.is_some() && fork_fast::is_manifest(&entry.path)) {
                             fork_fast::left(previous.parent())?; // fork: pulled sticks. It arrived before its old name is off for certain.
                             sync_dir(target.parent().unwrap_or(root))?;
+                            }
                         }
                     }
                     if batchable {
@@ -1585,9 +1590,15 @@ impl Publication {
                         if let Some(parent) = entry.path.parent() {
                             fork_keep::make_folders(root, journal, parent).map_err(at("create the folder", parent))?;
                         }
+                        if let Some(library) = before_record.as_ref().filter(|_| fork_fast::is_manifest(&entry.path)) {
+                            for folder in [journal.join(library), root.join(library), previous.clone()] { fork_fast::left(folder.parent())?; }
+                            sync_dir(target.parent().unwrap_or(root))?;
+                        }
                         rename(&image, &target).map_err(at("publish", &target))?;
+                        if before_record.as_ref() != Some(&entry.path) {
                         fork_fast::left(image.parent())?; // fork: pulled sticks
                         sync_dir(target.parent().unwrap_or(root))?;
+                        }
                     }
                 } else if !target.try_exists()?
                     || (entry.had_target == Some(true) && !previous.try_exists()? && !notes.lost(&entry.path))
