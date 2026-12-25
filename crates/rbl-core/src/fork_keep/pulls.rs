@@ -317,6 +317,8 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
             None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
+    // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
+    if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
     found.wrong.append(&mut stick.harm);
     if !synced.lock().unwrap().insert(mark(&left)) { return found; }
@@ -395,14 +397,17 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     assert_eq!(stick.harm, Vec::<String>::new());
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
+        let mut both = Some(state.clone());
         for library in LIBRARIES.map(PathBuf::from) {
-            let Some(Thing::File { bytes, .. }) = state.get(&library) else { continue };
-            if state.values().any(|thing| *thing == Thing::SameFile(library.clone())) { continue; }
+            let (Some(Thing::File { bytes, .. }), false) = (state.get(&library), state.values().any(|thing| *thing == Thing::SameFile(library.clone()))) else { both = None; continue };
+            let theirs = Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time: LATE };
+            if let Some(both) = &mut both { both.insert(library.clone(), theirs.clone()); }
             let mut state = state.clone();
-            let bytes = Arc::new([b"their ", &bytes[..]].concat());
-            state.insert(library.clone(), Thing::File { bytes, time: LATE });
+            state.insert(library.clone(), theirs);
             pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()) });
         }
+        // rekordbox writes both as soon as it sees the stick.
+        if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten") }); }
         // The FAT32 driver of macOS 15 gives files a later time for some seconds after a sync.
         let mut later = state.clone();
         for (path, thing) in &mut later {

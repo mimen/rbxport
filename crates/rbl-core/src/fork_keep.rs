@@ -852,6 +852,17 @@ impl Step<'_> {
     }
 }
 
+/// The files that came before one which another program changed once it was published. That one
+/// is no step any more, but still says that all before it is on the stick, as a flush does.
+fn before_theirs(journal: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
+    let theirs = Notes::of(journal)?.theirs;
+    if theirs.is_empty() { return Ok(BTreeSet::new()); }
+    let record: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
+    let files: Vec<(PathBuf, bool)> = record.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["present"] == true))).collect();
+    let published = |(path, present): &(PathBuf, bool)| *present && theirs.contains(path) && is_catalog_or_record(path) && !journal.join(path).exists();
+    Ok(files.iter().rposition(published).map(|at| files[..at].iter().map(|(path, _)| path.clone()).collect()).unwrap_or_default())
+}
+
 /// Whether a stick was pulled halfway through putting a file in place. A
 /// rename changes two folders, and a stick can keep the change to one.
 /// Upstream marked such a journal, and refused every later sync of that stick.
@@ -862,6 +873,8 @@ impl Step<'_> {
 /// says that everything before the flush is on the stick. Without that rule a
 /// file published with the bytes it had before looks halfway for good.
 pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
+    let before = before_theirs(journal)?;
+    let steps: Vec<&Step<'_>> = steps.iter().filter(|step| !before.contains(step.path)).collect();
     for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
         if step.replaced(journal)? && twins(&journal.join(step.path), &root.join(step.path))? {
             return Ok(true);
@@ -1196,6 +1209,20 @@ mod tests {
         let root = renamed((b"song", false), (b"song", true));
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!([GONE, RENAMED, LIBRARY, CUES].map(|path| read(root.path(), path)), [Some(b"song".to_vec()), None, Some(b"old".to_vec()), Some(b"old".to_vec())]);
+    }
+
+    #[test]
+    fn songs_stay_when_another_program_changed_the_library_that_lists_them() {
+        // The new library was in place when the stick was pulled, and rekordbox changed it since. A cover was
+        // published with the bytes it had, which alone would look like half a rename.
+        let root = pulled(4, |_, _| {});
+        put(root.path(), LIBRARY, b"theirs");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(root.path().join(LIBRARY)).unwrap().set_modified(later).unwrap();
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!([LIBRARY, SONG, CUES, RECORD].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"song".to_vec()), Some(b"new cues".to_vec()), Some(b"new record".to_vec())]);
     }
 
     #[test]
