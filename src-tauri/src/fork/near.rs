@@ -33,7 +33,7 @@ const SONGS: usize = 200;
 const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Pieces of one song kept in memory when this Mac's disk takes no more, enough for any one chunk from the host.
 const UNWRITTEN: usize = 32;
-/// Songs warmed from one screen view.
+/// Songs on one screen, and the most that are warmed for it.
 const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
 /// Before a question that failed is asked again, and before a player hears that it is refused.
@@ -132,7 +132,8 @@ pub struct Near {
     /// The name the page gave each play (`remoteAudioUrl`), and the revision it began with.
     plays: Mutex<Vec<(String, String)>>,
     warm: tokio::sync::Semaphore,
-    warm_gen: AtomicU64,
+    /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
+    shown: Mutex<Vec<String>>,
     usual: Usual,
 }
 
@@ -156,7 +157,7 @@ impl Near {
             songs: Songs::default(),
             plays: Mutex::default(),
             warm: tokio::sync::Semaphore::new(WARMING),
-            warm_gen: AtomicU64::new(0),
+            shown: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
         })
     }
@@ -567,10 +568,18 @@ struct Warm {
     token: String,
 }
 
-/// The page shows these tracks. Replaces the request before it.
+/// The page shows these tracks too. One screen can come in several requests, so a song that waits for its turn is only
+/// dropped once `WARM_LIMIT` others were shown after it.
 async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusCode {
-    let generation = near.warm_gen.fetch_add(1, Ordering::Relaxed) + 1;
-    for track in asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
+    let tracks: Vec<String> = asked.tracks.into_iter().take(WARM_LIMIT).filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).collect();
+    {
+        let mut shown = near.shown.lock();
+        shown.retain(|track| !tracks.contains(track));
+        shown.extend(tracks.iter().cloned());
+        let past = shown.len().saturating_sub(WARM_LIMIT);
+        shown.drain(..past);
+    }
+    for track in tracks {
         let (near, token) = (Arc::clone(&near), asked.token.clone());
         tauri::async_runtime::spawn(async move {
             // A stick that is being filled needs the line more.
@@ -578,14 +587,10 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             let Ok(_turn) = near.warm.acquire().await else { return };
-            if near.warm_gen.load(Ordering::Relaxed) != generation {
-                return;
-            }
+            if !near.shown.lock().contains(&track) { return }
             let key = key(&track, &token);
             let Ok(song) = near.hold(&key, &track, &token, 0, 0, false).await else { return };
-            if near.warm_gen.load(Ordering::Relaxed) != generation {
-                return;
-            }
+            if !near.shown.lock().contains(&track) { return }
             let Some(head) = song.piece(0) else { return };
             let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
             // Sound begins after the tag, which holds the cover and can be long.
@@ -849,6 +854,40 @@ mod tests {
     async fn warmed(base: &str) {
         let warmed = reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(r#"{"tracks":["7"],"token":"t"}"#).send().await.unwrap();
         assert_eq!(warmed.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// The page reports the rows on screen as they appear, so one screen can come in several requests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn songs_still_on_screen_are_warmed_and_those_scrolled_past_are_not() {
+        let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen = Arc::clone(&asked);
+        let app = Router::new().route("/audio/{track}", get(move |Path(track): Path<u32>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().push(track);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 0-9/10"), (REVISION, "one")], vec![0_u8; 10])
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let show = |tracks: std::ops::Range<u32>| {
+            let body = serde_json::json!({ "tracks": tracks.map(|track| track.to_string()).collect::<Vec<_>>(), "token": "t" }).to_string();
+            reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(body).send()
+        };
+        let warmed = |tracks: std::ops::Range<u32>| tracks.filter(|track| asked.lock().contains(track)).count();
+
+        show(0..15).await.unwrap();
+        show(15..20).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(warmed(0..20), 20, "one screen in two requests");
+
+        show(100..132).await.unwrap();
+        show(200..232).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(warmed(200..232), 32, "the screen it stopped at");
+        assert!(warmed(100..132) <= 2 * WARMING, "{} songs scrolled past", warmed(100..132));
     }
 
     /// WebKit starts a WAV, AIFF or MP4 only once it has seen the end of the file.
