@@ -310,6 +310,12 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     }
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
+    // SQLite replays the log it finds beside a database, whoever wrote either.
+    if bytes_at(&left, Path::new(LIBRARIES[0])).is_some_and(|bytes| bytes.starts_with(b"their ")) {
+        for log in ["-wal", "-shm"].map(|end| PathBuf::from(format!("{}{end}", LIBRARIES[0]))) {
+            if bytes_at(&left, &log).is_some_and(|bytes| bytes_at(&pull.state, &log) != Some(bytes)) { found.wrong.push(format!("{} is back beside another program's database", log.display())); }
+        }
+    }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
     found.wrong.append(&mut stick.harm);
     if !synced.lock().unwrap().insert(mark(&left)) { return found; }
