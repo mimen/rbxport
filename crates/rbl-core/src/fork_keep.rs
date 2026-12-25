@@ -562,7 +562,9 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
         settle_outgoing(root, journal, step.path)?;
         // The previous file was lost on its way out. The new one is still here, so the way forward does not miss it.
         if !back && step.present && step.had_target == Some(true) && readable(&image)? && !target.try_exists()? && !readable(&previous(journal, step.path)?)? { note_lost(journal, step.path)?; }
-        if back && step.present && step.replaced(journal)? && twins(&target, &image)? { part(root, journal, [&target, &image])?; }
+        // Where the previous one is gone it can only be named then, and the place of the new one must not go with the journal.
+        // Only a Mac shows for certain that the two are one.
+        if back && step.present && (step.replaced(journal)? && twins(&target, &image)? || cfg!(target_os = "macos") && doubled(&target, &image)?) { part(root, journal, [&target, &image])?; }
         // What is removed is only moved, and what is replaced was copied.
         if !(if step.present { doubled(&target, &kept)? } else { twins(&target, &kept)? }) {
             let old = previous(journal, step.path)?;
@@ -960,16 +962,26 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     let (old, target) = (previous(journal, path)?, root.join(path));
     if !readable(&old)? {
         if had_target == Some(false) && notes.stays(path, true) { return Ok(true); }
-        let arrived = present && !readable(&journal.join(path))? && target.try_exists()?;
+        // A sealed record is in place for certain, though a pull can keep its image in the journal as well.
+        let arrived = present && target.try_exists()? && (!readable(&journal.join(path))? || is_sealed(root, journal, path)?);
         if arrived && had_target == Some(false) && !journal.join(".rejected").join(path).try_exists()? {
             remove(&target)?;
             sync_dir(target.parent().unwrap_or(root))?;
         }
-        // Whether that cover is the previous one can't be told: see `is_cover`.
-        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)? && !(arrived && is_cover(path)));
+        if arrived && had_target == Some(true) && !is_back(root, journal, path)? {
+            let new = is_new(root, journal, path)?;
+            // Beside the old set the new library would be a mix, which every later sync refuses. The next one writes it again.
+            if new == Some(true) && is_catalog_or_record(path) {
+                remove(&target)?;
+                sync_dir(target.parent().unwrap_or(root))?;
+            }
+            // Cues or a song that nothing tells are named as well. The next sync compares them with the library's.
+            if new != Some(false) { return Ok(false); }
+        }
+        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)?);
     }
-    // The new file never left the journal, so the previous one still has its name.
-    if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? { return Ok(true); }
+    // The new file never left the journal, so the previous one still has its name, unless a pull kept only the new name.
+    if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? && same_file_contents(&target, &old)? { return Ok(true); }
     if present || is_spare(journal, path)? {
         // The library is never without the file, and the journal keeps it until all of the previous set is back.
         if put_copy(root, journal, &old, path)? { return Ok(true); }
@@ -983,6 +995,31 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     // Songs are long, and a sync can remove hundreds: they only get their names back.
     rename_back(root, journal, &old, path)?;
     Ok(true)
+}
+
+/// Whether a rollback of an older version has put the previous file back at `path`. That one took the new file off first.
+fn is_back(root: &Path, journal: &Path, path: &Path) -> std::io::Result<bool> {
+    let new = journal.join(".rejected").join(path);
+    Ok(readable(&new)? && !same_file_contents(&root.join(path), &new)?)
+}
+
+/// Whether the file at `path` is the one that was staged, not the one it replaces. `None` when that can't be told: a journal
+/// of an older version says nothing of either. Of cues or a song ours says no more than how long they are.
+fn is_new(root: &Path, journal: &Path, path: &Path) -> std::io::Result<Option<bool>> {
+    if is_sealed(root, journal, path)? { return Ok(Some(true)); }
+    let (target, digests) = (root.join(path), Digests::of(journal)?);
+    if is_catalog_or_record(path) {
+        let Some(known) = digests.libraries.get(path) else { return Ok(None) };
+        return Ok(Some(digest(&target)? == *known));
+    }
+    let Some(size) = digests.staged.0.get(&unspelled(path)).copied().flatten() else { return Ok(None) };
+    Ok(Some(target.metadata()?.len() == size))
+}
+
+/// Whether the record is in its place as the sync sealed it, after every other step.
+fn is_sealed(root: &Path, journal: &Path, path: &Path) -> std::io::Result<bool> {
+    let sealed = journal.join(".sealed").join(path);
+    Ok(is_manifest(path) && readable(&sealed)? && readable(&root.join(path))? && same_file_contents(&root.join(path), &sealed)?)
 }
 
 /// Whether the set can go back though an older version gave up on it. That version left the name of a new file which the
@@ -1829,6 +1866,87 @@ mod tests {
         }
     }
 
+    /// A drive that ignores a flush can lose the copy of the previous file and keep the new one. Our journals say which one is
+    /// in place. When a song was gone as well, the new library stayed beside the old set, and nothing said so.
+    #[test]
+    fn a_new_file_whose_previous_one_is_lost_is_named_and_no_library_stays_in_the_old_set() {
+        #[derive(Clone, Copy, Debug)]
+        enum How { Switched, Sealed, Twice }
+        for path in [CUES, LIBRARY, RECORD] { for how in [How::Switched, How::Sealed, How::Twice] {
+            if matches!(how, How::Sealed) && path != RECORD || matches!(how, How::Twice) && !cfg!(target_os = "macos") { continue; }
+            let root = pulled(6, |root, journal| {
+                std::fs::remove_file(journal.join(".previous").join(path)).unwrap();
+                match how {
+                    How::Switched => {}
+                    How::Sealed => for at in [root, &journal.join(".sealed")] { put(at, path, b"new record, sealed"); },
+                    How::Twice => {
+                        std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                        std::fs::hard_link(root.join(path), journal.join(path)).unwrap();
+                    }
+                }
+                std::fs::remove_file(root.join(SONG)).unwrap();
+                std::fs::write(journal.join(".rollback"), b"1").unwrap();
+            });
+            let case = format!("{path}, {how:?}");
+            let said = Publication::recover(root.path(), ".journal").unwrap_err();
+            assert_eq!(back_without(&said).unwrap(), [PathBuf::from(path)], "{case}: {said}");
+            for (other, want) in [(SONG, None), (CUES, Some(&b"old cues"[..])), (LIBRARY, Some(b"old library")), (RECORD, Some(b"old record")), (GONE, Some(b"old song"))] {
+                if other != path { assert_eq!(read(root.path(), other).as_deref(), want, "{case}: {other}"); }
+            }
+            if path != CUES || matches!(how, How::Twice) { assert_eq!(read(root.path(), path), None, "{case}"); }
+            assert!(!root.path().join(".journal").exists(), "{case}");
+            Publication::recover(root.path(), ".journal").unwrap();
+        } }
+    }
+
+    /// Of the cues in place nothing says whether they are the old ones, so they are named, and the next sync looks at them.
+    #[test]
+    fn cues_that_an_older_journal_lost_are_named_when_the_set_goes_back() {
+        for there in [&b"new cues"[..], b"old cues"] {
+            let root = pulled(6, |root, journal| {
+                as_before(journal);
+                std::fs::remove_file(journal.join(".previous").join(CUES)).unwrap();
+                put(root, CUES, there);
+                std::fs::write(journal.join(".rollback"), b"1").unwrap();
+            });
+            let said = Publication::recover(root.path(), ".journal").unwrap_err();
+            assert_eq!(back_without(&said).unwrap(), [PathBuf::from(CUES)], "{said}");
+            for (path, want) in [(SONG, None), (CUES, Some(there)), (LIBRARY, Some(b"old library")), (RECORD, Some(b"old record")), (GONE, Some(b"old song"))] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+            }
+            Publication::recover(root.path(), ".journal").unwrap();
+        }
+    }
+
+    /// The first sync of a stick goes back to nothing at all.
+    #[test]
+    fn a_sealed_record_with_its_image_still_in_the_journal_goes_when_there_was_none() {
+        let root = tempfile::tempdir().unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for path in [SONG, RECORD] { put(publication.stage(), path, b"new"); }
+        publication.commit_retained(&[SONG, RECORD].map(PathBuf::from)).unwrap();
+        drop(publication);
+        let journal = root.path().join(".journal");
+        put(&journal, RECORD, b"new");
+        for at in [root.path(), &journal.join(".sealed")] { put(at, RECORD, b"new, sealed"); }
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!([SONG, RECORD].map(|path| read(root.path(), path)), [None, None]);
+    }
+
+    /// A pull can keep the new name of a file and not that the old one is gone from the journal. By that name the previous file
+    /// looked like the one in place, and the sealed record stayed among the old set.
+    #[test]
+    fn a_record_that_is_in_place_and_still_in_the_journal_goes_back_too() {
+        let root = pulled(6, |root, journal| {
+            for (at, bytes) in [(journal, &b"new record"[..]), (&journal.join(".sealed"), b"new record, sealed"), (root, b"new record, sealed")] { put(at, RECORD, bytes); }
+            std::fs::write(journal.join(".rollback"), b"1").unwrap();
+        });
+        Publication::recover(root.path(), ".journal").unwrap();
+        for (path, want) in [(SONG, None), (CUES, Some(&b"old cues"[..])), (LIBRARY, Some(b"old library")), (RECORD, Some(b"old record")), (GONE, Some(b"old song"))] {
+            assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+        }
+    }
+
     #[test]
     fn half_a_rename_brings_the_old_set_back_and_the_stick_syncs_again() {
         let no = |path: &'static str| move |root: &Path, _: &Path| std::fs::remove_file(root.join(path)).unwrap();
@@ -1870,8 +1988,9 @@ mod tests {
     fn a_file_not_replaced_yet_is_never_taken_for_a_doubled_one() {
         // Its new image has the very bytes and time of the file it is about to replace.
         let root = pulled(1, |root, journal| {
-            std::fs::remove_file(journal.join(CUES)).unwrap();
-            std::fs::hard_link(root.join(CUES), journal.join(CUES)).unwrap();
+            std::fs::write(journal.join(CUES), b"old cues").unwrap();
+            let time = root.join(CUES).metadata().unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(journal.join(CUES)).unwrap().set_modified(time).unwrap();
         });
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"old cues"[..]));
@@ -2112,8 +2231,8 @@ mod tests {
         let root = pulled(6, |_, journal| tear(journal));
         let error = Publication::rollback_pending(root.path(), ".journal").unwrap_err();
         assert!(error.to_string().starts_with(&format!("The previous library is back, without {LIBRARY}.")), "{error}");
-        // The new library stays, whole, with the old cues and songs, and the person is told by the error above.
-        assert_eq!([LIBRARY, CUES, GONE, SONG].map(|path| read(root.path(), path)), [Some(b"new library".to_vec()), Some(b"old cues".to_vec()), Some(b"old song".to_vec()), None]);
+        // The new library goes as well: every later sync would take it for a change made on the stick. The next one writes it.
+        assert_eq!([LIBRARY, CUES, GONE, SONG].map(|path| read(root.path(), path)), [None, Some(b"old cues".to_vec()), Some(b"old song".to_vec()), None]);
         assert!(!root.path().join(".journal").exists(), "nothing is left to stop the next sync");
         // Nor does it stop a publication that goes on.
         let root = pulled(6, |_, journal| tear(journal));
@@ -2486,6 +2605,25 @@ mod tests {
         for path in [SONG, CUES, SAME, LIBRARY] { std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(soon).unwrap(); }
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    /// A rollback of an older version takes the new file off first, to `.rejected`, and then gives the previous one its name. From
+    /// there on it is the one in place, though the journal has no copy of it any more.
+    #[test]
+    fn what_a_rollback_of_an_older_version_put_back_already_is_not_named_as_lost() {
+        for older in [true, false] { for path in [LIBRARY, RECORD, CUES] {
+            let root = pulled(6, |root, journal| {
+                if older { as_before(journal); }
+                put(journal, ".rollback", b"1");
+                std::fs::create_dir_all(journal.join(".rejected").join(path).parent().unwrap()).unwrap();
+                std::fs::rename(root.join(path), journal.join(".rejected").join(path)).unwrap();
+                std::fs::rename(journal.join(".previous").join(path), root.join(path)).unwrap();
+            });
+            Publication::recover(root.path(), ".journal").unwrap();
+            for (path, want) in [(SONG, None), (CUES, Some(&b"old cues"[..])), (LIBRARY, Some(b"old library")), (RECORD, Some(b"old record")), (GONE, Some(b"old song"))] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "{path}, older: {older}");
+            }
+        } }
     }
 
     #[test]
