@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir, Publication};
@@ -984,14 +985,34 @@ fn told(length: usize, hash: u64) -> String {
     format!("{length}:{hash:016x}")
 }
 
+/// The digests of files in the stage, each taken from the bytes that were to be written.
+///
+/// Read back from the stick, a file that went wrong on its way there would
+/// give the digest of the wrong bytes, and recovery would take it for ours.
+#[derive(Default)]
+pub(crate) struct Written(Mutex<BTreeMap<PathBuf, String>>);
+
+impl Publication {
+    /// Writes a file to the stage, to be published as `path`. Like all that is
+    /// staged, the commit flushes it.
+    pub fn stage_record(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let staged = self.stage().join(path);
+        if let Some(folder) = staged.parent() { std::fs::create_dir_all(folder)?; }
+        std::fs::write(&staged, bytes)?;
+        self.written.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_owned(), told(bytes.len(), hashed(NO_BYTES, bytes)));
+        Ok(())
+    }
+}
+
 /// Adds to the publication record what each staged library reads as, how long each staged file is ([`Staged`]), and
 /// which files have no bytes: see [`drop_emptied`].
-pub(crate) fn with_digests(stage: &Path, record: &[u8], sizes: &BTreeMap<PathBuf, u64>) -> std::io::Result<Vec<u8>> {
+pub(crate) fn with_digests(stage: &Path, record: &[u8], sizes: &BTreeMap<PathBuf, u64>, written: &Written) -> std::io::Result<Vec<u8>> {
+    let written = written.0.lock().unwrap_or_else(PoisonError::into_inner);
     let mut entries: Vec<serde_json::Value> = serde_json::from_slice(record)?;
     for entry in &mut entries {
         let Some(path) = entry["path"].as_str().map(PathBuf::from) else { continue };
         if is_catalog_or_record(&path) && stage.join(&path).is_file() {
-            entry["digest"] = digest(&stage.join(&path))?.into();
+            entry["digest"] = written.get(&path).map_or_else(|| digest(&stage.join(&path)), |known| Ok(known.clone()))?.into();
         }
         let Some(size) = sizes.get(&path) else { continue };
         if *size == 0 { entry["empty"] = true.into(); }
@@ -2248,5 +2269,28 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         assert_eq!(std::fs::metadata(root.path().join("Contents/Né/Album")).unwrap().ino(), folder.ino(), "the staged folder itself");
         assert_eq!(read(root.path(), "Contents/Old/one.mp3").as_deref(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn a_record_that_went_wrong_in_the_stage_is_not_taken_for_ours() {
+        for wrong in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            for path in [LIBRARY, RECORD] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            put(publication.stage(), LIBRARY, b"new library");
+            publication.stage_record(Path::new(RECORD), b"new record").unwrap();
+            let names = format!(r#"[{{"path":"{LIBRARY}"}},{{"path":"{RECORD}"}}]"#);
+            let noted = |written: &super::Written| super::with_digests(publication.stage(), names.as_bytes(), &std::collections::BTreeMap::new(), written).unwrap();
+            assert_eq!(noted(&publication.written), noted(&super::Written::default()), "the journal says what it said before");
+            if wrong { put(publication.stage(), RECORD, b"nEw record"); }
+            publication.commit_retained(&[LIBRARY, RECORD].map(PathBuf::from)).unwrap();
+            drop(publication);
+            // As macOS 15 leaves it. By its time alone it is another program's.
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+            std::fs::File::options().write(true).open(root.path().join(RECORD)).unwrap().set_modified(later).unwrap();
+            let recovered = Publication::recover(root.path(), ".journal");
+            assert_eq!(recovered.as_ref().is_err_and(crate::durable::is_device_changed), wrong, "{recovered:?}");
+            assert_eq!(recovered.is_ok(), !wrong);
+        }
     }
 }

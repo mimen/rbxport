@@ -2984,12 +2984,9 @@ fn export_cancellable_inner(
     let structure = incremental::manifest_structure(&manifest)?;
     if let Some(g) = &mut manifest.generation { g.structure = structure; }
     // fork: fast-write. Staged directly; Publication::commit flushes the stage.
-    (|| -> std::io::Result<()> {
-        let path = publication.stage().join(root_name).join("rbxport/manifest.json");
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-        std::fs::write(&path, serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)?)
-    })()
-    .map_err(context("Could not write the rbxport manifest".to_owned()))?;
+    serde_json::to_vec_pretty(&*fork_sources::published(&manifest)).map_err(std::io::Error::other)
+        .and_then(|bytes| publication.stage_record(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes))
+        .map_err(context("Could not write the rbxport manifest".to_owned()))?;
     let named: Vec<&str> = named.iter().map(String::as_str).collect();
     let mut files = staged_files(publication.stage(), &named)?;
     files.extend(moved_audio.iter().cloned()); // fork: pulled sticks
