@@ -1,0 +1,95 @@
+//! A Greek artist in more than one spelling. exFAT takes `Νικος` and `Νικοσ`
+//! for one folder. macOS 26 does so on the disk and not in its memory, where a
+//! file made through one spelling is not there under the other.
+#![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr)]
+
+mod fork_common;
+
+use fork_common::{analysis, audio, recording};
+use rbl_export::{ExportOptions, ExportReport, Manifest, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
+use std::path::Path;
+
+/// One song each, with an album of its own.
+fn songs(library: &Path, artists: &[&str]) -> Vec<SourceTrack> {
+    artists.iter().zip(1_u32..).map(|(artist, id)| {
+        let folder = library.join(id.to_string());
+        let source_path = folder.join("same.wav");
+        if !source_path.exists() {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(&source_path, audio(false, id, 1500 + id as usize)).unwrap();
+            for (ext, bytes) in analysis(id) { std::fs::write(folder.join(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
+        }
+        SourceTrack {
+            id: u64::from(id), source_path, title: format!("Song {id}"), artist: (*artist).into(), album: format!("Album {id}"),
+            analysis_source: Some(folder.join("ANLZ0000.DAT")), sample_rate: 44_100, duration_sec: 1, ..Default::default()
+        }
+    }).collect()
+}
+
+fn sync(stick: &Path, tracks: &[SourceTrack]) -> Result<ExportReport, String> {
+    let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() };
+    let source = SyncSource { db_id: 123, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
+    let options = ExportOptions { sync: Some(&source), ..Default::default() };
+    let mut stage = "";
+    rbl_export::export_with_options(stick, tracks, &[list], &[], &options, &mut |p| stage = p.stage).map_err(|e| format!("{e}, while {stage}"))
+}
+
+/// Each song's folder, once its file is seen to play the song.
+fn folders(stick: &Path) -> Vec<String> {
+    Manifest::load(stick).unwrap().tracks.iter().map(|song| {
+        assert_eq!(recording(&std::fs::read(stick.join(song.audio.trim_start_matches('/'))).unwrap()), Ok(song.library_id as u32), "{}", song.audio);
+        song.audio.split('/').nth(2).unwrap().to_owned()
+    }).collect()
+}
+
+const BEFORE: [&str; 4] = ["Νικος", "ΝΙΚΟΣ", "Νικοσ", "Ann"];
+const AFTER: [&str; 4] = ["Νικοσ", "Νικος", "ΝΙΚΟΣ", "ANN"];
+
+/// Only what macOS keeps apart is brought together: capitals stay as they are.
+#[test]
+fn a_folder_exfat_takes_for_another_has_its_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let stick = dir.path().join("stick");
+    std::fs::create_dir_all(&stick).unwrap();
+    sync(&stick, &songs(dir.path(), &BEFORE)).unwrap();
+    assert_eq!(folders(&stick), ["Νικος", "ΝΙΚΟΣ", "Νικος", "Ann"]);
+    // A new artist takes the spelling the stick has, whichever comes first in the library.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    sync(&other, &songs(dir.path(), &["Ann", "Νικοσ"])).unwrap();
+    sync(&other, &songs(dir.path(), &["Νικος", "Νικοσ"])).unwrap();
+    assert_eq!(folders(&other), ["Νικοσ", "Νικοσ"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_artist_in_three_spellings_syncs_to_an_exfat_stick() {
+    struct Mounted<'a>(&'a Path);
+    impl Drop for Mounted<'_> {
+        fn drop(&mut self) {
+            hdiutil(&["detach", "-quiet", "-force", self.0.to_str().unwrap()]);
+        }
+    }
+    fn hdiutil(args: &[&str]) -> bool {
+        std::process::Command::new("hdiutil").args(args).status().unwrap().success()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (image, at) = (dir.path().join("stick.sparseimage"), dir.path().join("stick"));
+    std::fs::create_dir_all(&at).unwrap();
+    if !hdiutil(&["create", "-quiet", "-size", "200m", "-type", "SPARSE", "-fs", "ExFAT", "-volname", "RBXT", "-layout", "MBRSPUD", image.to_str().unwrap()]) {
+        eprintln!("skipped: no exFAT image can be made here");
+        return;
+    }
+    let plug_in = || {
+        assert!(hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]));
+        Mounted(&at)
+    };
+    let stick = plug_in();
+    sync(&at, &songs(dir.path(), &BEFORE)).unwrap();
+    sync(&at, &songs(dir.path(), &AFTER)).unwrap();
+    drop(stick);
+    // Plugged in again, macOS has forgotten what it knew and reads what is there.
+    let _stick = plug_in();
+    folders(&at);
+    assert!(sync(&at, &songs(dir.path(), &AFTER)).unwrap().up_to_date);
+}
