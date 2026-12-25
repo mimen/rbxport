@@ -11,19 +11,26 @@ use std::path::Path;
 
 /// One song each, with an album of its own.
 fn songs(library: &Path, artists: &[&str]) -> Vec<SourceTrack> {
-    artists.iter().zip(1_u32..).map(|(artist, id)| {
-        let folder = library.join(id.to_string());
-        let source_path = folder.join("same.wav");
-        if !source_path.exists() {
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(&source_path, audio(false, id, 1500 + id as usize)).unwrap();
-            for (ext, bytes) in analysis(id) { std::fs::write(folder.join(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
-        }
-        SourceTrack {
-            id: u64::from(id), source_path, title: format!("Song {id}"), artist: (*artist).into(), album: format!("Album {id}"),
-            analysis_source: Some(folder.join("ANLZ0000.DAT")), sample_rate: 44_100, duration_sec: 1, ..Default::default()
-        }
-    }).collect()
+    artists.iter().zip(1..).map(|(artist, id)| song(library, id, artist, &format!("Album {id}"))).collect()
+}
+
+/// One song each, all in albums of one name, so their files have one name too.
+fn namesakes(library: &Path, artists: &[&str]) -> Vec<SourceTrack> {
+    artists.iter().zip(1..).map(|(artist, id)| song(library, id, artist, "Album")).collect()
+}
+
+fn song(library: &Path, id: u32, artist: &str, album: &str) -> SourceTrack {
+    let folder = library.join(id.to_string());
+    let source_path = folder.join("same.wav");
+    if !source_path.exists() {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&source_path, audio(false, id, 1500 + id as usize)).unwrap();
+        for (ext, bytes) in analysis(id) { std::fs::write(folder.join(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
+    }
+    SourceTrack {
+        id: u64::from(id), source_path, title: format!("Song {id}"), artist: artist.into(), album: album.into(),
+        analysis_source: Some(folder.join("ANLZ0000.DAT")), sample_rate: 44_100, duration_sec: 1, ..Default::default()
+    }
 }
 
 fn sync(stick: &Path, tracks: &[SourceTrack]) -> Result<ExportReport, String> {
@@ -61,9 +68,33 @@ fn a_folder_exfat_takes_for_another_has_its_spelling() {
     assert_eq!(folders(&other), ["Νικοσ", "Νικοσ"]);
 }
 
+/// One file for both would leave a song playing the other.
+#[test]
+fn songs_with_one_file_name_in_two_spellings_both_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let stick = dir.path().join("stick");
+    std::fs::create_dir_all(&stick).unwrap();
+    sync(&stick, &namesakes(dir.path(), &["Νικος", "Νικοσ"])).unwrap();
+    assert_eq!(folders(&stick), ["Νικος", "Νικος"]);
+    let names: Vec<_> = Manifest::load(&stick).unwrap().tracks.into_iter().map(|song| song.audio.rsplit_once('/').unwrap().1.to_owned()).collect();
+    assert_eq!(names[0], "same.wav");
+    assert!(names[1].starts_with("same-") && names[1].ends_with(".wav"), "{names:?}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn an_artist_in_three_spellings_syncs_to_an_exfat_stick() {
+    syncs_to_exfat(songs);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn songs_with_one_file_name_in_three_spellings_sync_to_an_exfat_stick() {
+    syncs_to_exfat(namesakes);
+}
+
+#[cfg(target_os = "macos")]
+fn syncs_to_exfat(songs: fn(&Path, &[&str]) -> Vec<SourceTrack>) {
     struct Mounted<'a>(&'a Path);
     impl Drop for Mounted<'_> {
         fn drop(&mut self) {
@@ -85,11 +116,19 @@ fn an_artist_in_three_spellings_syncs_to_an_exfat_stick() {
         Mounted(&at)
     };
     let stick = plug_in();
+    // What a sync that stopped at this left behind. macOS may refuse to make the second here.
+    let left = at.join(".rbxport-staging-left/Contents");
+    for folder in ["Νικος/Album 1", "Νικοσ/Album 2"] {
+        let folder = left.join(folder);
+        let _ = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join("same.wav"), "left"));
+    }
+    assert!(left.exists());
     sync(&at, &songs(dir.path(), &BEFORE)).unwrap();
     sync(&at, &songs(dir.path(), &AFTER)).unwrap();
     drop(stick);
     // Plugged in again, macOS has forgotten what it knew and reads what is there.
     let _stick = plug_in();
     folders(&at);
-    assert!(sync(&at, &songs(dir.path(), &AFTER)).unwrap().up_to_date);
+    assert!(sync(&at, &songs(dir.path(), &AFTER)).unwrap().up_to_date);    let staging: Vec<_> = std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name.starts_with(".rbxport-staging")).collect();
+    assert!(staging.is_empty(), "{staging:?}");
 }
