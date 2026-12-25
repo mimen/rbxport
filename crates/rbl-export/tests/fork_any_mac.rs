@@ -11,15 +11,29 @@ mod fork_common;
 use fork_common::{times, tree, Client, World};
 use std::path::Path;
 
-/// What the record says of the library, without this stick's times and ids.
-fn record(stick: &Path) -> serde_json::Value {
+/// What the record says of the library, without this stick's times and ids. `away` are the songs whose file is.
+fn record(stick: &Path, away: &[String]) -> serde_json::Value {
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(rbl_export::Manifest::path(stick)).unwrap()).unwrap();
     let mut tracks = record["tracks"].clone();
     for track in tracks.as_array_mut().unwrap() {
         track.as_object_mut().unwrap().remove("copy_stamp");
     }
     let generation = &record["generation"];
-    serde_json::json!({ "tracks": tracks, "playlists": record["playlists"], "request": generation["request"], "inputs": generation["inputs"], "recipes": generation["analysis_recipes"], "covers": generation["artwork_recipes"], "warnings": generation["warnings"] })
+    let mut recipes = generation["analysis_recipes"].clone();
+    let mut covers = generation["artwork_recipes"].clone();
+    // Only songs whose file is away are left out, and nothing else may be. Such
+    // a song is carried as the stick has it, so its recipe and its cover's are
+    // made from the stick's own copies: their paths, their times and their
+    // numbers on that disk. No two sticks have the same ones, whichever Mac
+    // synced. The files themselves are still compared, and what it costs is in
+    // `a_song_that_was_away_is_written_again_only_for_what_is_new`.
+    away.iter().for_each(|song| { recipes.as_object_mut().unwrap().remove(song); });
+    for track in tracks.as_array().unwrap().iter().filter(|track| away.contains(&format!("#{}", track["library_id"]))) {
+        // `/PIONEER/Artwork/00001/a7.jpg` is `PIONEER/Artwork/7`.
+        let number: String = track["artwork"].as_str().unwrap_or_default().rsplit('/').next().unwrap().chars().filter(char::is_ascii_digit).collect();
+        covers.as_object_mut().unwrap().remove(&format!("PIONEER/Artwork/{number}"));
+    }
+    serde_json::json!({ "tracks": tracks, "playlists": record["playlists"], "request": generation["request"], "inputs": generation["inputs"], "recipes": recipes, "covers": covers, "warnings": generation["warnings"] })
 }
 
 fn one_life(seed: u64) -> Result<(), String> {
@@ -59,7 +73,8 @@ fn one_life(seed: u64) -> Result<(), String> {
             let differ: Vec<_> = here.keys().chain(there.keys()).filter(|path| here.get(*path) != there.get(*path)).collect();
             return Err(told(&world, format!("not what the library's Mac would write: {differ:?}")));
         }
-        let (mine, theirs) = (record(&stick), record(&twin));
+        let away: Vec<_> = world.songs.iter().filter(|song| song.away).map(|song| format!("#{}", song.id)).collect();
+        let (mine, theirs) = (record(&stick, &away), record(&twin, &away));
         for part in ["tracks", "playlists", "request", "inputs", "recipes", "covers", "warnings"] {
             if mine[part] != theirs[part] {
                 return Err(told(&world, format!("the record's {part} differ: {:#} and {:#}", mine[part], theirs[part])));
@@ -131,6 +146,8 @@ struct Pair {
     client: Client,
     cache: rbl_export::cache::PreparationCache,
     song: rbl_export::SourceTrack,
+    /// The library's own Mac syncs, not the client.
+    at_home: bool,
 }
 
 impl Pair {
@@ -147,7 +164,7 @@ impl Pair {
             id: 1, source_path: folder.join("a.aiff"), title: "Song 1".into(), artist: "Ann".into(), sample_rate: 96_000, duration_sec: 1,
             analysis_source: Some(folder.join("ANLZ0000.DAT")), artwork: Some(folder.join("artwork.jpg")), ..Default::default()
         };
-        let pair = Self { cache: rbl_export::cache::PreparationCache::new(home.join("cache")), dir, client, song };
+        let pair = Self { cache: rbl_export::cache::PreparationCache::new(home.join("cache")), dir, client, song, at_home: false };
         pair.put_song(1);
         pair.put_analysis(11);
         pair.put_cover("sunrise");
@@ -178,7 +195,7 @@ impl Pair {
         let source = rbl_export::SyncSource { db_id: 123, tree: vec![rbl_export::SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 };
         let options = rbl_export::ExportOptions { sync: Some(&source), compatibility, cache: Some(&self.cache), verify_all, ..Default::default() };
         let list = rbl_export::SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() };
-        let tracks = self.client.tracks(std::slice::from_ref(&self.song));
+        let tracks = if self.at_home { vec![self.song.clone()] } else { self.client.tracks(std::slice::from_ref(&self.song)) };
         let report = rbl_export::export_with_options(&self.stick(), &tracks, &[list], &[], &options, &mut |_| {}).unwrap();
         rbl_export::fork_sources::clear();
         report
@@ -234,5 +251,36 @@ fn a_full_check_of_an_empty_stick_fetches_a_song_it_has_to_convert() {
         let report = pair.sync(WAV, true);
         assert!(report.failed.is_empty() && report.skipped.is_empty(), "probes {probes}: {report:?}");
         assert_eq!(pair.holds(), (1, Some(11), "sunrise artwork_s.jpg".into()), "probes {probes}");
+    }
+}
+
+/// What a carried song's own recipe costs: the next sync reads its small
+/// analysis files and its cover again. It writes only what the library has new.
+#[test]
+fn a_song_that_was_away_is_written_again_only_for_what_is_new() {
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (at_home, compatibility) in [(true, None), (false, None), (true, WAV), (false, WAV)] {
+        let mut pair = Pair::new(true);
+        pair.at_home = at_home;
+        let told = |what: &str| format!("{what}. By the library's Mac: {at_home}, {compatibility:?}");
+        let (here, away) = (pair.song.source_path.clone(), pair.song.source_path.with_file_name("away"));
+        let sync = || { let report = pair.sync(compatibility, false); (report.up_to_date, report.kept_existing, report.analysis_files, report.artwork_files, report.bytes_copied) };
+        let first = (1, Some(11), "sunrise artwork_s.jpg".to_owned());
+        sync();
+        std::fs::rename(&here, &away).unwrap();
+        assert_eq!((sync(), pair.holds()), ((false, 1, 0, 0, 0), first.clone()), "{}", told("gone"));
+        assert_eq!((sync(), pair.holds()), ((true, 1, 0, 0, 0), first.clone()), "{}", told("still gone"));
+        std::fs::rename(&away, &here).unwrap();
+        assert_eq!((sync(), pair.holds()), ((false, 0, 0, 0, 0), first.clone()), "{}", told("back as it was"));
+        assert!(sync().0, "{}", told("nothing is left to do"));
+
+        std::fs::rename(&here, &away).unwrap();
+        sync();
+        pair.put_analysis(12);
+        pair.put_cover("sunset");
+        sync();
+        std::fs::rename(&away, &here).unwrap();
+        assert_eq!((sync(), pair.holds()), ((false, 0, 2, 4, 0), (1, Some(12), "sunset artwork_s.jpg".to_owned())), "{}", told("back with new cues and another cover"));
+        assert!(sync().0, "{}", told("nothing is left to do after that"));
     }
 }
