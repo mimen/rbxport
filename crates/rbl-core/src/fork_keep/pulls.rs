@@ -972,9 +972,16 @@ fn pulled_again_but(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool, kn
                 for (state, how) in mounted(&state).into_iter().chain(theirs).chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);
+                    let known_after = state.clone();
                     let without = known(&plan, &before, &state);
                     let (all, rest) = follow(&Pull::again(state, trail.clone(), &at, &first.said), &plan, false, false, &synced).wrong.into_iter().partition::<Vec<_>, _>(|why| without.is_some_and(|folder| only_lacks(folder, why)));
                     limits += usize::from(!all.is_empty());
+                    if !rest.is_empty() && plan.spelled.is_some() {
+                        let at = Path::new("Contents/N");
+                        let names: Vec<String> = before.iter().filter_map(|(path, thing)| if let Thing::SameFolder(real) = thing { Some(format!("{} = {}", path.display(), real.display())) } else { None }).collect();
+                        let near = |state: &State| state.keys().filter(|path| path.iter().any(|name| name == "N" || name == "n")).map(|path| path.display().to_string()).collect::<Vec<_>>();
+                        eprintln!("LIMIT {trail}: known {without:?}, after has it {}\n  doubled {names:?}\n  before {:?}\n  after {:?}\n  why {:?}", known_after.contains_key(at), near(&before), near(&known_after), rest);
+                    }
                     for why in rest { wrong.entry(why).or_default().push(trail.clone()); }
                 }
             }
@@ -1230,4 +1237,10 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     }
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
+}
+
+#[test]
+fn try_the_known_limit() {
+    let limits = pulled_again_but(|plan| plan.spelled.is_some(), |pull| pull.trail.ends_with(", then songs added") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_))), repair_took_it);
+    eprintln!("LIMITS {limits}");
 }
