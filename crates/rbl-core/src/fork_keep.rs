@@ -151,6 +151,8 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 /// The previous library is back on the stick, but for files that a pull had
 /// taken off it. The stick is sound again: a sync writes what it needs of them.
+///
+/// Where only covers are named, the new library can be there too: see [`is_cover`].
 #[derive(Debug)]
 pub struct BackWithout {
     pub lost: Vec<PathBuf>,
@@ -159,6 +161,7 @@ pub struct BackWithout {
 impl std::fmt::Display for BackWithout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let lost: Vec<_> = self.lost.iter().map(|path| path.display().to_string()).collect();
+        if self.lost.iter().all(|path| is_cover(path)) { return write!(f, "An interrupted sync may have left an older cover, or none, at {}. Sync again to write it", lost.join(", ")); }
         write!(f, "The previous library is back, without {}. Sync again to write what is missing", lost.join(", "))
     }
 }
@@ -345,6 +348,11 @@ impl Notes {
     /// Where the previous file of `path` is, or would be.
     pub(crate) fn previous(&self, journal: &Path, path: &Path) -> std::io::Result<PathBuf> {
         if self.has(&format!("{WHOLE}{}", named_after(path))) { aside(journal, SPARE, path) } else { Ok(journal.join(".previous").join(path)) }
+    }
+
+    /// Whether recovery is settling what another program changed.
+    pub(crate) fn settling(&self) -> bool {
+        self.names.iter().any(|name| name.to_string_lossy().starts_with(THEIRS))
     }
 
     pub(crate) fn lost(&self, path: &Path) -> bool {
@@ -953,7 +961,8 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
             remove(&target)?;
             sync_dir(target.parent().unwrap_or(root))?;
         }
-        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)?);
+        // Whether that cover is the previous one can't be told: see `is_cover`.
+        return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)? && !(arrived && is_cover(path)));
     }
     // The new file never left the journal, so the previous one still has its name.
     if present && !is_spare(journal, path)? && readable(&journal.join(path))? && target.try_exists()? { return Ok(true); }
@@ -978,6 +987,24 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
 pub(crate) fn old_one_is_here(root: &Path, journal: &Path, note: &Path) -> std::io::Result<bool> {
     let path = PathBuf::from(String::from_utf8_lossy(&std::fs::read(note)?).into_owned());
     Ok(!journal.join(".rejected").try_exists()? && (!root.join(&path).try_exists()? || readable(&previous(journal, &path)?)?))
+}
+
+/// Whether `path` is a cover. A sync that follows recovery compares each with the library's and writes those that differ,
+/// so recovery can go on without one, and need not know whether the file in its place is the old one or the new one.
+/// Of a song, its cues or a library it has to know: the stick would play the wrong one.
+pub(crate) fn is_cover(path: &Path) -> bool {
+    let mut names = path.iter();
+    names.next().is_some_and(|root| root == "PIONEER" || root == ".PIONEER") && names.next().is_some_and(|folder| folder == "Artwork")
+}
+
+/// Whether the set can go on though an older version gave up on it, as `note` says. It did for a cover too, when a pull
+/// had lost the new one's image and the previous one. Then the note goes.
+pub(crate) fn gave_up_on_a_cover(journal: &Path, note: &Path) -> std::io::Result<bool> {
+    let path = PathBuf::from(String::from_utf8_lossy(&std::fs::read(note)?).into_owned());
+    if !is_cover(&path) || journal.join(".rejected").try_exists()? || previous(journal, &path)?.try_exists()? { return Ok(false); }
+    remove(note)?;
+    sync_dir(journal)?;
+    Ok(true)
 }
 
 /// Notes that the old libraries are back, when the step a rollback undid at `path` was the first of theirs. From here on
@@ -1128,6 +1155,9 @@ impl Digests {
             // The new one can have its name and still be in the journal, when a pull kept half of that rename.
             if let (true, Some(kept)) = (waits, &kept) { return Ok(!same_file_contents(&target, kept)? && !same_file_contents(&target, &image)?); }
             // It is in place, and recovery would put the previous one over it, or take it away.
+            // An older journal has no lengths. With its image and the previous one gone, only a late time still says that the
+            // one in place is not the previous one, and that version went by it.
+            if late && present && !waits && !free && kept.is_none() && self.staged.0.get(&unspelled(path)).is_some_and(Option::is_none) { return Ok(true); }
             if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(!self.cut(path, &target)? && kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
         }
         Ok(late && !self.ours(root, journal, path, present)?)
@@ -1704,6 +1734,78 @@ mod tests {
             });
             Publication::rollback_pending(root.path(), ".journal").unwrap();
             assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"old library".to_vec()), Some(b"old cues".to_vec()), None], "more: {more}");
+        }
+    }
+
+    /// The journal as an older version wrote it, which says nothing of the files it replaces.
+    fn as_before(journal: &Path) {
+        let record = journal.join("publication.json");
+        let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        for entry in &mut entries { entry.retain(|field, _| ["path", "present", "had_target", "exact"].contains(&field.as_str())); }
+        let time = record.metadata().unwrap().modified().unwrap();
+        std::fs::write(&record, serde_json::to_vec(&entries).unwrap()).unwrap();
+        std::fs::File::options().write(true).open(&record).unwrap().set_modified(time).unwrap();
+    }
+
+    /// The cover in its place may be the old one or the new one, or there is none. Nobody has to know: the next sync writes it.
+    #[test]
+    fn a_cover_that_an_older_journal_lost_is_named_and_the_rest_goes_on() {
+        for done in 3..=6 { for there in [Some(&b"older cover"[..]), Some(b"cover"), None] { for tried in [false, true] {
+            let root = pulled(done, |root, journal| {
+                as_before(journal);
+                std::fs::remove_file(journal.join(".previous").join(SAME)).unwrap();
+                let time = root.join(SAME).metadata().unwrap().modified().unwrap();
+                std::fs::remove_file(root.join(SAME)).unwrap();
+                if let Some(bytes) = there { put(root, SAME, bytes); std::fs::File::options().write(true).open(root.join(SAME)).unwrap().set_modified(time).unwrap(); }
+                if tried { std::fs::write(journal.join(".incomplete"), SAME).unwrap(); }
+            });
+            let case = format!("after {done}, {there:?} in its place, tried by the older version: {tried}");
+            let said = Publication::recover(root.path(), ".journal").and_then(|()| Publication::finalize_pending(root.path(), ".journal")).unwrap_err();
+            assert_eq!(back_without(&said).unwrap(), [PathBuf::from(SAME)], "{case}: {said}");
+            assert!(said.to_string().contains("older cover, or none, at PIONEER/Artwork/"), "{said}");
+            let new = read(root.path(), LIBRARY).as_deref() == Some(b"new library");
+            // The older version's note is about a file that is gone: then recovery goes back, as it did.
+            assert_eq!(new, there.is_some() || !tried, "{case}");
+            for (path, old, now) in [(SONG, None, Some(&b"song"[..])), (CUES, Some(&b"old cues"[..]), Some(b"new cues")), (RECORD, Some(b"old record"), Some(b"new record")), (GONE, Some(b"old song"), None)] {
+                assert_eq!(read(root.path(), path).as_deref(), if new { now } else { old }, "{case}: {path}");
+            }
+            assert_eq!(read(root.path(), SAME).as_deref(), there, "{case}");
+            assert!(!root.path().join(".journal").exists());
+            Publication::recover(root.path(), ".journal").unwrap();
+        } } }
+    }
+
+    /// The same where another program wrote to a library after the pull, which another part of recovery settles.
+    #[test]
+    fn a_cover_that_an_older_journal_lost_is_named_beside_a_library_another_program_changed() {
+        let root = pulled(6, |root, journal| {
+            as_before(journal);
+            std::fs::remove_file(journal.join(".previous").join(SAME)).unwrap();
+            put(root, LIBRARY, b"their library");
+            std::fs::File::options().write(true).open(root.join(LIBRARY)).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(600)).unwrap();
+        });
+        let said = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&said), "{said}");
+        let said = Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap_err();
+        assert_eq!(back_without(&said).unwrap(), [PathBuf::from(SAME)], "{said}");
+        for (path, want) in [(SONG, Some(&b"song"[..])), (CUES, Some(b"new cues")), (LIBRARY, Some(b"their library")), (RECORD, Some(b"new record"))] {
+            assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+        }
+        assert!(!root.path().join(".journal").exists());
+        Publication::recover(root.path(), ".journal").unwrap();
+    }
+
+    /// The stick would play the wrong one, and no later sync has to notice.
+    #[test]
+    fn cues_or_a_library_that_an_older_journal_lost_still_refuse_and_nothing_is_touched() {
+        for path in [CUES, LIBRARY, RECORD] {
+            let root = pulled(6, |_, journal| { as_before(journal); std::fs::remove_file(journal.join(".previous").join(path)).unwrap(); });
+            let now = [SONG, CUES, SAME, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path));
+            for text in ["Missing publication image", "Publication image was lost for", "Publication image was lost for"] {
+                let said = Publication::recover(root.path(), ".journal").unwrap_err().to_string();
+                assert!(said.starts_with(text) && said.contains(path), "{path}: {said}");
+                assert_eq!([SONG, CUES, SAME, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), now, "{path}");
+            }
         }
     }
 
@@ -2364,6 +2466,24 @@ mod tests {
         for path in [SONG, CUES, SAME, LIBRARY] { std::fs::File::options().write(true).open(root.path().join(path)).unwrap().set_modified(soon).unwrap(); }
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    /// macOS 15 did that, and nothing else is left that tells the new cues from the old ones.
+    #[test]
+    fn cues_with_a_late_time_stay_when_an_older_journal_lost_the_previous_ones() {
+        let root = pulled(6, |root, journal| {
+            as_before(journal);
+            std::fs::remove_file(journal.join(".previous").join(CUES)).unwrap();
+            let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(12);
+            for path in [SONG, CUES, SAME, LIBRARY, RECORD] { std::fs::File::options().write(true).open(root.join(path)).unwrap().set_modified(soon).unwrap(); }
+        });
+        let said = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&said), "{said}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        for (path, want) in [(SONG, Some(&b"song"[..])), (CUES, Some(b"new cues")), (LIBRARY, Some(b"new library")), (RECORD, Some(b"new record")), (GONE, None)] {
+            assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+        }
+        assert!(!root.path().join(".journal").exists());
     }
 
     #[test]
