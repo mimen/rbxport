@@ -5,6 +5,7 @@ use std::path::Path;
 use rbl_core::durable::{back_without, VolumeIdentity};
 
 use crate::manifest::ManifestTrack;
+use crate::snapshot::{Library, Snapshot, Track};
 
 /// As [`crate::recover_bound`], for a sync that is about to begin.
 ///
@@ -47,4 +48,27 @@ pub(crate) fn under_new_name(destination: &Path, old: Option<&ManifestTrack>, wa
     let name = if old.conversion.is_empty() { wanted.to_owned() } else { format!("{beside}/{}", old.audio.rsplit_once('/')?.1) };
     let audio = Some(name).filter(|audio| crate::path_key(audio) != crate::path_key(&old.audio) && !taken(audio) && same(audio))?;
     Some(ManifestTrack { audio, ..old.clone() })
+}
+
+/// The stick's libraries `before` a sync, where a song that only names another file than `after` names the same one.
+///
+/// Recovery can leave a library that lists a song under its new name beside a record with the old one. When rekordbox
+/// has written to that file since, it isn't ours ([`under_new_name`]), and the song gets a number. That is no change made
+/// on the stick, which would refuse every sync from then on. The other file stays on the stick.
+pub(crate) fn but_for_names<'a>(before: &'a Snapshot, after: &Snapshot) -> std::borrow::Cow<'a, Snapshot> {
+    let renamed = |now: &Option<Library>, next: &Option<Library>| -> Vec<(usize, Track)> {
+        let (Some(now), Some(next)) = (now, next) else { return Vec::new() };
+        let next: std::collections::BTreeMap<u32, &Track> = next.tracks.iter().map(|track| (track.id, track)).collect();
+        now.tracks.iter().enumerate().filter_map(|(at, now)| {
+            let next = *next.get(&now.id)?;
+            (now != next && Track { path: next.path.clone(), analysis: next.analysis.clone(), ..now.clone() } == *next).then(|| (at, next.clone()))
+        }).collect()
+    };
+    let (legacy, one) = (renamed(&before.legacy, &after.legacy), renamed(&before.one, &after.one));
+    if legacy.is_empty() && one.is_empty() { return std::borrow::Cow::Borrowed(before); }
+    let mut before = before.clone();
+    for (library, renamed) in [(&mut before.legacy, legacy), (&mut before.one, one)] {
+        for (at, track) in renamed { if let Some(library) = library { library.tracks[at] = track; } }
+    }
+    std::borrow::Cow::Owned(before)
 }

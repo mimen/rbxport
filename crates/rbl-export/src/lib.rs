@@ -2935,7 +2935,8 @@ fn export_cancellable_inner(
         history_witness::OrdinalRewrite::capture(image, after_image, &source, &before, &target, db_id)
     });
     rating_sync::verify(&after, &player_ratings)?;
-    before.check_changes_with_ratings(previous.as_ref(), &after, &device_additions, &player_ratings)?;
+    // fork: pulled sticks. The names of files don't count.
+    fork_recover::but_for_names(&before, &after).check_changes_with_ratings(previous.as_ref(), &after, &device_additions, &player_ratings)?;
     progress(&ExportProgress { stage: "verifying", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let verified_reused: BTreeSet<String> = trusted.iter().filter(|p| !publication.stage().join(p).is_file()).cloned().collect();
     save_phase("staged_verify", || -> Result<()> {
