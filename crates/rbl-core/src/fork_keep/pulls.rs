@@ -1086,3 +1086,35 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// Try only: the sticks a pull leaves on FAT, for the older version.
+#[test]
+fn try_one_the_sticks_are_written_for_the_older_version() {
+    for plan in plans().into_iter().filter(|plan| plan.fat && plan.stray.is_none()) {
+        let mut pulls = pulled(&plan);
+        pulls.retain(|pull| !pull.trail.contains(", then ") && !pull.trail.contains("times moved"));
+        for pull in &mut pulls { for thing in pull.state.values_mut() { if thing.is_folder() { *thing = Thing::Folder; } } }
+        let list = Path::new(JOURNAL).join(".at-home");
+        eprintln!("LIST {}: wrote {} sticks, {} with the list", plan.name, pulls.len(), pulls.iter().filter(|pull| pull.state.contains_key(&list)).count());
+        std::fs::write(format!("/tmp/w-exporter-list-{}.json", plan.name.strip_suffix(ON_FAT).unwrap().replace(' ', "-")), serde_json::to_vec(&pulls).unwrap()).unwrap();
+    }
+}
+
+/// Try only: the sticks that a pull of the older version left, which has no list. On FAT nothing may go worse than on exFAT.
+#[test]
+fn try_two_the_sticks_of_the_older_version_recover() {
+    let mut worse = 0;
+    for name in ["a sync", "a sync without room", "a first sync", "an edit"] {
+        let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(format!("/tmp/w-exporter-old-{}.json", name.replace(' ', "-"))).unwrap()).unwrap();
+        let mut told = BTreeMap::<String, (usize, String)>::new();
+        for pull in &pulls {
+            let [exfat, fat] = [&both(name)[0], &both(name)[1]].map(|plan| { let found = follow(pull, plan, false, false, &Mutex::new(HashSet::new())); (found.wrong, found.named, found.limit) });
+            if fat != exfat { worse += 1; }
+            let end = if fat == exfat { format!("the same: {fat:?}") } else { format!("exFAT {exfat:?} AND FAT {fat:?}") };
+            told.entry(end).or_insert_with(|| (0, pull.trail.clone())).0 += 1;
+        }
+        eprintln!("LIST {name}: read {} sticks of the older version, {} in its switch", pulls.len(), pulls.iter().filter(|pull| pull.state.contains_key(Path::new(JOURNAL))).count());
+        for (end, (count, first)) in told { eprintln!("LIST {name}: {count} x {end} | first at {first}"); }
+    }
+    assert_eq!(worse, 0);
+}
