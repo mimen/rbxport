@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rbl_core::durable::Publication;
+use rbl_core::fork_room::{self, Change, Room};
 
 use crate::prepared_audio::{AudioPreparation, ReadyAudio};
 use crate::{fork_sources, incremental, Manifest, ManifestTrack, SourceTrack};
@@ -120,25 +121,56 @@ fn on_stick(path: &Path) -> PathBuf {
 /// The old names of songs that only change their name. Removing them in this
 /// publication makes upstream copy each song to its new name instead of
 /// renaming it, so the old libraries can still play it until they are
-/// replaced. None when the stick has no room for both.
+/// replaced. As many as the stick has room for: see [`that_fit`].
 ///
 /// `files` is what else is published. A name one of those takes is left out:
 /// upstream copies that song itself, and reports it as copied.
 pub(crate) fn old_names(destination: &Path, stage: &Path, files: &[PathBuf], moves: &[(PathBuf, PathBuf)]) -> std::io::Result<Vec<PathBuf>> {
-    const SPARE: u64 = 64 * 1024 * 1024;
-    let size: u64 = moves.iter().filter_map(|(from, _)| std::fs::metadata(destination.join(from)).ok()).map(|meta| meta.len()).sum();
-    if fs2::available_space(destination).is_ok_and(|free| free < size.saturating_add(SPARE)) {
-        return Ok(Vec::new());
-    }
+    if moves.is_empty() { return Ok(Vec::new()); }
     let published = rbl_core::durable::RelocationPaths::new(files)?;
-    let mut kept = Vec::new();
+    let (mut copied, mut songs) = (Vec::new(), Vec::new());
     for (from, to) in moves {
-        // One file under two spellings has only one name to keep.
-        if crate::path_key(&from.to_string_lossy()) != crate::path_key(&to.to_string_lossy()) && !published.overlaps(destination, Some(stage), from)? {
-            kept.push(from.clone());
+        let Ok(meta) = std::fs::metadata(destination.join(from)) else { continue };
+        let song = Renamed { from, to, size: meta.len() };
+        if published.overlaps(destination, Some(stage), from)? {
+            copied.push(song);
+        } else if crate::path_key(&from.to_string_lossy()) != crate::path_key(&to.to_string_lossy()) {
+            // One file under two spellings has only one name to keep.
+            songs.push(song);
         }
     }
-    Ok(kept)
+    let changes: Vec<Change<'_>> = files.iter().map(|path| Change { path, staged: stage.join(path).exists(), there: destination.join(path).exists() }).collect();
+    let Ok(room) = Room::on(destination) else { return Ok(Vec::new()) };
+    let rest = fork_room::to_keep(room, destination, &changes) + fork_room::to_finish(room, destination, stage, &changes);
+    Ok(that_fit(room, stage, rest, &copied, songs))
+}
+
+/// A song that goes from one name to another.
+struct Renamed<'a> {
+    from: &'a Path,
+    to: &'a Path,
+    size: u64,
+}
+
+/// Which of `songs` can keep their old name in `room`: the smallest, for no
+/// other choice covers as many. A second copy leaves 64 MB free, and all that
+/// the publication still writes: the songs upstream has `copied`, and `rest`.
+fn that_fit(room: Room, stage: &Path, rest: u64, copied: &[Renamed<'_>], mut songs: Vec<Renamed<'_>>) -> Vec<PathBuf> {
+    const SPARE: u64 = 64 * 1024 * 1024;
+    let mut made = BTreeSet::new();
+    // The new name's folders are made in the stage, and the old one's among the previous files.
+    let mut takes = |song: &Renamed<'_>| {
+        let new = fork_room::missing(stage, song.to).into_iter().map(|folder| (true, folder.to_owned()));
+        let old = song.from.ancestors().skip(1).map(|folder| (false, folder.to_owned()));
+        let folders = new.chain(old).filter(|folder| made.insert(folder.clone())).count() as u64;
+        room.file(song.size) + folders * room.folder()
+    };
+    // By what the songs themselves take, and by all that goes with it.
+    let (mut spare, mut whole) = (room, room);
+    let upstreams: u64 = copied.iter().map(&mut takes).sum();
+    if !spare.take(SPARE + copied.iter().map(|song| song.size).sum::<u64>()) || !whole.take(rest + upstreams) { return Vec::new(); }
+    songs.sort_by_key(|song| (song.size, song.from));
+    songs.iter().take_while(|song| spare.take(song.size) && whole.take(takes(song))).map(|song| song.from.to_owned()).collect()
 }
 
 /// What publication copied, less the songs that only changed their name: for
@@ -369,6 +401,44 @@ mod tests {
                 assert_eq!(crate::empty_history_export_tree(stick.path(), "PIONEER").unwrap(), blank, "{above}/{name}, {bytes:?}");
             }
         }
+    }
+
+    /// Which of the songs with these sizes keep their old name, when so much is `free` and the sync still writes `rest`.
+    fn fits(sizes: &[u64], copied: &[u64], room: Room, rest: u64) -> Vec<String> {
+        let stage = tempfile::tempdir().unwrap();
+        let names: Vec<_> = sizes.iter().chain(copied).enumerate().map(|(at, size)| (PathBuf::from(format!("Contents/{at}/Old/{size}")), PathBuf::from(format!("Contents/{at}/New/{size}")), *size)).collect();
+        let mut songs: Vec<Renamed<'_>> = names.iter().map(|(from, to, size)| Renamed { from, to, size: *size }).collect();
+        let copied = songs.split_off(sizes.len());
+        that_fit(room, stage.path(), rest, &copied, songs).iter().map(|path| path.file_name().unwrap().to_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn as_many_renamed_songs_keep_their_old_name_as_fit() {
+        const MB: u64 = 1_000_000;
+        let spare = 64 * 1024 * 1024;
+        let room = |free| Room { free: spare + free, unit: 32 * 1024 };
+        let sizes = [30 * MB, 10 * MB, 50 * MB, 20 * MB];
+        assert_eq!(fits(&sizes, &[], room(110 * MB), 0).len(), 4, "with all their sizes and 64 MB free, all of them do");
+        assert_eq!(fits(&sizes, &[], room(110 * MB - 1), 0), ["10000000", "20000000", "30000000"]);
+        assert_eq!(fits(&sizes, &[], room(59 * MB), 0), ["10000000", "20000000"]);
+        assert_eq!(fits(&sizes, &[], room(9 * MB), 0), [""; 0]);
+        assert_eq!(fits(&sizes, &[], Room { free: spare - 1, unit: 4096 }, 0), [""; 0]);
+        // Upstream copies a song whose old name is taken, whatever that leaves for the others.
+        assert_eq!(fits(&sizes, &[45 * MB], room(59 * MB), 0), ["10000000"]);
+        assert_eq!(fits(&sizes, &[70 * MB], room(59 * MB), 0), [""; 0]);
+    }
+
+    /// Else a sync that has the room it asked for would be refused for these copies.
+    #[test]
+    fn a_second_copy_never_takes_the_room_of_the_sync_itself() {
+        let room = Room { free: 65 * 1024 * 1024, unit: 128 * 1024 };
+        // Libraries of 60 MB, and songs that are far smaller than a block, each in a folder of its own.
+        let (sizes, rest) = (vec![1; 1000], 60 * 1024 * 1024);
+        let kept = fits(&sizes, &[], room, rest).len() as u64;
+        // A block for the song and one for its companion, and the same for two folders where it goes and two where it was.
+        let each = (2 + 2 * 2 + 2 * 2) * room.unit;
+        assert!(kept > 0 && kept <= (room.free - rest) / each, "{kept} songs");
+        assert_eq!(fits(&sizes, &[], room, room.free + 1), [""; 0]);
     }
 
     #[test]

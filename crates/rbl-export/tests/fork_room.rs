@@ -83,12 +83,18 @@ fn sync(stick: &Stick, tracks: &[SourceTrack], free: impl Fn(u64) -> Option<u64>
     let asked = plan::preview(&stick.0, tracks, &list, &[], &options).unwrap();
     assert!(!asked.unknown_size);
     if let Some(free) = free(asked.peak_bytes) { stick.leave(free); }
-    let mut twice = BTreeSet::new();
+    let (mut twice, mut record) = (BTreeSet::new(), 0);
     let done = export_with_options(&stick.0, tracks, &list, &[], &options, &mut |progress| {
         if progress.stage != "publishing" { return; }
-        let staged = files(&stick.0).into_iter().filter(|(path, _)| path.starts_with(".rbxport-staging-") && path.contains("/Contents/"));
-        twice = staged.map(|(_, bytes)| bytes.len() as u64 / MB).collect();
+        let staged = || files(&stick.0).into_iter().filter(|(path, _)| path.starts_with(".rbxport-staging-"));
+        twice = staged().filter(|(path, _)| path.contains("/Contents/")).map(|(_, bytes)| bytes.len() as u64 / MB).collect();
+        record = staged().find(|(path, _)| path.ends_with("/rbxport/manifest.json")).unwrap().1.len();
     });
+    if record > 0 && done.is_ok() {
+        // Room is left for the finished record by the size of the staged one: see `fork_room::record` in rbl-core.
+        let finished = std::fs::metadata(stick.0.join("PIONEER/rbxport/manifest.json")).unwrap().len() as usize;
+        assert!(finished <= 2 * record, "the record grew from {record} to {finished} bytes");
+    }
     (done, twice)
 }
 
