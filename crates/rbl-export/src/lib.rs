@@ -19,6 +19,7 @@ pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
 mod fork_away; // fork: upstream fix
+mod fork_cut; // fork: pulled sticks
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 mod fork_record; // fork: fast-write, upstream fix
@@ -4451,6 +4452,7 @@ pub fn recover_bound(destination: &Path, volume: &rbl_core::durable::VolumeIdent
 
 fn recover_checked(destination: &Path, bound: Option<&rbl_core::durable::VolumeIdentity>) -> std::io::Result<()> {
     if let Some(volume) = bound { volume.check(destination)?; }
+    rbl_core::durable::cut_is_told_by(fork_cut::cut); // fork: pulled sticks
     let recovered = if legacy_recovery::pending(destination) {
         rbl_core::durable::Publication::recover_with_bound(destination, PUBLICATION, bound, legacy_recovery::recover)
     } else {
