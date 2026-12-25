@@ -665,6 +665,7 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     let paths: Vec<&Path> = paths.collect();
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
+    drop_cut(root, journal, &paths)?;
     finish_partings(root, journal)?;
     part_kept(root, journal)?;
     for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
@@ -876,6 +877,62 @@ fn drop_emptied<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a
     Ok(())
 }
 
+/// Takes away what is left of a library or a cue file of ours that a repair of the stick cut, as [`drop_emptied`] does
+/// where nothing is left. An old one comes back from its copy. A new one can't, so the publication goes back.
+///
+/// Such a file reads as nothing the journal knows, and would be taken for another program's.
+fn drop_cut(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()> {
+    let (known, since) = (Digests::of(journal)?, journal.join("publication.json").metadata()?.modified()? + RESTLESS);
+    for path in paths.iter().filter(|path| !path.starts_with("Contents") && !is_manifest(path)) {
+        let target = root.join(path);
+        if !readable(&target)? || target.metadata()?.modified()? > since { continue; }
+        let (image, kept, free) = (journal.join(path), Some(previous(journal, path)?).filter(|kept| kept.is_file()), known.free.contains(&unspelled(path)));
+        if readable(&image)? {
+            // Two names of one place are parted, see [`part`]: removing one would free the other.
+            let cut = |whole: &Path| !one_place(&target, whole) && cut_from(&target, whole).unwrap_or(false);
+            if kept.as_deref().is_some_and(cut) || (free || kept.is_some()) && cut(&image) {
+                remove(&target)?;
+                left(target.parent())?;
+            }
+        } else if (kept.is_some() || free) && known.cut(path, &target)? && !kept.is_some_and(|kept| same_file_contents(&target, &kept).unwrap_or(false)) {
+            mark_rollback(journal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the file at `there` is the beginning of the one at `whole`, with nothing after it or only zeros.
+fn cut_from(there: &Path, whole: &Path) -> std::io::Result<bool> {
+    if !ends_early(there, whole.metadata()?.len())? { return Ok(false); }
+    let (there, whole) = (std::fs::read(there)?, std::fs::read(whole)?);
+    let end = there.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
+    Ok(there != whole && whole.starts_with(&there[..end]))
+}
+
+/// Whether the file at `there` was cut: it is shorter than `size`, or its last sector is blank. An analysis file says
+/// itself how long it is, so one that another program made shorter is told from one that was cut.
+fn ends_early(there: &Path, size: u64) -> std::io::Result<bool> {
+    let bytes = std::fs::read(there)?;
+    let length = bytes.len() as u64;
+    if let Some(whole) = whole_analysis(&bytes) { return Ok(length == size && !whole); }
+    Ok(length < size || bytes.len() >= 512 && bytes[bytes.len() - 512..].iter().all(|byte| *byte == 0))
+}
+
+/// Whether the sections of an analysis file lead from its beginning to its end, for one that is as long as it says.
+/// The last one is a waveform, or cues, and a song that ends in silence has a blank waveform there: that says nothing.
+fn whole_analysis(bytes: &[u8]) -> Option<bool> {
+    let number = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize);
+    if !bytes.starts_with(b"PMAI") || number(8)? != bytes.len() { return None; }
+    let mut at = number(4)?;
+    while at < bytes.len() {
+        match number(at + 8) {
+            Some(length) if bytes[at] == b'P' && length >= 12 => at += length,
+            _ => return Some(false),
+        }
+    }
+    Some(at == bytes.len())
+}
+
 /// Puts a sealed record back that a pull took off the stick. It is written
 /// after every other step, so [`lost`] would not look at it.
 pub(crate) fn settle_record<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
@@ -1079,8 +1136,16 @@ impl Digests {
         Ok(late && !self.ours(root, journal, path, present)?)
     }
 
-    /// Whether `target` is certainly not what was staged for `path`: a library that reads otherwise, or cues of another length.
+    /// Whether what was staged for `path`, and is at `target` now, was cut: see [`drop_cut`].
+    fn cut(&self, path: &Path, target: &Path) -> std::io::Result<bool> {
+        let Some(size) = self.staged.0.get(&unspelled(path)).copied().flatten() else { return Ok(false) };
+        Ok(ends_early(target, size)? && self.libraries.get(path).is_none_or(|known| digest(target).is_ok_and(|now| now != *known)))
+    }
+
+    /// Whether `target` is certainly not what was staged for `path`: a library that reads otherwise, or cues of another
+    /// length. One that was cut is nobody's change.
     fn changed(&self, path: &Path, target: &Path) -> std::io::Result<bool> {
+        if self.cut(path, target)? { return Ok(false); }
         if let Some(known) = self.libraries.get(path) { return Ok(digest(target)? != *known); }
         // A repair of the stick can cut a song of ours.
         let size = if path.starts_with("Contents") { None } else { self.staged.0.get(&unspelled(path)).copied().flatten() };

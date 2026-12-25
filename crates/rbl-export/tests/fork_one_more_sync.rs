@@ -451,3 +451,60 @@ fn an_old_log_never_comes_back_beside_a_database_rekordbox_changed() {
     assert!(sync(&stick, &case.after, &mut |_| {}).unwrap().verified);
     plays(&stick, &case.after);
 }
+
+/// A repair of the stick can cut a file down, or leave it blank at the end. That is no change another program made, so
+/// a sync that was pulled ends with the whole file, of the old set or the new one.
+#[test]
+fn a_library_or_cues_that_a_repair_cut_never_stay() {
+    let case = Case::new();
+    let mut tracks = case.after.clone();
+    // Song 2 gets a cue, and its analysis files are replaced.
+    tracks[1].cues = Some(vec![rbl_anlz::cues::ExportCue { kind: 1, time_ms: 500, ..Default::default() }]);
+    let (stick, done) = (case.at("cued"), case.at("cued, not verified"));
+    copy_tree(&case.at("twin"), &stick);
+    sync(&stick, &tracks, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
+    let steps = changes(&done);
+    let cues = ["ANLZ0000.DAT", "ANLZ0000.EXT"].map(|name| steps.iter().find(|change| change.path.ends_with(name)).unwrap().path.clone());
+    let files = [LIBRARIES[0], LIBRARIES[1], cues[0].as_str(), cues[1].as_str()];
+    let read = |stick: &Path| files.map(|file| std::fs::read(stick.join(file)).unwrap_or_default());
+    let sets = [read(&case.at("twin")), read(&done)];
+    assert!(sets[0].iter().zip(&sets[1]).all(|(old, new)| old != new), "all four are replaced");
+    assert!(sets.iter().flatten().all(|bytes| bytes[bytes.len().saturating_sub(512)..].iter().any(|byte| *byte != 0)), "no file of ours is blank at the end");
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let mut wrong = Vec::new();
+    for (at, marked, file) in [first, steps.len()].into_iter().flat_map(|at| [false, true].into_iter().flat_map(move |marked| files.map(|file| (at, marked, file)))) {
+        for how in ["to nothing", "to one cluster", "to half", "blank at the end"] {
+            let said = format!("pulled after change {at} of {}, marked {marked}, {file} {how}", steps.len());
+            let stick = case.at("cut");
+            if stick.exists() { std::fs::remove_dir_all(&stick).unwrap(); }
+            copy_tree(&done, &stick);
+            pull_back(&stick, at, false);
+            libraries_kept(&stick);
+            if marked { std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap(); }
+            let place = stick.join(file);
+            let (mut bytes, time) = (std::fs::read(&place).unwrap(), place.metadata().unwrap().modified().unwrap());
+            let length = bytes.len();
+            match how {
+                "to nothing" => bytes.clear(),
+                "to one cluster" => bytes.truncate(4096),
+                "to half" => bytes.truncate(length / 2),
+                // An EXT ends in a waveform, and a song that ends in silence has a blank one: only more than that is seen.
+                _ => bytes[if file.ends_with(".EXT") { 512 } else { length - length / 4 }..].fill(0),
+            }
+            if bytes == std::fs::read(&place).unwrap() { continue; }
+            std::fs::write(&place, bytes).unwrap();
+            std::fs::File::options().write(true).open(&place).unwrap().set_modified(time).unwrap();
+            // An error may ask for one more sync, and that one has to go through.
+            let mut errors = Vec::new();
+            for _ in 0..2 { match rbl_export::before_sync(&stick, None) { Ok(()) => break, Err(error) => errors.push(error.to_string()) } }
+            let now = read(&stick);
+            if errors.len() > 1 { wrong.push(format!("{said}: {errors:?}")); continue; }
+            if !sets.contains(&now) { wrong.push(format!("{said}: {:?} {errors:?}", files.iter().zip(&now).enumerate().map(|(at, (file, bytes))| format!("{file} {}", if *bytes == sets[0][at] { "old" } else if *bytes == sets[1][at] { "new" } else { "IS NEITHER" })).collect::<Vec<_>>())); continue; }
+            match sync(&stick, &tracks, &mut |_| {}) {
+                Ok(report) if report.verified && media(&stick) == media(&done) => {}
+                other => wrong.push(format!("{said}, the next sync: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}

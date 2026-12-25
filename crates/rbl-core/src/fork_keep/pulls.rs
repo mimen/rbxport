@@ -160,6 +160,24 @@ fn with_guests(state: &State, over: bool) -> Option<State> {
 /// The time a player gives what it writes, whose clock was never set.
 const NO_CLOCK: u64 = 1_000_000_000;
 
+/// The states a repair can leave that cuts one library or cue file down to half, where the journal has a whole one or a
+/// rollback takes the file away.
+fn cut(state: &State, plan: &Plan) -> Vec<(State, String)> {
+    let has = |path: &Path| bytes_at(state, path);
+    if has(&Path::new(JOURNAL).join("publication.json")).is_none() { return Vec::new(); }
+    let files = plan.new.keys().filter(|path| path.starts_with("PIONEER/rekordbox") || path.starts_with("PIONEER/USBANLZ"));
+    files.filter_map(|path| {
+        let Some(Thing::File { bytes, time }) = state.get(path) else { return None };
+        let waits = has(&Path::new(JOURNAL).join(path)).is_some();
+        let (old, kept) = (plan.old.get(path), has(&Path::new(JOURNAL).join(".previous").join(path)));
+        let whole = kept.as_ref() == old && if waits { old == Some(&**bytes) } else { plan.new.get(path) == Some(&**bytes) };
+        if !whole || state.values().any(|thing| *thing == Thing::SameFile(path.clone())) { return None; }
+        let mut with = state.clone();
+        with.insert(path.clone(), Thing::File { bytes: Arc::new(bytes[..bytes.len() / 2].to_vec()), time: *time });
+        Some((with, format!(", then {} cut to half", path.display())))
+    }).collect()
+}
+
 /// `state` after another program wrote these libraries anew at `time`. `None` where it did so before, or one is not whole.
 fn rewritten(state: &State, libraries: &[&str], time: u64) -> Option<State> {
     let mut with = state.clone();
@@ -572,6 +590,7 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
         }
         if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved"), told: Vec::new() }); }
         pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
+        pulls.extend(cut(&state, plan).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
         pulls.push(Pull { state, trail: at, told: Vec::new() });
     }
     pulls
