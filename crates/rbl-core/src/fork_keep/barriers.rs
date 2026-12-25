@@ -54,3 +54,36 @@ fn a_spare_copy_is_called_whole_once_it_is() {
     assert!(settled(&log, whole), "it is called whole ahead of the barrier: {:?}", &log[..=whole]);
     assert_eq!(std::fs::read(spare).unwrap(), b"song");
 }
+
+#[test]
+fn what_is_kept_from_a_settled_journal_has_left_it_before_that_is_deleted() {
+    use crate::durable::Publication;
+    const FILES: [&str; 3] = ["PIONEER/USBANLZ/P1/ANLZ0000.DAT", "PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
+    let root = tempfile::tempdir().unwrap();
+    let put = |root: &Path, path: &str, bytes: &str| {
+        std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        std::fs::write(root.join(path), bytes).unwrap();
+    };
+    for path in FILES { put(root.path(), path, &format!("old {path}")); }
+    let publication = Publication::new(root.path(), ".journal").unwrap();
+    for path in FILES { put(publication.stage(), path, &format!("new {path}")); }
+    publication.commit_retained(&FILES.map(PathBuf::from)).unwrap();
+    drop(publication);
+    // rekordbox then wrote one library.
+    put(root.path(), FILES[2], "theirs");
+    let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(root.path().join(FILES[2])).unwrap().set_modified(later).unwrap();
+
+    let (keep, kept) = (root.path().join("kept"), root.path().join(".journal/.previous"));
+    let left = FILES.map(|path| number(kept.join(path).parent().unwrap().metadata()));
+    let (_, log) = during(|| Publication::set_aside(root.path(), ".journal", &keep).unwrap().unwrap());
+    let retire = first(&log, |did| *did == Did::Retire);
+    for (path, left) in FILES.iter().zip(left) {
+        let to = keep.join("previous").join(path);
+        assert_eq!(std::fs::read(&to).unwrap(), format!("old {path}").into_bytes());
+        let moved = first(&log, |did| *did == Did::Rename(to.clone()));
+        let after: Vec<_> = log[moved..retire].iter().filter(|did| matches!(did, Did::Flush(_))).collect();
+        for folder in [left, number(to.parent().unwrap().metadata())] { assert!(after.contains(&&Did::Flush(folder)), "{path}: a folder it changed was not flushed"); }
+    }
+    assert!(settled(&log, retire), "the journal goes ahead of the barrier: {:?}", &log[..=retire]);
+}

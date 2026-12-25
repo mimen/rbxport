@@ -178,6 +178,14 @@ fn was_lost(journal: &Path, path: &Path) -> std::io::Result<bool> {
     journal.join(format!("{LOST}{}", named_after(path))).try_exists()
 }
 
+/// A file went from the journal, or from the library, to what is kept beside
+/// it. The old name goes first: the journal is deleted, and a file still named
+/// there as well would lose its place.
+pub(crate) fn moved_away(from: &Path, to: &Path) -> std::io::Result<()> {
+    left(from.parent())?;
+    left(to.parent())
+}
+
 /// Notes which files stay as another program wrote them, and whether the rest goes `back`.
 /// The record itself is never written again: one replaced on a stick can be pulled away.
 pub(crate) fn note_theirs(journal: &Path, paths: &[PathBuf], back: bool) -> std::io::Result<()> {

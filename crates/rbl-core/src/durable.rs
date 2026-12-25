@@ -1362,7 +1362,8 @@ impl Publication {
             if let Some(parent) = to.parent() {
                 create_dir_all(parent)?;
             }
-            rename(&root.join(path), &to).map_err(at("move aside", &root.join(path)))
+            rename(&root.join(path), &to).map_err(at("move aside", &root.join(path)))?;
+            fork_keep::moved_away(&root.join(path), &to) // fork: pulled sticks
         };
         let kept_paths: Vec<PathBuf> = entries.iter().zip(&theirs).filter(|(_, t)| **t).map(|(e, _)| e.path.clone()).collect();
         check_rollback_journal_guards(root, &rollback_journals)?;
@@ -1375,6 +1376,7 @@ impl Publication {
                     create_dir_all(parent)?;
                 }
                 rename(&previous, &to).map_err(at("keep", &previous))?;
+                fork_keep::moved_away(&previous, &to)?; // fork: pulled sticks
             }
         }
         // A companion whose database is not the other writer's.
@@ -1402,6 +1404,7 @@ impl Publication {
             if journal.try_exists()? {
                 fork_keep::note(&journal, fork_keep::SETTLED)?; // fork: pulled sticks. A pull from here on finds nothing left to do.
                 move_into(&journal.join(".previous"), &keep.join("previous"))?;
+                fork_keep::barrier_at(&keep.join("publication.json"))?; // fork: pulled sticks. They have left the journal before that is deleted.
                 check_rollback_journal_guards(root, &rollback_journals)?;
                 Self::retire(root, &journal)?;
             }
@@ -1705,7 +1708,8 @@ fn move_into(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
         create_dir_all(parent)?;
     }
-    rename(from, to).map_err(at("keep", from))
+    rename(from, to).map_err(at("keep", from))?;
+    fork_keep::moved_away(from, to) // fork: pulled sticks
 }
 
 impl Drop for Publication {
