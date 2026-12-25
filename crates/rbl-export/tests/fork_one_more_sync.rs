@@ -10,13 +10,19 @@ use rbl_export::{ExportOptions, ExportReport, SourcePlaylist, SourceTrack, SyncN
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Gives a song a cover, in the sizes a library keeps.
+fn paint(folder: &Path, look: &str) {
+    for size in ["artwork.jpg", "artwork_s.jpg", "artwork_m.jpg"] { std::fs::write(folder.join(size), format!("{look} {size}")).unwrap(); }
+}
+
 fn song(library: &Path, id: u32, artist: &str) -> SourceTrack {
     let folder = library.join(id.to_string());
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("song.wav"), audio(false, id, 1500 + id as usize)).unwrap();
     for (ext, bytes) in analysis(id) { std::fs::write(folder.join(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
+    paint(&folder, &format!("cover {id}"));
     SourceTrack {
-        id: u64::from(id), source_path: folder.join("song.wav"), title: format!("Song {id}"), artist: artist.into(), album: "Album".into(),
+        artwork: Some(folder.join("artwork.jpg")), id: u64::from(id), source_path: folder.join("song.wav"), title: format!("Song {id}"), artist: artist.into(), album: "Album".into(),
         analysis_source: Some(folder.join("ANLZ0000.DAT")), sample_rate: 44_100, duration_sec: 1, ..Default::default()
     }
 }
@@ -40,7 +46,7 @@ struct Case {
 }
 
 impl Case {
-    /// Three songs, of which one goes, one gets another artist and with it a new name, and one stays. A new one comes.
+    /// Three songs, of which one goes, one gets another artist and with it a new name, and one gets another cover. A new one comes.
     /// `done` is the stick with every change made and none verified, `twin` the one whose sync was not pulled.
     fn new() -> Self {
         Self::with(|_| {})
@@ -54,10 +60,12 @@ impl Case {
         let before = [song(&library, 1, "Ann"), song(&library, 2, "Ann"), song(&library, 3, "Ann")];
         sync(&stick, &before, &mut |_| {}).unwrap();
         between(&stick);
+        paint(&library.join("2"), "another cover 2");
         let after = vec![SourceTrack { artist: "Zoe".into(), ..before[0].clone() }, before[1].clone(), song(&library, 4, "Bob")];
         copy_tree(&stick, &dir.path().join("before"));
         let done = dir.path().join("done");
         sync(&stick, &after, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
+        assert!(media(&stick).values().any(|bytes| bytes.starts_with(b"another cover 2")) && !media(&stick).values().any(|bytes| bytes.starts_with(b"cover 2")), "the cover changed");
         std::fs::rename(&stick, dir.path().join("twin")).unwrap();
         Self { dir, before: before.to_vec(), after }
     }
