@@ -180,6 +180,11 @@ pub fn on<T>(stick: Stick, work: impl FnOnce() -> T) -> (T, Stick) {
     }
 }
 
+thread_local! {
+    /// Test only: how often a look asked for the list of folders, and how often it was made for that.
+    pub static WALKS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
 impl Stick {
     /// Lays `state` out in the empty folder `root`, all of it on the stick.
     pub fn lay_out(root: &Path, state: &State) -> Self {
@@ -540,7 +545,11 @@ impl Stick {
 
     /// Made as a folder and not flushed since; files are made by `open`, which is not followed.
     fn is_folder(&self, id: u64) -> bool {
-        self.flushed.contains_key(&id) || self.pending.iter().any(|change| change.folder == id) || self.folders().contains(&id)
+        self.flushed.contains_key(&id) || self.pending.iter().any(|change| change.folder == id) || {
+            let (asked, walked) = WALKS.get();
+            WALKS.set((asked + 1, walked + 1));
+            self.folders().contains(&id)
+        }
     }
 
     fn folders(&self) -> BTreeSet<u64> {
