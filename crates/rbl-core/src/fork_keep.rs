@@ -547,6 +547,7 @@ fn keep_spare(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> st
 /// song should have both its names, and the stick has no room for that.
 pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BTreeMap<PathBuf, PathBuf>, back: bool) -> std::io::Result<bool> {
     let notes = Notes::of(journal)?;
+    let before = if back { BTreeSet::new() } else { before_theirs(journal)? };
     for step in steps.iter().filter(|step| step.from.is_none()) {
         let (target, image, kept) = (root.join(step.path), journal.join(step.path), journal.join(".previous").join(step.path));
         if step.present && step.had_target != Some(false) {
@@ -560,6 +561,9 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
             }
         }
         settle_outgoing(root, journal, step.path)?;
+        // Publishing a new one under two names would free its place. Nothing sends the set back for that when the previous one is
+        // gone, or when another program changed a later file.
+        if !back && step.present && cfg!(target_os = "macos") && (!step.replaced(journal)? || before.contains(step.path)) && doubled(&target, &image)? { take_back(root, journal, step.path)?; }
         // The previous file was lost on its way out. The new one is still here, so the way forward does not miss it.
         if !back && step.present && step.had_target == Some(true) && readable(&image)? && !target.try_exists()? && !readable(&previous(journal, step.path)?)? { note_lost(journal, step.path)?; }
         // Where the previous one is gone it can only be named then, and the place of the new one must not go with the journal.
@@ -625,6 +629,23 @@ fn separate(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std:
         file.set_modified(time)?;
         Ok(true)
     }).map(drop)
+}
+
+/// Takes a new file that has its name already back into the journal, with a place of its own, when a pull left it there too.
+/// It is in no file until it is written again. A stick pulled in that moment has lost it, and recovery says so.
+fn take_back(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
+    let (target, image) = (root.join(path), journal.join(path));
+    let (bytes, time) = (std::fs::read(&image)?, image.metadata()?.modified()?);
+    part(root, journal, [&target, &image])?;
+    let out = aside(journal, OUTGOING, path)?;
+    let mut file = std::fs::File::create(&out)?;
+    file.write_all(&bytes)?;
+    file.set_modified(time)?;
+    drop(file);
+    settle_file(&out)?;
+    rename(&out, &image).map_err(at("put back", path))?;
+    left(Some(journal))?;
+    left(image.parent())
 }
 
 /// Gives a file that stays for another program a place of its own, when a pull left it in the journal as well: the log
@@ -1931,6 +1952,54 @@ mod tests {
         for at in [root.path(), &journal.join(".sealed")] { put(at, RECORD, b"new, sealed"); }
         Publication::rollback_pending(root.path(), ".journal").unwrap();
         assert_eq!([SONG, RECORD].map(|path| read(root.path(), path)), [None, None]);
+    }
+
+    /// Going on, the new file took its name from the journal a second time. On FAT that frees the place of the file it replaces,
+    /// which is its own. Here the two names have one inode, and the file has to come out with another.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_file_with_two_names_and_no_previous_one_gets_a_place_of_its_own_on_the_way_forward() {
+        use std::os::unix::fs::MetadataExt;
+        for older in [true, false] { for path in [SAME, CUES, LIBRARY] {
+            let root = pulled(6, |root, journal| {
+                // One of ours only gets there on a drive that ignores a flush.
+                if older { as_before(journal); }
+                std::fs::remove_file(journal.join(".previous").join(path)).unwrap();
+                std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                std::fs::hard_link(root.join(path), journal.join(path)).unwrap();
+            });
+            let place = |root: &Path| root.join(path).metadata().unwrap().ino();
+            let (now, before) = (read(root.path(), path), place(root.path()));
+            Publication::recover(root.path(), ".journal").unwrap();
+            assert_ne!(place(root.path()), before, "{path}, older: {older}");
+            assert_eq!(read(root.path(), path), now, "{path}, older: {older}");
+            for (path, want) in [(SONG, Some(&b"song"[..])), (CUES, Some(b"new cues")), (SAME, Some(b"cover")), (LIBRARY, Some(b"new library")), (RECORD, Some(b"new record")), (GONE, None)] {
+                assert_eq!(read(root.path(), path).as_deref(), want, "{path}");
+            }
+        } }
+    }
+
+    /// The same where another program changed the library since. That keeps recovery on its way forward, also past a cover with
+    /// two names whose previous one is there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_file_with_two_names_gets_a_place_of_its_own_before_a_library_another_program_changed() {
+        use std::os::unix::fs::MetadataExt;
+        let root = pulled(6, |root, journal| {
+            as_before(journal);
+            for path in [SONG, SAME] {
+                std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                std::fs::hard_link(root.join(path), journal.join(path)).unwrap();
+            }
+        });
+        let places = || [SONG, SAME].map(|path| root.path().join(path).metadata().unwrap().ino());
+        let before = places();
+        put(root.path(), LIBRARY, b"their new library");
+        std::fs::File::open(root.path().join(LIBRARY)).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(600)).unwrap();
+        assert!(crate::durable::is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert!(places().iter().zip(before).all(|(now, before)| *now != before));
+        for (path, want) in [(SONG, &b"song"[..]), (SAME, b"cover"), (CUES, b"new cues"), (LIBRARY, b"their new library"), (RECORD, b"new record")] { assert_eq!(read(root.path(), path).as_deref(), Some(want), "{path}"); }
     }
 
     /// A pull can keep the new name of a file and not that the old one is gone from the journal. By that name the previous file
