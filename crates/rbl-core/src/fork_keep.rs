@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir, Publication};
-use crate::fork_fast::{is_catalog_or_record, is_manifest, left};
+use crate::fork_fast::{is_catalog_or_record, is_folder, is_manifest, left, make_dir_all};
 
 /// Copies `from` to `to` whole, with its time, under another name first, so a
 /// `to` that exists is complete. `false` when the stick has no room, and the
@@ -33,7 +33,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
 /// As [`copy`], and shows `saw` the bytes on their way.
 fn copy_with(from: &Path, to: &Path, saw: impl FnMut(&[u8])) -> std::io::Result<bool> {
     let folder = to.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(folder)?;
+    make_dir_all(folder)?;
     let part = unfinished(to)?;
     if !fill_with(&part, from, saw)? { return Ok(false); }
     std::fs::rename(&part, to)?;
@@ -1362,7 +1362,13 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
 /// has them all before the first one moves: it could keep a move and not the
 /// folder, and nothing can use such a folder again.
 fn make_all(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()> {
-    let missing: BTreeSet<&Path> = paths.iter().flat_map(|path| path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir())).collect();
+    let mut missing = BTreeSet::new();
+    for path in paths {
+        for dir in path.ancestors().take_while(|dir| !dir.as_os_str().is_empty()) {
+            if is_folder(&root.join(dir))? { break; }
+            missing.insert(dir);
+        }
+    }
     if missing.is_empty() { return Ok(()); }
     if beside::needed(root) { return beside::make(root, journal, &missing); }
     let mut made = Vec::new();
