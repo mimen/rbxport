@@ -249,9 +249,122 @@ fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
             assert!(report.verified && report.failed.is_empty(), "{said}, sync {turn}: {report:?}");
             plays(&stick, &case.after);
             assert!(tree(&stick).into_values().any(|bytes| bytes == theirs), "{said}, sync {turn}: the tagged file is gone");
+            assert!(turn == 1 || (report.reused, report.bytes_copied) == (case.after.len(), 0), "{said}: the second sync writes songs again: {report:?}");
         }
     }
     assert!(seen > 1, "{seen} pulls left the song under its new name");
+}
+
+/// Another program gives the file of Song 1 another name, on the stick and in both libraries, and does `more` to them.
+fn named_otherwise(stick: &Path, more: &str) -> PathBuf {
+    let [one, other] = LIBRARIES.map(|library| stick.join(library));
+    let mut bytes = std::fs::read(&other).unwrap();
+    let old = legacy(&bytes).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap().path;
+    let new = format!("{}Q.wav", old.strip_suffix(".wav").unwrap().split_at(old.len() - 5).0);
+    assert_eq!((new.len(), new != old, stick.join(&new[1..]).exists()), (old.len(), true, false));
+    std::fs::rename(stick.join(&old[1..]), stick.join(&new[1..])).unwrap();
+    let places: Vec<usize> = (0..bytes.len() - old.len()).filter(|at| bytes[*at..].starts_with(old.as_bytes())).collect();
+    assert!(!places.is_empty());
+    for at in places { bytes[at..at + new.len()].copy_from_slice(new.as_bytes()); }
+    std::fs::write(&other, bytes).unwrap();
+    let file = stick.with_extension("db");
+    std::fs::copy(&one, &file).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.execute_batch(&format!("update content set path = '{new}' where title = 'Song 1'; {more}; pragma wal_checkpoint(truncate);")).unwrap();
+    drop(db);
+    std::fs::write(&one, std::fs::read(&file).unwrap()).unwrap();
+    stick.join(&new[1..])
+}
+
+const CUE: &str = "insert into cue(content_id, kind, inUsec, outUsec) select content_id, 2, 700123, -1 from content where title = 'Song 1'";
+
+/// A player stores a hot cue in the analysis files of Song 1.
+fn cue_on_a_player(stick: &Path) {
+    let row = legacy(&std::fs::read(stick.join(LIBRARIES[1])).unwrap()).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap();
+    for ext in ["DAT", "EXT"] {
+        let file = stick.join(row.analysis.trim_start_matches('/')).with_extension(ext);
+        let mut analysis = rbl_anlz::Anlz::read(&file).unwrap();
+        analysis.sections.retain(|section| !section.is_cue_list());
+        analysis.sections.extend(rbl_anlz::cues::sections(&[cue()], ext == "EXT"));
+        std::fs::write(&file, analysis.to_bytes()).unwrap();
+    }
+}
+
+/// Whether Song 1 has that cue, in its analysis files or in the library.
+fn cue_is_there(stick: &Path, analysis: bool) -> bool {
+    if analysis {
+        let row = legacy(&std::fs::read(stick.join(LIBRARIES[1])).unwrap()).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap();
+        let file = rbl_anlz::Anlz::read(&stick.join(row.analysis.trim_start_matches('/')).with_extension("DAT")).unwrap();
+        return file.legacy_cue_entries().iter().any(|cue| (cue.hot_cue, cue.time_ms) == (2, 700));
+    }
+    let file = stick.with_extension("look.db");
+    std::fs::copy(stick.join(LIBRARIES[0]), &file).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.query_row("select count(*) from cue join content using (content_id) where title = 'Song 1' and kind = 2 and inUsec / 1000 = 700", [], |row| row.get::<_, i64>(0)).unwrap() == 1
+}
+
+fn cue() -> rbl_anlz::cues::ExportCue {
+    rbl_anlz::cues::ExportCue { kind: 2, time_ms: 700, ..Default::default() }
+}
+
+/// The names of files don't count as changed on the stick, pull or not. The song is written once more, and the file with
+/// the other name stays.
+#[test]
+fn a_song_under_another_name_is_written_once_and_the_other_file_stays() {
+    let case = Case::new();
+    let stick = case.at("twin");
+    let other = named_otherwise(&stick, "");
+    let theirs = std::fs::read(&other).unwrap();
+    for turn in 1..=4 {
+        // The third sync has something else to do.
+        let tracks = if turn == 3 { &case.after[..2] } else { &case.after[..] };
+        let report = sync(&stick, tracks, &mut |_| {}).unwrap_or_else(|error| panic!("sync {turn}: {error}"));
+        assert!(report.verified && report.failed.is_empty(), "sync {turn}: {report:?}");
+        plays(&stick, tracks);
+        assert!(std::fs::read(&other).is_ok_and(|bytes| bytes == theirs), "sync {turn}: the other file");
+        assert_eq!(report.bytes_copied > 0, turn == 1 || turn == 4, "sync {turn}: {report:?}");
+        assert!(turn == 1 || report.reused >= 2, "sync {turn}: {report:?}");
+    }
+}
+
+/// What a person changed besides stops the sync, as it did.
+#[test]
+fn a_song_under_another_name_and_changed_on_the_stick_still_stops_the_sync() {
+    let case = Case::new();
+    let changed = [
+        ("title", "update content set title = 'Song 1 (VIP)' where title = 'Song 1'"),
+        ("rating", "update content set rating = 3 where title = 'Song 1'"),
+        ("comment", "update content set djComment = 'peak time' where title = 'Song 1'"),
+        ("cue in the library", CUE),
+        ("cue in the analysis", ""),
+    ];
+    for (what, sql) in changed {
+        let stick = case.at(what);
+        copy_tree(&case.at("twin"), &stick);
+        named_otherwise(&stick, sql);
+        if sql.is_empty() { cue_on_a_player(&stick); }
+        let mut tracks = case.after.clone();
+        if sql == CUE {
+            // A sync that isn't told which cues a song has leaves the library's rows as they are.
+            let other = case.at("untold");
+            copy_tree(&stick, &other);
+            assert!(sync(&other, &tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{what}, untold: {error}")).verified);
+            assert!(cue_is_there(&other, false), "{what}: a sync that knew nothing of it took it away");
+            // This one is told that there are none.
+            tracks[0].cues = Some(Vec::new());
+        }
+        let before = tree(&stick);
+        let error = sync(&stick, &tracks, &mut |_| {}).map(|_| format!("it went through; the cue is there: {}", cue_is_there(&stick, sql.is_empty()))).expect_err(what).to_string();
+        assert!(error.contains("changed on the USB. Import its changes"), "{what}: {error}");
+        assert!(tree(&stick) == before, "{what}: nothing was written");
+        if what.starts_with("cue") {
+            // Importing takes the cue over, and then it is only the name.
+            tracks[0].cues = Some(vec![cue()]);
+            assert!(sync(&stick, &tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{what}, imported: {error}")).verified);
+            assert!(cue_is_there(&stick, true) && cue_is_there(&stick, false), "{what}: imported, and gone");
+            plays(&stick, &tracks);
+        }
+    }
 }
 
 /// A sync copies the old libraries before anything changes, and [`pull_back`] takes the copies of those that wait back.
