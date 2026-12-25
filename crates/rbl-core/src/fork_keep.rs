@@ -965,6 +965,12 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
             remove(&target)?;
             sync_dir(target.parent().unwrap_or(root))?;
         }
+        if arrived && had_target == Some(true) && !was_lost(journal, path)? {
+            use std::io::Write as _;
+            let own = Staged::of(journal)?.0.get(&unspelled(path)).is_some_and(Option::is_some);
+            let mut told = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/rbx-both-untold.txt")?;
+            writeln!(told, "{} {} {}", if own { "own" } else { "older" }, path.display(), root.display())?;
+        }
         // Whether that cover is the previous one can't be told: see `is_cover`.
         return Ok(had_target != Some(true) || target.try_exists()? && !was_lost(journal, path)? && !(arrived && is_cover(path)));
     }
@@ -1827,6 +1833,20 @@ mod tests {
                 assert_eq!([SONG, CUES, SAME, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), now, "{path}");
             }
         }
+    }
+
+    /// Only to be tried: what a rollback leaves of a file that nothing tells the old one of from the new one.
+    #[test]
+    fn try_an_untold_file_in_a_rollback() {
+        for older in [true, false] { for path in [CUES, LIBRARY, RECORD] {
+            let root = pulled(6, |root, journal| {
+                if older { as_before(journal); }
+                std::fs::remove_file(journal.join(".previous").join(path)).unwrap();
+                std::fs::remove_file(root.join(SONG)).unwrap();
+            });
+            let said: Vec<_> = (0..3).map(|_| Publication::recover(root.path(), ".journal").and_then(|()| Publication::finalize_pending(root.path(), ".journal")).map_err(|error| error.to_string())).collect();
+            println!("TRIED older {older} {path}: {said:?} {:?}", [SONG, CUES, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path).map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(30)]).into_owned())));
+        } }
     }
 
     #[test]
