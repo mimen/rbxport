@@ -677,6 +677,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_m4a_from_an_older_host_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.m4a");
+        std::fs::write(&song, vec![1_u8; 300_000]).unwrap();
+        let (target, _) = host(song, Arc::new(Mutex::new("one".to_owned()))).await;
+        let kind = |url: String| async move { reqwest::Client::new().get(url).header("range", "bytes=0-1").send().await.unwrap().headers()["content-type"].to_str().unwrap().to_owned() };
+        assert_eq!(kind(format!("http://{target}/audio/7?token=t")).await, "audio/m4a", "what such a host says");
+        assert_eq!(kind(format!("{}/audio/7?token=t", near(&target).await)).await, "audio/mp4");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_song_held_whole_is_still_asked_about() {
         let dir = tempfile::tempdir().unwrap();
         let song = dir.path().join("a.mp3");
