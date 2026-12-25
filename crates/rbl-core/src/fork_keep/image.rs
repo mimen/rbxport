@@ -329,6 +329,7 @@ fn new_folders_that_were_made_in_the_stage_are_where_they_belong_too() {
 
 /// A repair of a pulled stick makes a folder in the journal say that it is there. Then it can't move whole any more.
 #[test]
+#[ignore = "has macOS mount a repaired image without a check after the repair"]
 fn a_new_folder_that_a_repair_met_in_the_journal_is_where_it_belongs_too() {
     let image = Image::new(true);
     let astray = || image.astray(image.layout().3, "").into_iter().map(|said| said.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>();

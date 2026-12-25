@@ -145,6 +145,7 @@ fn spread<T: Clone>(all: &[T], count: usize) -> Vec<T> {
 }
 
 #[test]
+#[ignore = "has macOS mount pulled images without a check first, which no Mac may do"]
 fn a_stick_pulled_at_any_moment_still_plays() {
     let pulls = std::env::var("PULLS").ok().and_then(|n| n.parse().ok()).unwrap_or(24);
     for format in ["MS-DOS FAT32", "ExFAT"] {
@@ -383,6 +384,7 @@ impl Raw {
 /// (12). Then all are read that caught a folder which is not whole. Those are few, one in a thousand or none, so as many
 /// more are made from moments that caught it whole.
 #[test]
+#[ignore = "has macOS mount pulled images without a check first, which no Mac may do"]
 fn a_stick_pulled_while_new_folders_are_made_still_plays() {
     let asked: Option<usize> = std::env::var("FOLDER_PULLS").ok().and_then(|n| n.parse().ok());
     let dir = tempfile::tempdir().unwrap();
