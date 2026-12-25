@@ -980,6 +980,7 @@ impl Publication {
             // fork: pulled sticks. A format owner's repair (`!retire`) recognizes upstream's exact steps, so it keeps those below.
             if retire {
                 if !fork_keep::put_back(root, journal, &path, entry.present, entry.had_target, &notes)? && !is_appledouble(&path) { gone.push(path.clone()); }
+                fork_keep::note_again(journal, &entry.path, files(&entries))?;
                 check(&path, RecoveryPoint::After)?;
                 continue;
             }
@@ -1434,7 +1435,7 @@ impl Publication {
     #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
     fn finish(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
         let notes = fork_keep::Notes::of(journal)?; // fork: pulled sticks
-        if notes.back { return Self::rollback_at(root, journal); }
+        if notes.back { return Self::go_back(root, journal, mode); }
         let record = journal.join("publication.json");
         let entries: Vec<PublicationEntry> = serde_json::from_slice(
             &std::fs::read(&record).map_err(at("read the interrupted publication record", &record))?,
@@ -1666,8 +1667,26 @@ impl Publication {
         Self::retire(root, journal)
     }
 
+    /// fork: pulled sticks. Goes on going back, once it is sure that no other program has written since. What one did stays.
+    fn go_back(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
+        if mode == FinishMode::Replay {
+            let notes = fork_keep::Notes::of(journal)?;
+            let mut entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
+            validate_paths(&entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>())?;
+            for entry in &mut entries { entry.path = publish_as(journal, entry); }
+            entries.retain(|entry| notes.due(&entry.path));
+            let (digests, moves) = (fork_keep::Digests::of(journal)?, Self::moves(journal)?);
+            fork_keep::refuse_changed_songs(root, journal, &moves, "Relocated audio changed during rollback")?;
+            digests.note(journal)?;
+            fork_keep::begin(root, journal, files(&entries), &moves)?;
+            check_external_changes(root, journal, &entries, &digests)?;
+        }
+        Self::rollback_at(root, journal)
+    }
+
     /// fork: pulled sticks. Settles what a pull left under two names, and says whether the publication can only go back.
     fn half_done(root: &Path, journal: &Path, entries: &[PublicationEntry], moves: &std::collections::BTreeMap<PathBuf, PathBuf>) -> std::io::Result<bool> {
+        if fork_keep::Notes::of(journal)?.back { return Ok(true); }
         let steps = steps(entries, moves);
         let fits = fork_keep::settle(root, journal, &steps, moves, false)?;
         Ok(!fits || fork_keep::lost(root, journal, &steps)?)

@@ -217,6 +217,8 @@ const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
 pub(crate) const SETTLED: &str = ".settled";
 const ROLLBACK: &str = ".rollback";
+/// The old libraries have their names, again or still.
+const AGAIN: &str = ".again";
 /// Folders on their way to their place, and the empty file that is asked for the drive barrier before they go.
 const MADE: &str = ".folder-";
 const BARRIER: &str = ".barrier-";
@@ -724,8 +726,14 @@ fn part_from(root: &Path, journal: &Path, made: Vec<PathBuf>, folders: &[PathBuf
 
 /// Notes which of `names`, below `base`, are another program's and stay. `false` when none is.
 fn note_kept(base: &Path, journal: &Path, names: &[PathBuf], theirs: impl Fn(&Path, &Path) -> bool) -> std::io::Result<bool> {
-    let kept: Vec<PathBuf> = names.iter().filter_map(|name| name.strip_prefix(base).ok().filter(|path| theirs(path, name)).map(Path::to_owned)).collect();
-    if !kept.is_empty() { note_theirs(journal, &kept, true, None)?; }
+    let paths = || names.iter().filter_map(|name| Some((name.strip_prefix(base).ok()?, name)));
+    let kept: Vec<PathBuf> = paths().filter(|(path, name)| theirs(path, name)).map(|(path, _)| path.to_owned()).collect();
+    if !kept.is_empty() {
+        // New folders go before the libraries, but for the ones that these and the record are in. So no library had
+        // changed when this one was halfway, and nothing tells that any more after this.
+        if !paths().any(|(path, _)| is_catalog_or_record(path)) { note(journal, AGAIN)?; }
+        note_theirs(journal, &kept, true, None)?;
+    }
     Ok(!kept.is_empty())
 }
 
@@ -909,6 +917,16 @@ pub(crate) fn put_back(root: &Path, journal: &Path, path: &Path, present: bool, 
     Ok(true)
 }
 
+/// Notes that the old libraries are back, when the step a rollback undid at `path` was the first of theirs. From here on
+/// it takes away what only the new ones list.
+pub(crate) fn note_again<'a>(journal: &Path, path: &Path, mut paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
+    if !is_library(path) || paths.find(|path| is_library(path)) != Some(path) || journal.join(AGAIN).try_exists()? { return Ok(()); }
+    // The drive could keep the note and not the library, or a later step and not the note.
+    barrier_in(journal)?;
+    note(journal, AGAIN)?;
+    barrier_in(journal)
+}
+
 /// Gives the previous file `old` its name `path` again. That comes first, since a file under both can be parted, and one under neither is lost.
 fn rename_back(root: &Path, journal: &Path, old: &Path, path: &Path) -> std::io::Result<()> {
     let target = root.join(path);
@@ -935,8 +953,10 @@ pub(crate) enum Lists {
 /// its name for certain once a later file has begun to change, and the old one
 /// while an earlier file has not, or was lost on its way there. Between the two
 /// is half of a rename: then the name can have stood for either when the other
-/// program read it.
+/// program read it. The same goes for a new library while a rollback puts the
+/// old one back, until it has noted that it did.
 pub(crate) fn lists(root: &Path, journal: &Path, steps: &[Step<'_>], theirs: &[PathBuf]) -> std::io::Result<Option<Lists>> {
+    let notes = Notes::of(journal)?;
     let begun: Vec<bool> = steps.iter().map(|step| Ok(step.present && step.begun(root, journal)?)).collect::<std::io::Result<_>>()?;
     let waits: Vec<bool> = steps.iter().zip(&begun).map(|(step, begun)| step.present && !begun).collect();
     let mut lost = Vec::new();
@@ -944,7 +964,7 @@ pub(crate) fn lists(root: &Path, journal: &Path, steps: &[Step<'_>], theirs: &[P
     let mut found = None;
     for at in (0..steps.len()).filter(|at| is_library(steps[*at].path) && theirs.iter().any(|path| path == steps[*at].path)) {
         let old = waits[..at].contains(&true) || !begun[at] && lost[..at].contains(&true);
-        let this = if begun[at + 1..].contains(&true) { Lists::New } else if old { Lists::Old } else { Lists::Either };
+        let this = if notes.has(AGAIN) { Lists::Old } else if notes.back && begun[at] { Lists::Either } else if begun[at + 1..].contains(&true) { Lists::New } else if old { Lists::Old } else { Lists::Either };
         found = Some(if found.is_some_and(|found| found != this) { Lists::Either } else { this });
     }
     Ok(found)
@@ -2028,6 +2048,23 @@ mod tests {
         assert_eq!([LIBRARY, SONG, CUES, RECORD].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"song".to_vec()), Some(b"new cues".to_vec()), Some(b"new record".to_vec())]);
     }
 
+    /// Recovery was going back when it was pulled itself, before or after the old library was in place again.
+    #[test]
+    fn a_library_another_program_wrote_between_two_pulls_is_not_lost() {
+        let left = [4, 3].map(|done| {
+            let root = pulled(done, |_, journal| super::mark_rollback(journal).unwrap());
+            put(root.path(), LIBRARY, b"theirs");
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(root.path().join(LIBRARY)).unwrap().set_modified(later).unwrap();
+            if Publication::recover(root.path(), ".journal").is_err() { Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap(); }
+            assert!(!root.path().join(".journal").exists());
+            // It can list the old songs and the new.
+            [LIBRARY, SONG, GONE].map(|path| read(root.path(), path).map(|bytes| String::from_utf8(bytes).unwrap()))
+        });
+        let all = ["theirs", "song", "old song"].map(|text| Some(text.to_owned()));
+        assert_eq!(left, [all.clone(), all]);
+    }
+
     #[test]
     fn a_new_library_still_in_the_journal_too_is_not_another_program() {
         // The stick kept half of the rename that put it in place, and rekordbox then changed some cues.
@@ -2064,18 +2101,21 @@ mod tests {
     /// What recovery does to the journal must not make a file look older than the publication's last step.
     #[test]
     fn cues_another_program_wrote_over_stay_when_recovery_was_there_before() {
-        let root = pulled(4, |_, _| {});
-        let journal = root.path().join(".journal");
-        an_hour_ago(root.path());
-        // Recovery is pulled when it has written down the time.
-        super::Digests::of(&journal).unwrap().note(&journal).unwrap();
-        // As long as ours.
-        put(root.path(), CUES, b"new cuez");
-        written_ago(&root.path().join(CUES), 600);
-        let error = Publication::recover(root.path(), ".journal").unwrap_err();
-        assert!(crate::durable::is_device_changed(&error), "{error}");
-        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
-        assert_eq!([CUES, LIBRARY].map(|path| read(root.path(), path)), [&b"new cuez"[..], b"new library"].map(|bytes| Some(bytes.to_vec())));
+        for back in [false, true] {
+            let root = pulled(4, |_, journal| if back { super::mark_rollback(journal).unwrap() });
+            let journal = root.path().join(".journal");
+            an_hour_ago(root.path());
+            // Recovery is pulled when it has written down the time.
+            super::Digests::of(&journal).unwrap().note(&journal).unwrap();
+            // As long as ours.
+            put(root.path(), CUES, b"new cuez");
+            written_ago(&root.path().join(CUES), 600);
+            let error = Publication::recover(root.path(), ".journal").unwrap_err();
+            assert!(crate::durable::is_device_changed(&error), "back {back}: {error}");
+            Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+            assert_eq!(read(root.path(), CUES).as_deref(), Some(&b"new cuez"[..]), "back {back}");
+            assert_eq!(read(root.path(), LIBRARY), Some(if back { b"old library".to_vec() } else { b"new library".to_vec() }), "back {back}");
+        }
         // Recovery writes the time down itself. This one waits to be verified, with the journal still there.
         let root = pulled(4, |_, _| {});
         an_hour_ago(root.path());
