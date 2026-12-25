@@ -851,6 +851,40 @@ mod tests {
         assert_eq!(warmed.status(), StatusCode::NO_CONTENT);
     }
 
+    /// The page reports the rows on screen as they appear, so one screen can come in several requests.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn songs_still_on_screen_are_warmed_and_those_scrolled_past_are_not() {
+        let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen = Arc::clone(&asked);
+        let app = Router::new().route("/audio/{track}", get(move |Path(track): Path<u32>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().push(track);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 0-9/10"), (REVISION, "one")], vec![0_u8; 10])
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let show = |tracks: std::ops::Range<u32>| {
+            let body = serde_json::json!({ "tracks": tracks.map(|track| track.to_string()).collect::<Vec<_>>(), "token": "t" }).to_string();
+            reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(body).send()
+        };
+        let warmed = |tracks: std::ops::Range<u32>| tracks.filter(|track| asked.lock().contains(track)).count();
+
+        show(0..15).await.unwrap();
+        show(15..20).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(warmed(0..20), 20, "one screen in two requests");
+
+        show(100..132).await.unwrap();
+        show(200..232).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(warmed(200..232), 32, "the screen it stopped at");
+        assert!(warmed(100..132) <= 2 * WARMING, "{} songs scrolled past", warmed(100..132));
+    }
+
     /// WebKit starts a WAV, AIFF or MP4 only once it has seen the end of the file.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_warm_song_has_what_a_player_needs_to_start() {
