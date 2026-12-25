@@ -1494,8 +1494,8 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let mut batch = fork_fast::DirBatch::new(); // fork: fast-write
-        let arrivals = fork_keep::Arrivals::new(entries.iter().filter(|entry| !is_appledouble(&entry.path))
-            .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))));
+        let arrivals = fork_keep::Arrivals::new(root, journal, entries.iter().filter(|entry| !is_appledouble(&entry.path))
+            .map(|entry| (entry.path.as_path(), entry.present && entry.had_target == Some(false) && !moves.contains_key(&entry.path))))?;
         let mut publish = |entry: &PublicationEntry| -> std::io::Result<()> {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));

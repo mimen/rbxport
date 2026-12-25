@@ -1636,7 +1636,7 @@ fn empty_history_export_tree(destination: &Path, root_name: &str) -> std::io::Re
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
-            if kind.is_dir() && rbl_core::durable::is_unnamed_folder(&entry.file_name()) { continue; } // fork: pulled sticks
+            if rbl_core::durable::is_unnamed_folder(&entry.file_name()) && (kind.is_dir() || entry.metadata()?.len() == 0) { continue; } // fork: pulled sticks
             if path == settings {
                 if !kind.is_file() {
                     return Ok(false);
