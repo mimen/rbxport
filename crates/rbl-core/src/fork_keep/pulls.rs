@@ -258,6 +258,8 @@ struct Found {
     wrong: Vec<String>,
     /// What recovery said was lost, and was.
     named: Option<String>,
+    /// A sync that was rightly refused: see [`refused_for_room`].
+    limit: Option<&'static str>,
     /// How many times it was asked to recover before it did.
     tries: usize,
     /// Whether the new set was to be verified, so that a refusal makes a difference.
@@ -307,7 +309,14 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
     found.wrong.append(&mut stick.harm);
     if !synced.lock().unwrap().insert(mark(&left)) { return found; }
-    let (done, stick) = on(stick, || sync(&root, plan, &[], false));
+    let (mut done, mut stick) = on(stick, || sync(&root, plan, &[], false));
+    if let Some(reason) = done.as_ref().err().and_then(|error| refused_for_room(plan, error)) {
+        // A way out: nothing was lost, and freeing some space is enough.
+        if which(&stick.state(), plan).ok() != which(&left, plan).ok() { found.wrong.push("a sync refused for room changed the stick".into()); }
+        found.limit = Some(reason);
+        stick.room = Some(1000);
+        (done, stick) = on(stick, || sync(&root, plan, &[], false));
+    }
     found.wrong.extend(stick.harm.iter().map(|harm| format!("in the next sync, {harm}")));
     match done {
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
@@ -344,6 +353,11 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
         return Some("a renamed song has one name at a time when the stick has no room for a second copy");
     }
     None
+}
+
+/// Why a sync may be refused on a stick without room: the plan leaves just enough for its own libraries.
+fn refused_for_room(plan: &Plan, error: &std::io::Error) -> Option<&'static str> {
+    (plan.full && error.kind() == std::io::ErrorKind::StorageFull).then_some("another program made a library bigger on a full stick, and no copy of it fits: the sync says so, and goes through once there is room")
 }
 
 /// The stick before the sync.
@@ -470,7 +484,7 @@ fn a_stick_without_room_for_its_libraries_is_refused_as_it_was() {
     (stick.room, stick.watch) = (room(&plan, &state).map(|room| room - 1), false);
     let (synced, stick) = on(stick, || sync(&root, &plan, &plan.moves, true));
     let error = synced.unwrap_err();
-    assert!(error.kind() == std::io::ErrorKind::StorageFull && error.to_string().contains("Nothing on it was changed"), "{error}");
+    assert!(error.kind() == std::io::ErrorKind::StorageFull && error.to_string().contains("Its songs and libraries are as they were"), "{error}");
     let mut after = stick.state();
     after.retain(|path, _| !path.starts_with(".rbxport-write.lock"));
     assert_eq!(after, state);
@@ -571,6 +585,7 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
                         for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
                         if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
                         *work.0.tries.entry(found.tries).or_default() += 1;
+                        if let Some(reason) = found.limit { *work.0.limits.entry(format!("the next sync is refused, for {reason}")).or_default() += 1; }
                         for (mut state, at) in found.next {
                             forget_scraps(&mut state);
                             for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {

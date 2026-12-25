@@ -43,7 +43,7 @@ pub(crate) fn keep_libraries<'a>(root: &Path, stage: &Path, replaced: impl Itera
     for path in replaced.filter(|path| is_catalog_or_record(path) && !is_manifest(path)) {
         if !copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? {
             return Err(std::io::Error::new(ErrorKind::StorageFull, format!(
-                "The stick has no room to keep {} until the new one is in place. Nothing on it was changed. Free some space on it and sync again", path.display()
+                "The stick has no room to keep {} until the new one is in place. Its songs and libraries are as they were. Free some space on it and sync again", path.display()
             )));
         }
     }
@@ -502,9 +502,11 @@ impl Digests {
     /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
     /// A library that is still to be replaced has its copy to tell: a player's clock is often wrong.
     pub(crate) fn theirs(&self, root: &Path, journal: &Path, path: &Path, present: bool, late: bool) -> std::io::Result<bool> {
-        if present && is_catalog_or_record(path) && !is_manifest(path) && readable(&journal.join(path))? {
+        let image = journal.join(path);
+        if present && is_catalog_or_record(path) && !is_manifest(path) && readable(&image)? {
             let (target, kept) = (root.join(path), previous(journal, path)?);
-            if readable(&kept)? && target.try_exists()? { return Ok(!same_file_contents(&target, &kept)?); }
+            // The new one can have its name and still be in the journal, when a pull kept half of that rename.
+            if readable(&kept)? && target.try_exists()? { return Ok(!same_file_contents(&target, &kept)? && !same_file_contents(&target, &image)?); }
         }
         Ok(late && !self.ours(root, journal, path, present)?)
     }
@@ -989,6 +991,22 @@ mod tests {
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"old cues".to_vec()), None]);
         assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
+    }
+
+    #[test]
+    fn a_new_library_still_in_the_journal_too_is_not_another_program() {
+        // The stick kept half of the rename that put it in place, and rekordbox then changed some cues.
+        let root = pulled(4, |root, journal| {
+            std::fs::create_dir_all(journal.join(LIBRARY).parent().unwrap()).unwrap();
+            std::fs::hard_link(root.join(LIBRARY), journal.join(LIBRARY)).unwrap();
+        });
+        put(root.path(), CUES, b"theirs");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(root.path().join(CUES)).unwrap().set_modified(later).unwrap();
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"old library".to_vec()), Some(b"theirs".to_vec()), None]);
     }
 
     #[test]
