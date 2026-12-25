@@ -88,6 +88,9 @@ impl HostFile {
     }
 }
 
+/// Where `HEAD /usb/file?hash=1` says what the file's bytes hash to.
+pub const HASH: &str = "x-rbxport-hash";
+
 /// A revision as `/usb/file?rev=` and the partial file's name carry it.
 pub fn tag(revision: &FileRevision) -> String {
     let id = revision.identity.map_or(0, |(_, inode)| inode);
@@ -509,9 +512,10 @@ fn marked(path: &Path) -> Option<String> {
 }
 
 /// The cached copy claims to be the host's file at that revision, and is readable.
+/// Up to version 1.14.1 the host's size and date were all a copy had to say so.
 pub fn fresh(local: &Path, file: &HostFile) -> bool {
-    std::fs::metadata(local).is_ok_and(|meta| meta.is_file() && meta.len() == file.size && meta.permissions().mode() & 0o400 != 0)
-        && marked(local).is_some_and(|mark| mark.split_once(' ').is_some_and(|(revision, _)| revision == tag(&file.revision())))
+    std::fs::metadata(local).is_ok_and(|meta| meta.is_file() && meta.len() == file.size && meta.permissions().mode() & 0o400 != 0
+        && marked(local).map_or_else(|| super::usb::modified_ns(&meta) == file.modified_ns, |mark| mark.split_once(' ').is_some_and(|(revision, _)| revision == tag(&file.revision()))))
 }
 
 /// Copies this run of the app has fetched or read through, with their marks.
@@ -553,20 +557,25 @@ fn sound(local: &Path, quit: impl Fn() -> bool) -> Result<bool, Stop> {
 struct Half {
     have: u64,
     hash: blake3::Hasher,
+    /// It is as long as the file, and has no mark. The host can say whether it is the file.
+    unproven: bool,
 }
 
 /// How much may come before a half is marked again. As much may have to come twice.
 const VOUCH: u64 = 256 * 1024;
 
 impl Half {
-    /// What `part` holds, as far as its mark vouches for it.
-    fn found(part: &Path) -> Self {
+    /// What `part` holds of a file of `size`, as far as its mark vouches for it.
+    fn found(part: &Path, size: u64) -> Self {
         let sound = || {
-            let mark = marked(part)?;
-            let (have, theirs) = mark.split_once(' ')?;
-            let mut half = Self { have: have.parse().ok()?, hash: blake3::Hasher::new() };
-            let read = std::io::copy(&mut std::io::Read::take(std::fs::File::open(part).ok()?, half.have), &mut half.hash).ok()?;
-            (read == half.have && half.hash.finalize().to_hex().as_str() == theirs).then_some(half)
+            let mark = marked(part);
+            let (have, theirs) = match &mark {
+                Some(mark) => mark.split_once(' ').and_then(|(have, hash)| Some((have.parse().ok()?, Some(hash))))?,
+                None => (size, None),
+            };
+            let mut half = Self { have, hash: blake3::Hasher::new(), unproven: theirs.is_none() };
+            let read = std::io::copy(&mut std::io::Read::take(std::fs::File::open(part).ok()?, have), &mut half.hash).ok()?;
+            (read == have && theirs.is_none_or(|theirs| half.hash.finalize().to_hex().as_str() == theirs)).then_some(half)
         };
         sound().unwrap_or_default()
     }
@@ -653,12 +662,17 @@ fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
     let since = Instant::now();
     let _claim = Claim::take(local, &|| session.quit())?;
     if fresh(local, &file) {
-        if sound(local, || session.quit())? {
+        if marked(local).is_none() {
+            // `download` asks the host about it, and marks it.
+            let part = partial(local, &file);
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::hard_link(local, part);
+        } else if sound(local, || session.quit())? {
             return Ok(());
+        } else {
+            tracing::warn!(path = %local.display(), "a copy of the host's file was damaged here, and is fetched again");
         }
-        tracing::warn!(path = %local.display(), "a copy of the host's file was damaged here, and is fetched again");
         // Nobody may read it meanwhile.
-        let _ = std::fs::remove_file(local);
         placeholder(local, &file).map_err(|e| Stop::Failed(AppError::internal(e.to_string())))?;
     }
     let outcome = tauri::async_runtime::block_on(download(session, &file, local, needed, since));
@@ -714,7 +728,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
     };
     let (mut unread, mut filled) = (0, 0);
     let mut silent;
-    let mut half = Half::found(&part);
+    let mut half = Half::found(&part, file.size);
     make_room(local, file.size);
     loop {
         if !(session.stick)() {
@@ -762,7 +776,7 @@ async fn download(session: &Session, file: &HostFile, local: &Path, shown: bool,
 async fn attempt(session: &Session, file: &HostFile, part: &Path, half: &mut Half, here: &(impl Fn(&std::io::Error) -> Stop + Sync), moved: &mut (impl FnMut() + Send)) -> Result<Try, Stop> {
     // What a full disk did not take was counted all the same.
     if std::fs::metadata(part).map_or(0, |meta| meta.len()) < half.have || half.have > file.size {
-        *half = Half::found(part);
+        *half = Half::found(part, file.size);
     }
     if half.have > file.size {
         *half = Half::default();
@@ -777,6 +791,14 @@ async fn attempt(session: &Session, file: &HostFile, part: &Path, half: &mut Hal
         status if status.is_server_error() => Ok(Some(Try::Unreadable)),
         _ => Ok(None),
     };
+    if half.unproven {
+        match unless_cancelled(&|| session.quit(), tokio::time::timeout(session.host.waits.silent, ask(reqwest::Method::HEAD)?.query(&[("hash", "1")]).send())).await? {
+            Ok(Ok(answer)) if answer.status().is_success() && answer.headers().get(HASH).is_some_and(|theirs| theirs.as_bytes() == half.hash.finalize().to_hex().as_bytes()) => return Ok(Try::Done),
+            Ok(Err(_)) => return Ok(Try::Dropped),
+            // Other bytes, or a host that cannot say: an older one, or one that takes too long. The file comes again.
+            _ => *half = Half::default(),
+        }
+    }
     let mut verified_on_get = false;
     if half.have < file.size || file.size == 0 {
         let asked = ask(reqwest::Method::GET)?.header("range", format!("bytes={}-", half.have));
@@ -1176,6 +1198,19 @@ pub mod tests {
 
     /// As after this app, or this Mac, has stopped and started again.
     pub fn restarted() { SOUND.lock().clear(); }
+
+    /// The copies under `cache` that were read through or fetched since the last `restarted`.
+    pub fn looked_at(cache: &Path) -> Vec<PathBuf> {
+        SOUND.lock().keys().filter_map(|path| path.strip_prefix(cache).ok().map(Path::to_path_buf)).collect()
+    }
+
+    /// Leaves `path` as version 1.14.1 did: the host's size and date, and no mark.
+    #[allow(unsafe_code)]
+    pub fn unmark(path: &Path) {
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: both strings end in a nul and outlive the call.
+        assert_eq!(unsafe { libc::removexattr(path.as_ptr(), MARK.as_ptr(), 0) }, 0);
+    }
 
     /// Loses a block of `path` at `at`, as a power cut can: same size, same date, same marks.
     pub fn spoil(path: &Path, at: u64) {

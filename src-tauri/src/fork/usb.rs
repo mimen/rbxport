@@ -382,13 +382,16 @@ pub async fn sync_state<R: Runtime>(State(ctx): State<Ctx<R>>, body: Bytes) -> R
 }
 
 /// Host: `GET /usb/file?path=&rev=`, only what a selection listed, and only
-/// while it is still the file that was listed.
+/// while it is still the file that was listed. `HEAD` with `&hash=1` says what
+/// its bytes hash to, for a client whose own copy has nothing to vouch for it.
 pub async fn file(request: Request) -> Response {
     let path = query_value(request.uri(), "path").map(PathBuf::from);
     let Some(path) = path.filter(|path| SERVED.lock().contains(path)) else {
         return refuse(StatusCode::NOT_FOUND, "notFound", "The host does not serve that file.");
     };
     let listed = query_value(request.uri(), "rev");
+    // Asked once its bytes are read.
+    let still_listed = |path: &Path| listed.as_ref().is_none_or(|listed| rbl_export::incremental::revision_fresh(path).ok().flatten().is_some_and(|now| fetch::tag(&now) == *listed));
     if let Some(listed) = &listed {
         let now = rbl_export::incremental::revision_fresh(&path).ok().flatten();
         if now.is_some_and(|now| fetch::tag(&now) != *listed) {
@@ -415,13 +418,20 @@ pub async fn file(request: Request) -> Response {
             }
             Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
         };
-        if let Some(listed) = &listed {
-            let now = rbl_export::incremental::revision_fresh(&path).ok().flatten();
-            if !now.is_some_and(|now| fetch::tag(&now) == *listed) {
-                return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
-            }
+        if !still_listed(&path) {
+            return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
         }
         return (StatusCode::OK, [("x-rbxport-rev-verified", "1")], bytes).into_response();
+    }
+    if request.method() == axum::http::Method::HEAD && query_value(request.uri(), "hash").is_some() {
+        let read = path.clone();
+        let hash = tokio::task::spawn_blocking(move || std::io::Result::Ok(blake3::Hasher::new().update_reader(std::fs::File::open(read)?)?.finalize().to_hex().to_string())).await;
+        return match hash {
+            Ok(Ok(hash)) if still_listed(&path) => (StatusCode::OK, [(fetch::HASH, hash)]).into_response(),
+            Ok(Ok(_)) => refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host."),
+            Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
+            Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "io", e.to_string()),
+        };
     }
     match ServeFile::new(path).oneshot(request).await {
         Ok(response) => response.map(Body::new),
