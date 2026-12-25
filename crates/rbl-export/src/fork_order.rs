@@ -80,7 +80,9 @@ pub(crate) fn new_folders(
     let known: BTreeSet<&str> = previous.into_iter().flat_map(|manifest| &manifest.tracks).map(|old| old.anlz_dir.as_str()).collect();
     let ready = || tracks.iter().zip(audio).filter_map(|(track, audio)| if let Ok(AudioPreparation::Ready(audio)) = audio { Some((track, audio)) } else { None });
     let songs = ready().filter(|(_, audio)| audio.writes_audio()).filter_map(|(_, audio)| Path::new(&audio.placement.place.audio).parent());
-    let cues = ready().filter(|(track, _)| !track.analysis.is_empty()).map(|(_, audio)| audio.placement.place.anlz_dir.as_str()).filter(|folder| !known.contains(folder)).map(Path::new);
+    // The app names the files of an analysis, and they are read later.
+    let analysed = |track: &SourceTrack| !track.analysis.is_empty() || track.analysis_source.as_ref().is_some_and(|base| base.is_file());
+    let cues = ready().map(|(track, audio)| (track, audio.placement.place.anlz_dir.as_str())).filter(|(track, folder)| !known.contains(folder) && analysed(track)).map(|(_, folder)| Path::new(folder));
     let covers = tracks.iter().any(|track| track.artwork.is_some()).then_some("Artwork");
     let root = Path::new(root_name);
     publication.stage_folders(songs.chain(cues).map(on_stick).chain(covers.into_iter().chain(["rbxport"]).map(|name| root.join(name))))
