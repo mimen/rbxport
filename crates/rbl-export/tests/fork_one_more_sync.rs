@@ -452,23 +452,50 @@ fn an_old_log_never_comes_back_beside_a_database_rekordbox_changed() {
     plays(&stick, &case.after);
 }
 
+/// A sync that replaced both libraries and the analysis files of Song 2, which gets two cues. The libraries have pages to
+/// lose, for the comments are long.
+struct Replaced {
+    /// The stick before that sync, and after it, when nothing is verified yet.
+    was: PathBuf,
+    done: PathBuf,
+    tracks: Vec<SourceTrack>,
+}
+
+impl Replaced {
+    fn new(case: &Case) -> Self {
+        let (stick, was, done, tracks) = (case.at("replaced"), case.at("before it was replaced"), case.at("replaced, not verified"), Self::set(case, "b", 2));
+        copy_tree(&case.at("twin"), &stick);
+        sync(&stick, &Self::set(case, "a", 0), &mut |_| {}).unwrap();
+        copy_tree(&stick, &was);
+        sync(&stick, &tracks, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
+        Self { was, done, tracks }
+    }
+
+    fn set(case: &Case, comment: &str, cues: u8) -> Vec<SourceTrack> {
+        let mut tracks = case.after.clone();
+        for track in &mut tracks { track.comment = comment.repeat(1500); }
+        tracks[1].cues = Some((1..=cues).map(|kind| rbl_anlz::cues::ExportCue { kind, time_ms: 100 * u32::from(kind), ..Default::default() }).collect());
+        tracks
+    }
+
+    /// The analysis file of Song 2 with this name.
+    fn cues(&self, name: &str) -> String {
+        changes(&self.done).into_iter().map(|change| change.path).find(|path| path.ends_with(name)).unwrap()
+    }
+}
+
 /// A repair of the stick can cut a file down, or leave it blank at the end. That is no change another program made, so
 /// a sync that was pulled ends with the whole file, of the old set or the new one.
 #[test]
 fn a_library_or_cues_that_a_repair_cut_never_stay() {
     let case = Case::new();
-    let mut tracks = case.after.clone();
-    // Song 2 gets a cue, and its analysis files are replaced.
-    tracks[1].cues = Some(vec![rbl_anlz::cues::ExportCue { kind: 1, time_ms: 500, ..Default::default() }]);
-    let (stick, done) = (case.at("cued"), case.at("cued, not verified"));
-    copy_tree(&case.at("twin"), &stick);
-    sync(&stick, &tracks, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
-    let steps = changes(&done);
-    let cues = ["ANLZ0000.DAT", "ANLZ0000.EXT"].map(|name| steps.iter().find(|change| change.path.ends_with(name)).unwrap().path.clone());
+    let replaced = Replaced::new(&case);
+    let (done, steps) = (&replaced.done, changes(&replaced.done));
+    let cues = ["ANLZ0000.DAT", "ANLZ0000.EXT"].map(|name| replaced.cues(name));
     let files = [LIBRARIES[0], LIBRARIES[1], cues[0].as_str(), cues[1].as_str()];
     let read = |stick: &Path| files.map(|file| std::fs::read(stick.join(file)).unwrap_or_default());
-    let sets = [read(&case.at("twin")), read(&done)];
-    assert!(sets[0].iter().zip(&sets[1]).all(|(old, new)| old != new), "all four are replaced");
+    let sets = [read(&replaced.was), read(done)];
+    for (file, (old, new)) in files.iter().zip(sets[0].iter().zip(&sets[1])) { assert!(old != new && !old.is_empty(), "{file} is replaced"); }
     assert!(sets.iter().flatten().all(|bytes| bytes[bytes.len().saturating_sub(512)..].iter().any(|byte| *byte != 0)), "no file of ours is blank at the end");
     let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
     let mut wrong = Vec::new();
@@ -477,7 +504,7 @@ fn a_library_or_cues_that_a_repair_cut_never_stay() {
             let said = format!("pulled after change {at} of {}, marked {marked}, {file} {how}", steps.len());
             let stick = case.at("cut");
             if stick.exists() { std::fs::remove_dir_all(&stick).unwrap(); }
-            copy_tree(&done, &stick);
+            copy_tree(done, &stick);
             pull_back(&stick, at, false);
             libraries_kept(&stick);
             if marked { std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap(); }
@@ -489,7 +516,7 @@ fn a_library_or_cues_that_a_repair_cut_never_stay() {
                 "to one cluster" => bytes.truncate(4096),
                 "to half" => bytes.truncate(length / 2),
                 // An EXT ends in a waveform, and a song that ends in silence has a blank one: only more than that is seen.
-                _ => bytes[if file.ends_with(".EXT") { 512 } else { length - length / 4 }..].fill(0),
+                _ => bytes[if file.ends_with(".EXT") { length.min(1024) / 2 } else { length - length / 4 }..].fill(0),
             }
             if bytes == std::fs::read(&place).unwrap() { continue; }
             std::fs::write(&place, bytes).unwrap();
@@ -499,11 +526,67 @@ fn a_library_or_cues_that_a_repair_cut_never_stay() {
             for _ in 0..2 { match rbl_export::before_sync(&stick, None) { Ok(()) => break, Err(error) => errors.push(error.to_string()) } }
             let now = read(&stick);
             if errors.len() > 1 { wrong.push(format!("{said}: {errors:?}")); continue; }
+            if !errors.is_empty() { eprintln!("{said}, refused once: {errors:?}"); }
             if !sets.contains(&now) { wrong.push(format!("{said}: {:?} {errors:?}", files.iter().zip(&now).enumerate().map(|(at, (file, bytes))| format!("{file} {}", if *bytes == sets[0][at] { "old" } else if *bytes == sets[1][at] { "new" } else { "IS NEITHER" })).collect::<Vec<_>>())); continue; }
-            match sync(&stick, &tracks, &mut |_| {}) {
-                Ok(report) if report.verified && media(&stick) == media(&done) => {}
+            match sync(&stick, &replaced.tracks, &mut |_| {}) {
+                Ok(report) if report.verified && media(&stick) == media(done) => {}
                 other => wrong.push(format!("{said}, the next sync: {other:?}")),
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `bytes` of an export.pdb without the rows of one table: well-formed, and a page or more shorter.
+fn with_a_table_empty(bytes: &[u8]) -> Vec<u8> {
+    (0..20).filter_map(|table| rbl_pdb::build::replace_table(bytes, table, &[])).min_by_key(Vec::len).unwrap()
+}
+
+/// `bytes` of an exportLibrary.db without its playlists and comments, packed.
+fn without_playlists(bytes: &[u8]) -> Vec<u8> {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("library.db");
+    std::fs::write(&file, bytes).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.execute_batch("delete from playlist_content; delete from playlist; update content set djComment = ''; vacuum;").unwrap();
+    drop(db);
+    std::fs::read(&file).unwrap()
+}
+
+/// Another program can make a library or a cue file shorter, or leave a page of it blank. That is a change made on the
+/// stick, whatever its clock says, and never passes for a file that was cut.
+#[test]
+fn a_library_or_cues_that_another_program_made_shorter_stay() {
+    let case = Case::new();
+    let (replaced, fewer) = (Replaced::new(&case), case.at("one cue less"));
+    let (done, steps, cues) = (&replaced.done, changes(&replaced.done), replaced.cues("ANLZ0000.DAT"));
+    copy_tree(&replaced.was, &fewer);
+    sync(&fewer, &Replaced::set(&case, "b", 1), &mut |_| {}).unwrap();
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let mut wrong = Vec::new();
+    for (at, marked, clock) in [first, steps.len()].into_iter().flat_map(|at| [false, true].into_iter().flat_map(move |marked| ["right", "wrong"].map(|clock| (at, marked, clock)))) {
+        for (what, file) in [("a shorter library", LIBRARIES[0]), ("a shorter export.pdb", LIBRARIES[1]), ("an export.pdb with a blank page", LIBRARIES[1]), ("a cue less", cues.as_str())] {
+            let said = format!("pulled after change {at} of {}, marked {marked}, {what}, a {clock} clock", steps.len());
+            let stick = case.at("shorter");
+            if stick.exists() { std::fs::remove_dir_all(&stick).unwrap(); }
+            copy_tree(done, &stick);
+            pull_back(&stick, at, false);
+            libraries_kept(&stick);
+            if marked { std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap(); }
+            let place = stick.join(file);
+            let ours = std::fs::read(&place).unwrap();
+            let theirs = match what {
+                "a shorter library" => without_playlists(&ours),
+                "a shorter export.pdb" => with_a_table_empty(&ours),
+                "an export.pdb with a blank page" => { let mut bytes = with_a_table_empty(&ours); bytes.resize(ours.len(), 0); bytes }
+                _ => std::fs::read(fewer.join(file)).unwrap(),
+            };
+            assert_eq!(theirs.len() < ours.len(), !what.contains("blank"), "{said}: {} and {} bytes", theirs.len(), ours.len());
+            std::fs::write(&place, &theirs).unwrap();
+            let time = if clock == "right" { std::time::SystemTime::now() + std::time::Duration::from_secs(60) } else { std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000) };
+            std::fs::File::options().write(true).open(&place).unwrap().set_modified(time).unwrap();
+            let result = rbl_export::before_sync(&stick, None).map_err(|error| error.to_string());
+            if std::fs::read(&place).ok().as_ref() != Some(&theirs) { wrong.push(format!("{said}: it is gone, {result:?}")); }
         }
     }
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
