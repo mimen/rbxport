@@ -19,7 +19,7 @@ use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir};
+use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir, Publication};
 use crate::fork_fast::{is_catalog_or_record, is_manifest, left};
 
 /// Copies `from` to `to` whole, with its time, under another name first, so a
@@ -147,8 +147,9 @@ const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
 pub(crate) const SETTLED: &str = ".settled";
 const ROLLBACK: &str = ".rollback";
-/// Folders on their way to their place.
+/// Folders on their way to their place, and the empty file that is asked for the drive barrier before they go.
 const MADE: &str = ".folder-";
+const BARRIER: &str = ".barrier-";
 
 fn named_after(path: &Path) -> String {
     let hash = path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
@@ -579,10 +580,6 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
 /// Parts an empty folder that a pull left in its place and in the journal, where [`make_folders`] made it.
 /// It is made again when something needs it.
 fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
-    let inside = |folder: &Path, start: &str| -> std::io::Result<Vec<PathBuf>> {
-        let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
-        Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
-    };
     let made = inside(journal, MADE)?;
     if made.is_empty() { return Ok(()); }
     let named = paths.iter().copied().chain(moves.iter().flat_map(|(to, from)| [to.as_path(), from.as_path()]));
@@ -593,6 +590,39 @@ fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<Path
         if same_folder(folder, made) && std::fs::read_dir(folder)?.next().is_none() { part_all(root, journal, &[folder, made])?; }
     }
     Ok(())
+}
+
+/// The folders in `folder` whose names begin with `start`.
+fn inside(folder: &Path, start: &str) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
+}
+
+/// As [`part_made`], for an old stage, which has what [`Publication::make_folders`] made on the stick as well. Gives the
+/// names in it of folders that something was put in since: those are the library's, and stay under both until a Mac
+/// repairs the stick.
+fn part_early(root: &Path, stage: &Path) -> std::io::Result<Vec<PathBuf>> {
+    finish_partings(root, stage)?;
+    let (made, mut shared) = (inside(stage, MADE)?, Vec::new());
+    if made.is_empty() { return Ok(shared); }
+    let mut folders: Vec<PathBuf> = inside(root, "")?.into_iter().filter(|folder| folder.file_name().is_some_and(|name| !name.to_string_lossy().starts_with(".rbxport-"))).collect();
+    for above in folders.clone() {
+        match inside(&above, "") {
+            Ok(below) => folders.extend(below),
+            // macOS has folders at the top of a stick that nobody else may list, and a scrap can't be.
+            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidInput) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for (folder, made) in folders.iter().flat_map(|folder| made.iter().map(move |made| (folder, made))).filter(|(folder, made)| same_folder(folder, made)) {
+        let mut names = Vec::new();
+        for name in [folder, made] { list(name, &mut names)?; }
+        // Finder leaves these in every folder it shows.
+        if !names.iter().all(|name| name.file_name().is_some_and(|name| name == ".DS_Store" || name.as_encoded_bytes().starts_with(b"._"))) { shared.push(made.clone()); continue; }
+        names.extend([folder.clone(), made.clone()]);
+        part_all(root, stage, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
+    Ok(shared)
 }
 
 /// Parts a new folder that a pull left on the stick and in the journal at once.
@@ -892,16 +922,18 @@ const DAMAGED: &str = ".rbxport-damaged-";
 /// on the stick was never taken. macOS 15 will not delete one, and once
 /// another file has that place, deleting the scrap would free it under that
 /// file. So what holds a scrap is put aside for good, with nothing else in it,
-/// for a disk repair to clear. The same goes for two names of one place: see [`part`].
+/// for a disk repair to clear. The same goes for two names of one place, see [`part`],
+/// also when the library has one of them ([`part_early`]).
 pub(crate) fn discard(root: &Path, folder: &Path) {
+    let shared = part_early(root, folder).or_else(|_| inside(folder, MADE)).unwrap_or_default();
     let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
     find_twice(folder, &mut seen, &mut twice);
     let aside = set_aside(folder).unwrap_or_default();
-    twice.extend(aside.iter().filter(|name| aside.iter().any(|other| alike(name, other))).filter_map(|name| place(name)));
+    twice.extend(aside.iter().filter(|name| aside.iter().any(|other| alike(name, other))).chain(&shared).filter_map(|name| place(name)));
     // A pull can leave the folder itself under the name it had before.
-    let shared = std::fs::read_dir(root).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".rbxport-") && one_place(folder, &entry.path()));
-    if twice.is_empty() && !shared && crate::durable::remove_tree(folder).is_ok() { return; }
-    if clear(folder, &|path| refused(path) || place(path).is_some_and(|place| twice.contains(&place))) || shared {
+    let itself = std::fs::read_dir(root).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".rbxport-") && one_place(folder, &entry.path()));
+    if twice.is_empty() && !itself && crate::durable::remove_tree(folder).is_ok() { return; }
+    if clear(folder, &|path| refused(path) || place(path).is_some_and(|place| twice.contains(&place))) || itself {
         if let Ok(name) = free_name(root, DAMAGED) { let _ = std::fs::rename(folder, name); }
     } else {
         let _ = std::fs::remove_dir(folder);
@@ -988,21 +1020,41 @@ impl<'a> Arrivals<'a> {
     }
 }
 
-/// Makes the folder `path` in `root` with those above it. Each is made in the
-/// journal and moved into place, so a half-made one is never on the stick.
+/// Makes the folder `path` in `root` with those above it.
 pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
-    let mut missing: Vec<&Path> = path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).collect();
-    while let Some(dir) = missing.pop() {
-        let made = free_name(journal, MADE)?;
-        std::fs::create_dir(&made)?;
-        left(Some(&made))?;
-        left(Some(journal))?;
-        let to = root.join(dir);
-        rename(&made, &to)?;
+    make_all(root, journal, &[path])
+}
+
+/// Makes folders in `root` with those above them. Each is made in the journal
+/// and moved into place, so a half-made one is never on the stick. The drive
+/// has them all before the first one moves: it could keep a move and not the
+/// folder, and nothing can use such a folder again.
+fn make_all(root: &Path, journal: &Path, paths: &[&Path]) -> std::io::Result<()> {
+    let missing: BTreeSet<&Path> = paths.iter().flat_map(|path| path.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir())).collect();
+    if missing.is_empty() { return Ok(()); }
+    let mut made = Vec::new();
+    for dir in missing {
+        let folder = free_name(journal, MADE)?;
+        std::fs::create_dir(&folder)?;
+        left(Some(&folder))?;
+        made.push((folder, root.join(dir)));
+    }
+    left(Some(journal))?;
+    let barrier = usable(|number| journal.join(format!("{BARRIER}{number}")))?;
+    flush(&std::fs::File::create(barrier)?)?;
+    for (folder, to) in made {
+        rename(&folder, &to)?;
         left(Some(journal))?;
         left(to.parent())?;
     }
     Ok(())
+}
+
+impl Publication {
+    /// Makes folders the library has before anything is published, by way of the stage.
+    pub fn make_folders(&self, folders: &[&Path]) -> std::io::Result<()> {
+        make_all(self.stage().parent().unwrap_or(Path::new(".")), self.stage(), folders)
+    }
 }
 
 /// Makes the folder for what settling moves off the library. On a stick whose first

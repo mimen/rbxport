@@ -129,6 +129,7 @@ fn ours(path: &Path) -> bool {
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
     let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
+    if !plan.edit { publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new))?; }
     let mut there = Files::new();
     walk(root, Path::new(""), &mut there);
     let moved: BTreeSet<PathBuf> = moves.iter().map(|(_, to)| PathBuf::from(to)).collect();
@@ -402,7 +403,6 @@ fn before(plan: &Plan) -> State {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { state.insert(folder.to_owned(), Thing::Folder); }
         state.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    state.insert("PIONEER".into(), Thing::Folder);
     state
 }
 
@@ -606,6 +606,34 @@ fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
     assert!(tried > 0, "no pull left libraries without a record's folder");
 }
 
+/// macOS has folders at the top of a stick that nobody may list, and Finder leaves a file in each folder it shows.
+#[test]
+fn a_folder_of_the_library_is_parted_from_an_old_stage_beside_what_macos_puts_on_a_stick() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let early = |pull: &Pull| !pull.state.contains_key(Path::new(JOURNAL)) && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)));
+    let mut tried = 0;
+    for (pull, shown) in pulled(&plan).into_iter().filter(early).flat_map(|pull| [(pull.state.clone(), false), (pull.state, true)]) {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mut state = pull;
+        state.insert(".Trashes".into(), Thing::Folder);
+        let twice = state.values().find_map(|thing| if let Thing::SameFolder(real) = thing { Some(real.clone()) } else { None }).unwrap();
+        if shown { state.insert(twice.join(".DS_Store"), Thing::File { bytes: Arc::new(b"shown".to_vec()), time: LATE }); }
+        let mut stick = Stick::lay_out(&root, &state);
+        stick.watch = false;
+        let mode = |mode| std::fs::set_permissions(root.join(".Trashes"), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        let (made, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+        mode(0o700);
+        made.unwrap();
+        let left = stick.state();
+        assert!(!left.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) || path.starts_with(&twice)), "shown {shown}: {left:?}");
+        tried += 1;
+    }
+    assert!(tried > 0, "no pull left one in its stage as well");
+}
+
 /// A new song can be lost on its way out of the journal. No library has changed by then, so one that another program
 /// wrote since lists the old songs, and all goes back.
 #[test]
@@ -617,6 +645,23 @@ fn a_song_lost_on_its_way_in_shows_that_a_changed_library_lists_the_old_songs() 
             assert_eq!(follow(pull, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}: {}", plan.name, pull.trail);
         }
         assert!(tried > 0, "{}", plan.name);
+    }
+}
+
+/// An export makes the folders of the library before it publishes anything. Nothing could be put in one half made.
+#[test]
+fn a_pull_never_leaves_a_folder_of_the_library_half_made() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let synced = Mutex::new(HashSet::new());
+    let early: Vec<Pull> = pulled(&plan).into_iter().filter(|pull| !pull.state.contains_key(Path::new(JOURNAL))).collect();
+    for name in ["Contents", "PIONEER", "PIONEER/rekordbox"].map(Path::new) {
+        assert!(early.iter().any(|pull| pull.state.get(name) == Some(&Thing::Folder)), "{}", name.display());
+        assert!(!early.iter().any(|pull| matches!(pull.state.get(name), Some(Thing::Scrap(_)))), "{} is half made", name.display());
+    }
+    assert!(early.iter().any(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))), "no pull left one in its stage as well");
+    for pull in &early {
+        let found = follow(pull, &plan, false, false, &synced);
+        assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
     }
 }
 
