@@ -128,6 +128,30 @@ pub fn back_without(error: &std::io::Error) -> Option<&[PathBuf]> {
     error.get_ref()?.downcast_ref::<BackWithout>().map(|back| &*back.lost)
 }
 
+/// Beside the library, what [`BackWithout`] has to say, until it was said.
+const UNSAID: &str = ".rbxport-lost-";
+
+/// Writes down what the previous library is back without, before the journal goes that shows it.
+/// A stick pulled right then would have a gap that nobody was told of.
+pub(crate) fn before_saying(root: &Path, lost: &[PathBuf]) -> std::io::Result<()> {
+    if lost.is_empty() { return Ok(()); }
+    write_note(root, UNSAID, &serde_json::to_vec(lost)?).map(drop)
+}
+
+/// The error that names `lost` and all that was not said before, or `Ok` when there is nothing to say.
+pub(crate) fn say(root: &Path, mut lost: Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()? {
+        if !entry.file_name().to_string_lossy().starts_with(UNSAID) || refused(&entry.path()) { continue; }
+        // One that does not read was pulled while it was written, and the journal was still there to tell.
+        lost.extend(serde_json::from_slice::<Vec<PathBuf>>(&std::fs::read(entry.path())?).unwrap_or_default());
+        remove(&entry.path())?;
+        sync_dir(root)?;
+    }
+    lost.sort();
+    lost.dedup();
+    if lost.is_empty() { Ok(()) } else { Err(std::io::Error::other(BackWithout { lost })) }
+}
+
 // ---- What recovery keeps in the journal ----
 
 /// Files on their way out of the journal. Each has a second copy elsewhere in it until it has arrived.
@@ -874,9 +898,14 @@ pub(crate) fn lock_file(root: &Path) -> PathBuf {
 
 // ---- A journal under two names ----
 
-/// The other names of a journal, see [`one_journal`].
+/// How the other names of a journal begin, see [`one_journal`].
+fn also(journal: &Path) -> String {
+    format!("{}-also-", journal.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// The other names of a journal.
 fn others(journal: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let start = format!("{}-", journal.file_name().unwrap_or_default().to_string_lossy());
+    let start = also(journal);
     let mut found = Vec::new();
     for entry in std::fs::read_dir(journal.parent().unwrap_or(Path::new(".")))? {
         let entry = entry?;
@@ -885,9 +914,19 @@ fn others(journal: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Whether a publication waits for recovery, under whatever name.
+/// Whether the journal `name` waits for recovery in `root`, under whatever name.
+#[must_use]
+pub fn recovery_pending(root: &Path, name: &str) -> bool {
+    let journal = root.join(name);
+    journal.exists() || others(&journal).is_ok_and(|others| !others.is_empty())
+}
+
+/// As [`recovery_pending`], or a recovery has still to say what it lost.
 pub(crate) fn pending(journal: &Path) -> std::io::Result<bool> {
-    Ok(journal.try_exists()? || journal.parent().is_some_and(Path::is_dir) && !others(journal)?.is_empty())
+    if journal.try_exists()? { return Ok(true); }
+    let Some(root) = journal.parent().filter(|root| root.is_dir()) else { return Ok(false) };
+    let unsaid = std::fs::read_dir(root)?.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(UNSAID) && !refused(&entry.path()));
+    Ok(unsaid || !others(journal)?.is_empty())
 }
 
 /// Sees to it that the journal is found again, before recovery changes anything in it.
@@ -896,7 +935,7 @@ pub(crate) fn pending(journal: &Path) -> std::io::Result<bool> {
 /// repairs the stick only one of the two names stays, and a stage or a finished journal is deleted. So the
 /// other name becomes one that is known for a journal's, and `journal` gets its name back when that is lost.
 pub(crate) fn one_journal(root: &Path, journal: &Path) -> std::io::Result<()> {
-    let start = format!("{}-", journal.file_name().unwrap_or_default().to_string_lossy());
+    let start = also(journal);
     if !journal.try_exists()? {
         let Some(other) = others(journal)?.pop() else { return Ok(()) };
         rename(&other, journal)?;
