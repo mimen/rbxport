@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::future::Future;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
@@ -872,4 +873,85 @@ async fn what_one_cue_costs_on_the_wire() {
     let whole = totals[1].1 + (500 - totals[1].0) * each;
     println!("{each} bytes for each song more, so {whole} for 500");
     assert!(whole < 5_000_000);
+}
+
+/// Gives this process the 256 files that launchd gives an app.
+#[allow(unsafe_code)]
+fn as_launchd_does() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls get a live struct of their own.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+        limit.rlim_cur = 256;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+    }
+}
+
+fn open_files() -> usize {
+    std::fs::read_dir("/dev/fd").unwrap().count()
+}
+
+/// The most files open at once while `work` runs, looked at every millisecond.
+async fn peak<T>(work: impl Future<Output = T>) -> (usize, T) {
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = std::thread::spawn({ let over = Arc::clone(&over); move || {
+        let mut most = 0;
+        while !over.load(Ordering::Relaxed) {
+            most = most.max(open_files());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        most
+    } });
+    let done = work.await;
+    over.store(true, Ordering::Relaxed);
+    (watching.join().unwrap(), done)
+}
+
+/// Counts in a process of its own, for every test here shares one. Host and client are both in it.
+#[test]
+fn syncs_leave_no_file_open() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fork::usb::faults::counting_open_files", "--ignored", "--nocapture"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    println!("{said}");
+    assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by syncs_leave_no_file_open"]
+async fn counting_open_files() {
+    as_launchd_does();
+    println!("{} open at first", open_files());
+    let world = World::new(|_, _| None).await;
+    let song = |i: usize| world.dir.path().join(format!("music/Träck {i}.wav"));
+    let mut after = Vec::new();
+    for round in 0..8_usize {
+        wav(&song(round % N), 60 + round as u8);
+        load(&world.state, &world.location);
+        if round % 4 == 3 { let _ = std::fs::remove_dir_all(world.cache()); }
+        let (most, outcome) = peak(world.sync()).await;
+        outcome.unwrap();
+        // The cache is tidied behind the sync.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        after.push((most, open_files()));
+    }
+    println!("most during, and after, each of {} syncs: {after:?}", after.len());
+
+    // Two sticks at once, everything fetched anew, and a page that scrolls covers.
+    let _ = std::fs::remove_dir_all(world.cache());
+    let sticks = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let args: SyncArgs = serde_json::from_value(serde_json::json!({ "playlists": [fixture::playlist_id(0)], "destinations": sticks.each_ref().map(|s| s.path()) })).unwrap();
+    let (app, host, base) = (world.client.handle().clone(), world.host.clone(), world.host.base.clone());
+    let page = async move {
+        let client = reqwest::Client::new();
+        for _ in 0..20 {
+            let covers = (0..32).map(|n| client.get(format!("{base}/artwork/{}", fixture::track_id(n % N))).header("authorization", "Bearer t").send());
+            for cover in futures_util::future::join_all(covers).await { cover.unwrap().bytes().await.unwrap(); }
+        }
+    };
+    let (most, (reports, ())) = peak(async { tokio::join!(async { tokio::task::spawn_blocking(move || sync_devices(&app, &host, &args)).await.unwrap().unwrap() }, page) }).await;
+    assert!(reports.iter().all(|report| report.report.is_some()), "{reports:?}");
+    println!("two sticks and a page of covers: {most} at most");
+    assert!(after[7].1 <= after[1].1 + 2, "they grow: {after:?}");
+    assert!(most < 150, "{most} of the 256 an app gets, and the app itself needs some");
 }
