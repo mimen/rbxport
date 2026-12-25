@@ -120,6 +120,19 @@ impl World {
         tokio::task::spawn_blocking(move || sync_devices(&app, &host, &args).unwrap().remove(0)).await.unwrap()
     }
 
+    /// A press of the button at the library's own Mac, with the stick in there.
+    async fn press_there(&self, delete: bool) -> AppResult<ExportReportDto> {
+        let (app, state, stick) = (self.app.handle().clone(), Arc::clone(&self.state), self.stick.path().to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let (library, share) = (state.library().unwrap(), state.share_root());
+            let chosen = ExportSelection::from_playlists(&state, &library, &share, &[fixture::playlist_id(0)], false).unwrap();
+            let reservation = reserve_export(&app, &stick, None).unwrap();
+            let volume = rbl_core::durable::VolumeIdentity::capture(&stick).unwrap();
+            chosen.for_stick_inspected(&state, &library, &share, &stick, delete, Some(&volume))
+                .and_then(|chosen| write_export_registered(&app, &stick, &chosen, None, None, &reservation))
+        }).await.unwrap()
+    }
+
     /// Fills another stick at the host, as upstream does.
     async fn twin(&self) -> (AppResult<ExportReportDto>, tempfile::TempDir) {
         let twin = tempfile::tempdir().unwrap();
@@ -890,16 +903,7 @@ async fn a_record_that_never_reads_is_told_with_the_way_out() {
         told.push((format!("another Mac, {more}"), said.error));
     }
     for delete in [false, true] {
-        let (app, state, stick) = (world.app.handle().clone(), Arc::clone(&world.state), world.stick.path().to_path_buf());
-        let said = tokio::task::spawn_blocking(move || {
-            let (library, share) = (state.library().unwrap(), state.share_root());
-            let chosen = ExportSelection::from_playlists(&state, &library, &share, &[fixture::playlist_id(0)], false).unwrap();
-            let reservation = reserve_export(&app, &stick, None).unwrap();
-            let volume = rbl_core::durable::VolumeIdentity::capture(&stick).unwrap();
-            chosen.for_stick_inspected(&state, &library, &share, &stick, delete, Some(&volume))
-                .and_then(|chosen| write_export_registered(&app, &stick, &chosen, None, None, &reservation))
-        }).await.unwrap();
-        told.push((format!("the library's own Mac, delete {delete}"), said.err().map(|e| e.full_message())));
+        told.push((format!("the library's own Mac, delete {delete}"), world.press_there(delete).await.err().map(|e| e.full_message())));
     }
     for (way, said) in &told { println!("{way}: {said:?}"); }
     assert_eq!(contents(world.stick.path()), before, "none of them changed the stick");
@@ -912,6 +916,43 @@ async fn a_record_that_never_reads_is_told_with_the_way_out() {
     }
     let outcome = world.sync().await;
     world.as_the_host_would(&outcome, "after a format").await;
+}
+
+/// Runs in the process of the test below, where each read of the record fails while the file `FAIL_ARM` is there.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_drive_in_a_process_of_its_own() {
+    let Some(arm) = std::env::var_os("FAIL_ARM") else { return };
+    let world = World::new(|_, _| None).await;
+    assert_eq!(world.press(serde_json::json!({})).await.error, None);
+    std::fs::write(&arm, b"").unwrap();
+    let told = [world.press_there(false).await.unwrap_err().full_message(), world.press(serde_json::json!({})).await.error.unwrap()];
+    std::fs::remove_file(&arm).unwrap();
+    std::fs::write(std::env::var_os("SAID").unwrap(), told.join("\n")).unwrap();
+}
+
+/// A bad block under the record. The app says of such a drive that it needs a check before the next sync, so what
+/// comes after that must not say to sync again first.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_person_reads_of_a_record_on_a_failing_drive_fits_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (source, shim, said) = (root.join("failing_calls.c"), root.join("failing_calls.dylib"), root.join("said"));
+    std::fs::write(&source, include_str!("../../../crates/rbl-export/tests/fork_common/failing_calls.c")).unwrap();
+    assert!(std::process::Command::new("cc").args(["-dynamiclib", "-w", "-o"]).args([&shim, &source]).status().unwrap().success());
+    let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "fork::usb::faults::a_failing_drive_in_a_process_of_its_own"])
+        .env("DYLD_INSERT_LIBRARIES", &shim).env("TMPDIR", &root).env("FAIL_ROOT", &root).env("FAIL_ARM", root.join("arm"))
+        .env("FAIL_NAME", "/PIONEER/rbxport/manifest.json").env("FAIL_WITH", "5").env("SAID", &said).output().unwrap();
+    let told = std::fs::read_to_string(&said).unwrap_or_else(|_| panic!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)));
+    println!("{told}");
+    let (here, client) = told.split_once('\n').unwrap();
+    assert_eq!(here, "An error occurred while exporting: the USB drive could not read or write its data. \
+        The drive may be failing, or it lost power for a moment. Copy anything you need off it and check it with \
+        Disk Utility First Aid (Mac) or Error checking (Windows) before syncing to it again. \
+        (The USB's record of its last sync could not be read, so RBXport stopped there. If this comes back after a disk check, \
+        format the USB, which erases everything on it, and sync again. (Input/output error (os error 5)))");
+    assert!(client.starts_with("A file on the USB could not be read, so RBXport stopped there. Sync again. If this comes back, format the USB") && client.contains("(os error 5)"), "{client}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -932,6 +973,21 @@ async fn a_pulled_stick_is_said_in_plain_words_at_any_moment() {
         let said = outcome.unwrap_err().message;
         assert!(said.starts_with("The USB was disconnected during the sync."), "pulled at request {at}: {said}");
     }
+}
+
+/// Pulled in the check after the switch, which asks again for a file that it lost track of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_pulled_in_the_check_after_the_switch_is_said_to_be_pulled() {
+    let world = World::new(|_, _| None).await;
+    let (stick, away) = (world.stick.path().to_path_buf(), world.stick.path().with_extension("pulled"));
+    let (here, there) = (stick.clone(), away.clone());
+    tauri::Listener::listen_any(&world.app, "export:progress", move |event| if event.payload().contains("finalizing") { let _ = std::fs::rename(&here, &there); });
+    let said = world.press_there(false).await;
+    assert!(away.exists(), "it got to the check");
+    std::fs::rename(&away, &stick).unwrap();
+    let said = said.unwrap_err().full_message();
+    println!("{said}");
+    assert!(said.starts_with("The USB was disconnected during the sync.") && !said.contains("lost track"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
