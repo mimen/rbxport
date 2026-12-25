@@ -12,6 +12,7 @@
 //! that forgot to call fails instead of copying zeros.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
@@ -43,12 +44,27 @@ struct Registry {
 
 static SOURCES: LazyLock<RwLock<Registry>> = LazyLock::new(Default::default);
 
-fn sources() -> RwLockReadGuard<'static, Registry> {
-    SOURCES.read().unwrap_or_else(PoisonError::into_inner)
+thread_local! {
+    /// Whether this thread fills a stick from another Mac. Another thread may
+    /// fill one from this Mac's own library at the same time, and its songs
+    /// can have the very paths the other Mac's have.
+    static REMOTE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Says that `local` stands for the file `name` on the host, at `revision`.
+/// The files registered, for the thread that registered some. For any other there are none.
+fn sources() -> Option<RwLockReadGuard<'static, Registry>> {
+    REMOTE.get().then(|| SOURCES.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Says that this thread is done filling a stick from another Mac.
+pub fn leave() {
+    REMOTE.set(false);
+}
+
+/// Says that `local` stands for the file `name` on the host, at `revision`,
+/// for what this thread exports until it says [`leave`].
 pub fn register(local: PathBuf, name: PathBuf, revision: FileRevision, probe: Option<AudioProperties>, fetch: Fetch) {
+    REMOTE.set(true);
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
     sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
     sources.local.insert(local, Source { name, held: Some((revision, fetch)), probe });
@@ -56,6 +72,7 @@ pub fn register(local: PathBuf, name: PathBuf, revision: FileRevision, probe: Op
 
 /// Says that `local` stands for `name`, which the host does not have.
 pub fn missing(local: PathBuf, name: PathBuf) {
+    REMOTE.set(true);
     let mut sources = SOURCES.write().unwrap_or_else(PoisonError::into_inner);
     sources.named.insert(name.to_string_lossy().into_owned(), local.clone());
     sources.local.insert(local, Source { name, held: None, probe: None });
@@ -68,16 +85,16 @@ pub fn clear() {
 }
 
 pub(crate) fn probe(local: &Path) -> Option<AudioProperties> {
-    sources().local.get(local)?.probe.clone()
+    sources()?.local.get(local)?.probe.clone()
 }
 
 pub(crate) fn revision(local: &Path) -> Option<FileRevision> {
-    sources().local.get(local)?.held.as_ref().map(|(revision, _)| revision.clone())
+    sources()?.local.get(local)?.held.as_ref().map(|(revision, _)| revision.clone())
 }
 
 /// Call before reading a source. Free for a path that is not registered.
 pub(crate) fn ready(local: &Path) -> std::io::Result<()> {
-    let fetch = sources().local.get(local).and_then(|source| source.held.as_ref()).map(|(_, fetch)| Arc::clone(fetch));
+    let fetch = sources().and_then(|sources| sources.local.get(local)?.held.as_ref().map(|(_, fetch)| Arc::clone(fetch)));
     fetch.map_or(Ok(()), |fetch| fetch(local))
 }
 
@@ -100,7 +117,7 @@ pub(crate) fn fetch_changed(tracks: &[SourceTrack], previous: Option<&Manifest>)
 
 /// What the host calls this file, for anything recorded or hashed.
 pub(crate) fn name(local: &Path) -> Cow<'_, Path> {
-    sources().local.get(local).map_or(Cow::Borrowed(local), |source| Cow::Owned(source.name.clone()))
+    sources().and_then(|sources| Some(sources.local.get(local)?.name.clone())).map_or(Cow::Borrowed(local), Cow::Owned)
 }
 
 fn rename(path: &mut PathBuf) {
@@ -111,7 +128,7 @@ fn rename(path: &mut PathBuf) {
 
 /// `tracks` as the host names them, for the request a stick is compared by.
 pub(crate) fn named(tracks: &[SourceTrack]) -> Cow<'_, [SourceTrack]> {
-    if sources().local.is_empty() {
+    if sources().is_none_or(|sources| sources.local.is_empty()) {
         return Cow::Borrowed(tracks);
     }
     Cow::Owned(tracks.iter().cloned().map(|mut track| {
@@ -150,7 +167,7 @@ pub(crate) fn structure(manifest: &Manifest) -> Option<String> {
 
 /// A record read from a stick, with this Mac's paths for the host's.
 pub(crate) fn localize(manifest: &mut Manifest) {
-    let named = sources().named.clone();
+    let named = sources().map(|sources| sources.named.clone()).unwrap_or_default();
     if !named.is_empty() {
         translate(manifest, |name| named.get(name).map(|local| local.to_string_lossy().into_owned()));
     }
@@ -158,7 +175,7 @@ pub(crate) fn localize(manifest: &mut Manifest) {
 
 /// A record about to be written, with the host's paths for this Mac's.
 pub(crate) fn published(manifest: &Manifest) -> Cow<'_, Manifest> {
-    let names: HashMap<String, String> = sources().local.iter()
+    let names: HashMap<String, String> = sources().iter().flat_map(|sources| &sources.local)
         .map(|(local, source)| (local.to_string_lossy().into_owned(), source.name.to_string_lossy().into_owned())).collect();
     if names.is_empty() {
         return Cow::Borrowed(manifest);

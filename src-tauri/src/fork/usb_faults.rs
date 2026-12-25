@@ -706,3 +706,22 @@ async fn whatever_changed_since_the_last_sync_arrives_over_a_slow_line() {
         assert_eq!(contents(world.stick.path()), new, "{format:?}: over a slow line");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stick_filled_from_this_macs_own_library_meanwhile_is_not_touched_by_the_hosts() {
+    let world = World::new(|_, _| None).await;
+    // Host and client are one Mac here, so its own songs have the very paths the other library's have.
+    let own = tempfile::tempdir().unwrap();
+    world.fill_there(own.path(), None).await.unwrap();
+    // Another stick is still being filled from the host.
+    let _busy = fetch::hold(vec![("/elsewhere".into(), "1".into())], &std::sync::atomic::AtomicBool::new(false)).unwrap().unwrap();
+    world.sync().await.unwrap();
+    // A new recording under an old grid. Its cues and grid may not fit any more, which has to be said.
+    wav(&world.dir.path().join("music/Träck 0.wav"), 77);
+    load(&world.state, &world.location);
+    let there = world.fill_there(own.path(), None).await;
+    assert_eq!(said(&there), "skipped [], failed 0, warned [(\"Träck 0\", \"analysis-stale\")], verified true");
+    let here = world.sync().await;
+    assert_eq!(said(&here), said(&there));
+    assert_eq!(held(world.stick.path()), held(own.path()));
+}
