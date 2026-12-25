@@ -8,25 +8,24 @@
 //! can leave ([`State`]), and any of them can be laid out again as a folder.
 //!
 //! What FAT does and a Mac's own disk does not is played here too:
-//! - Two names a pull left for one file share its place. Removing either
-//!   frees it, so the other one reads as rubbish from then on ([`FREED`]).
-//! - A folder can stand under two names, and is then the same folder.
+//! - Two names a pull left for one file, or one folder, share its place.
+//!   Nothing may remove either: that frees the place, and FAT32 then has a
+//!   name that nothing removes, for a place that something new can take. The
+//!   next repair can cut that down. So it counts as [`Stick::harm`].
 //! - What was being made can stay as a name that answers EINVAL to all.
 #![allow(unsafe_code, unused_unsafe)]
 // `open` and `fcntl` below spell out where arm64 passes a variable argument. Newer Rust checks for the C form.
 #![allow(unknown_lints, invalid_runtime_symbol_definitions)]
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
-
-/// What a file reads as once its place was freed under it.
-pub const FREED: &[u8] = b"freed: anything may stand here by now";
 
 /// Times are fixed, so that equal states are equal, and lie in the order a real sync gives them.
 pub const OLD: u64 = 1_600_000_000;
@@ -88,8 +87,6 @@ struct Change {
     folder: u64,
     name: OsString,
     to: Option<u64>,
-    /// Another name stood for the file that lost this one.
-    frees: Option<u64>,
 }
 
 /// How to treat what was not flushed itself when its name was kept.
@@ -113,7 +110,6 @@ pub struct Stick {
     pending: Vec<Change>,
     files: BTreeMap<u64, (Arc<Vec<u8>>, u64)>,
     whole: BTreeSet<u64>,
-    freed: BTreeSet<u64>,
     /// What still fits of kept copies, as [`weight`] counts; `None` for plenty.
     pub room: Option<usize>,
     /// The time a rewritten record gets.
@@ -121,10 +117,7 @@ pub struct Stick {
     pub watch: bool,
     /// The name whose making starts the watch.
     pub watch_from: Option<PathBuf>,
-    /// How often new bytes took a place, and where that count stood when a file was freed under its other name.
-    written: usize,
-    freed_at: BTreeMap<u64, usize>,
-    /// Removals that would have freed a place something new had taken.
+    /// Removals of one of two names for one place.
     pub harm: Vec<String>,
     seen: HashSet<State>,
     pub states: Vec<(State, String)>,
@@ -133,6 +126,8 @@ pub struct Stick {
 }
 
 thread_local! {
+    /// A name as recovery may spell it, and as the stick has it. A Mac finds a file by either.
+    pub static SPELLED: Cell<Option<[&'static str; 2]>> = const { Cell::new(None) };
     static ON: Cell<bool> = const { Cell::new(false) };
     static STICK: RefCell<Option<Stick>> = const { RefCell::new(None) };
 }
@@ -178,8 +173,8 @@ impl Stick {
         }
         let mut stick = Self {
             root: root.to_owned(), twins, scraps, stands_for: BTreeMap::new(), scrap_nodes: BTreeMap::new(), flushed: BTreeMap::new(),
-            pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: None, intent: INTENT,
-            watch: true, watch_from: None, written: 0, freed_at: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
+            pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: None, intent: INTENT,
+            watch: true, watch_from: None, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: "start".into(),
         };
         for (twin, real) in &stick.twins {
             stick.stands_for.insert(node(twin).unwrap(), node(real).unwrap());
@@ -225,10 +220,9 @@ impl Stick {
     /// Where `path` really is, for a path that leads through a doubled folder. `None` through a scrap.
     fn real(&self, path: &Path) -> Option<PathBuf> {
         let mut path = path.to_owned();
-        for (twin, real) in &self.twins {
-            if let Ok(rest) = path.strip_prefix(twin) {
-                path = if rest.as_os_str().is_empty() { real.clone() } else { real.join(rest) };
-            }
+        // A doubled folder can hold another.
+        while let Some((twin, real)) = self.twins.iter().find(|(twin, _)| path.starts_with(twin)) {
+            moved(&mut path, twin, real);
         }
         (!path.ancestors().any(|at| self.scraps.contains(at))).then_some(path)
     }
@@ -252,40 +246,33 @@ impl Stick {
     fn made(&mut self, path: &Path) {
         let (slot, id) = (self.slot(path), self.id(path));
         if self.now(&slot) != id {
-            self.pending.push(Change { folder: slot.0, name: slot.1, to: id, frees: None });
+            self.pending.push(Change { folder: slot.0, name: slot.1, to: id });
         }
     }
 
-    fn change(&mut self, (folder, name): (u64, OsString), to: Option<u64>, frees: Option<u64>) {
-        self.pending.push(Change { folder, name, to, frees });
+    fn change(&mut self, (folder, name): (u64, OsString), to: Option<u64>) {
+        self.pending.push(Change { folder, name, to });
     }
 
-    /// Frees the place of the file at `path` if another name stands for it too.
-    fn free(&mut self, path: &Path) -> Option<u64> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if meta.is_file() && std::fs::read(path).is_ok_and(|bytes| bytes == FREED) && self.written > self.freed_at.get(&meta.ino()).copied().unwrap_or(0) {
-            self.harm.push(format!("{} is removed after its place was taken again", path.strip_prefix(&self.root).unwrap_or(path).display()));
-        }
-        if !meta.is_file() || meta.nlink() < 2 {
-            return None;
-        }
-        self.freed_at.insert(meta.ino(), self.written);
-        let (file, time) = (std::fs::File::options().write(true).open(path).unwrap(), meta.modified().unwrap());
-        file.set_len(0).unwrap();
-        file.write_all_at(FREED, 0).unwrap();
-        file.set_modified(time).unwrap();
-        Some(meta.ino())
+    /// The name `path` goes, and its place with it, though another name may still stand for that. An empty file has none.
+    fn frees(&mut self, path: &Path) {
+        let twice = path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.nlink() > 1) || self.twins.iter().any(|(twin, real)| twin == path || real == path);
+        if twice { self.harm.push(format!("{} goes, and its place has another name", path.strip_prefix(&self.root).unwrap_or(path).display())); }
     }
 
-    /// A file that goes leaves its room, once.
+    /// A file that goes leaves its room.
     fn gives_room(&mut self, path: &Path) {
-        if let (Some(room), Ok(bytes)) = (&mut self.room, std::fs::read(path)) {
-            if bytes != FREED { *room += weight(&bytes); }
-        }
+        if let (Some(room), Ok(bytes)) = (&mut self.room, std::fs::read(path)) { *room += weight(&bytes); }
+    }
+
+    /// The file at `path` is about to be cut to `size`, under all its names.
+    fn cut(&mut self, path: &Path, size: usize) {
+        if let (Some(room), Ok(bytes)) = (&mut self.room, std::fs::read(path)) { *room += weight(&bytes).saturating_sub(weight(&bytes[..size.min(bytes.len())])); }
     }
 
     /// The file at `path` is about to be written over: it is not whole until it is flushed again.
     fn emptied(&mut self, path: &Path) {
+        self.frees(path);
         if let Some(id) = self.real(path).filter(|path| path.is_file()).and_then(|path| self.id(&path)) {
             self.whole.remove(&id);
             self.files.insert(id, (Arc::default(), LATE));
@@ -302,10 +289,9 @@ impl Stick {
         let Some(id) = self.id(&from) else { return Err(ENOENT) };
         if !to.parent().is_some_and(Path::is_dir) { return Err(ENOENT); }
         if !from.is_dir() { self.made(&from); }
-        let mut frees = None;
         if to.symlink_metadata().is_ok() {
             self.gives_room(&to);
-            frees = self.free(&to);
+            self.frees(&to);
             if self.id(&to) == Some(id) {
                 std::fs::remove_file(&to).unwrap();
             }
@@ -317,8 +303,8 @@ impl Stick {
         }
         self.scraps = std::mem::take(&mut self.scraps).into_iter().map(|mut path| { moved(&mut path, &from, &to); path }).collect();
         if to.ends_with("publication.json") { if let Some(file) = self.files.get_mut(&id) { file.1 = self.intent; } }
-        self.change(taken, Some(id), frees);
-        self.change(left, None, None);
+        self.change(taken, Some(id));
+        self.change(left, None);
         self.told("rename to", &to);
         self.watch |= self.watch_from.as_ref() == Some(&to);
         Ok(())
@@ -329,10 +315,10 @@ impl Stick {
         if path.symlink_metadata().is_err() { return Err(ENOENT); }
         if !path.is_dir() { self.made(&path); }
         self.gives_room(&path);
-        let frees = self.free(&path);
+        self.frees(&path);
         std::fs::remove_file(&path).map_err(code)?;
         let slot = self.slot(&path);
-        self.change(slot, None, frees);
+        self.change(slot, None);
         self.told("remove", &path);
         Ok(())
     }
@@ -341,11 +327,11 @@ impl Stick {
         let Some(path) = self.real_name(path) else { return Err(EINVAL) };
         let real = self.real(&path).unwrap();
         if std::fs::read_dir(&real).map_err(code)?.next().is_some() { return Err(ENOTEMPTY); }
+        self.frees(&path);
         std::fs::remove_dir(&path).map_err(code)?;
-        // What is left of a doubled folder is an empty one nobody may write in.
         self.twins.retain(|(twin, real)| *twin != path && *real != path);
         let slot = self.slot(&path);
-        self.change(slot, None, None);
+        self.change(slot, None);
         self.told("remove folder", &path);
         Ok(())
     }
@@ -354,7 +340,7 @@ impl Stick {
         let Some(path) = self.real_name(path) else { return Err(EINVAL) };
         make(&path)?;
         let (slot, id) = (self.slot(&path), self.id(&path));
-        self.change(slot, id, None);
+        self.change(slot, id);
         self.told("make folder", &path);
         Ok(())
     }
@@ -388,11 +374,9 @@ impl Stick {
                     Some(to) => names.insert(change.name, to),
                     None => names.remove(&change.name),
                 };
-                self.freed.extend(change.frees);
             }
         } else {
             self.keep(id, path);
-            if self.files[&id].0.len() > 0 { self.written += 1; }
         }
     }
 
@@ -400,13 +384,13 @@ impl Stick {
     fn look(&mut self) {
         // Per name, what it can stand for: what is flushed, and after each change since. A file
         // that takes a name over leaves a moment in between when nothing has it.
-        let mut slots: BTreeMap<(u64, OsString), Vec<(Option<u64>, Option<u64>)>> = BTreeMap::new();
+        let mut slots: BTreeMap<(u64, OsString), Vec<Option<u64>>> = BTreeMap::new();
         for change in &self.pending {
             let key = (change.folder, change.name.clone());
             let before = self.flushed.get(&key.0).and_then(|names| names.get(&key.1)).copied();
-            let values = slots.entry(key).or_insert_with(|| vec![(before, None)]);
-            if values.last().unwrap().0.is_some() && change.to.is_some() { values.push((None, change.frees)); }
-            values.push((change.to, change.frees));
+            let values = slots.entry(key).or_insert_with(|| vec![before]);
+            if values.last().unwrap().is_some() && change.to.is_some() { values.push(None); }
+            values.push(change.to);
         }
         let sizes: Vec<usize> = slots.values().map(Vec::len).collect();
         let mut picks: Vec<Vec<usize>> = Vec::new();
@@ -426,19 +410,18 @@ impl Stick {
             }
         }
         for pick in picks {
-            let (mut names, mut freed) = (self.flushed.clone(), self.freed.clone());
+            let mut names = self.flushed.clone();
             for (((folder, name), values), at) in slots.iter().zip(&pick) {
                 let names = names.entry(*folder).or_default();
-                match values[*at].0 {
+                match values[*at] {
                     Some(id) => names.insert(name.clone(), id),
                     None => names.remove(name),
                 };
-                freed.extend(values[1..=*at].iter().filter_map(|(_, frees)| *frees));
             }
             for unflushed in [Unflushed::Whole, Unflushed::Empty, Unflushed::Scrap] {
                 let mut state = State::new();
                 let mut places = BTreeMap::new();
-                let any = self.draw(&names, &freed, self.id(&self.root).unwrap(), Path::new(""), unflushed, &mut places, &mut state);
+                let any = self.draw(&names, self.id(&self.root).unwrap(), Path::new(""), unflushed, &mut places, &mut state);
                 if self.seen.insert(state.clone()) {
                     self.states.push((state, format!("{} {pick:?} {}", self.last, match unflushed { Unflushed::Whole => "", Unflushed::Empty => "empty", Unflushed::Scrap => "scrap" })));
                 }
@@ -448,8 +431,7 @@ impl Stick {
     }
 
     /// Draws a folder into `state`; `true` if it met anything not flushed itself.
-    #[allow(clippy::too_many_arguments)]
-    fn draw(&self, names: &BTreeMap<u64, BTreeMap<OsString, u64>>, freed: &BTreeSet<u64>, folder: u64, at: &Path, unflushed: Unflushed, places: &mut BTreeMap<u64, PathBuf>, state: &mut State) -> bool {
+    fn draw(&self, names: &BTreeMap<u64, BTreeMap<OsString, u64>>, folder: u64, at: &Path, unflushed: Unflushed, places: &mut BTreeMap<u64, PathBuf>, state: &mut State) -> bool {
         let mut any = false;
         let mut plain: BTreeMap<OsString, u64> = BTreeMap::new();
         // Names that hold a number or chance are numbered in their order.
@@ -457,7 +439,7 @@ impl Stick {
             let text = name.to_string_lossy();
             // This one holds a time, by which nothing another program wrote is told from the stick's own here.
             if text.starts_with(".seen-") { plain.insert(".seen-1799999999".into(), *id); continue; }
-            let name = [".tmp", ".rbxport-staging-", ".rbxport-retired-", ".rbxport-damaged-", ".parting-", ".theirs-", ".folder-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
+            let name = [".tmp", ".rbxport-staging-", ".rbxport-publication-also-", ".rbxport-retired-", ".rbxport-damaged-", ".rbxport-lost-", ".parting-", ".twice-", ".theirs-", ".folder-"].iter().find(|start| text.starts_with(**start)).map_or_else(|| name.clone(), |start| {
                 (1..).map(|n| OsString::from(format!("{start}{n}"))).find(|name| !plain.contains_key(name)).unwrap()
             });
             plain.insert(name, *id);
@@ -482,11 +464,10 @@ impl Stick {
             } else if folder {
                 state.insert(path.clone(), Thing::Folder);
                 if whole || unflushed == Unflushed::Whole {
-                    any |= self.draw(names, freed, id, &path, unflushed, places, state);
+                    any |= self.draw(names, id, &path, unflushed, places, state);
                 }
             } else {
                 let (bytes, time) = self.files.get(&id).cloned().unwrap_or_else(|| (Arc::default(), LATE));
-                let bytes = if freed.contains(&id) { Arc::new(FREED.to_vec()) } else { bytes };
                 state.insert(path, Thing::File { bytes, time });
             }
         }
@@ -516,15 +497,15 @@ impl Stick {
         let mut state = State::new();
         let mut stick = Self::again(self);
         stick.scan(&self.root);
-        stick.draw(&stick.flushed, &BTreeSet::new(), stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut BTreeMap::new(), &mut state);
+        stick.draw(&stick.flushed, stick.id(&stick.root).unwrap(), Path::new(""), Unflushed::Whole, &mut BTreeMap::new(), &mut state);
         state
     }
 
     fn again(&self) -> Self {
         Self {
             root: self.root.clone(), twins: self.twins.clone(), scraps: self.scraps.clone(), stands_for: self.stands_for.clone(), scrap_nodes: self.scrap_nodes.clone(),
-            flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), freed: BTreeSet::new(), room: self.room, intent: self.intent,
-            watch: false, watch_from: None, written: 0, freed_at: BTreeMap::new(), harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
+            flushed: BTreeMap::new(), pending: Vec::new(), files: BTreeMap::new(), whole: BTreeSet::new(), room: self.room, intent: self.intent,
+            watch: false, watch_from: None, harm: Vec::new(), seen: HashSet::new(), states: Vec::new(), ops: 0, last: String::new(),
         }
     }
 }
@@ -587,8 +568,12 @@ fn ask<T>(answer: impl FnOnce(&mut Stick) -> T) -> Option<T> {
     answer
 }
 
-fn path<'a>(at: *const c_char) -> &'a Path {
-    Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(at) }.to_bytes()))
+fn path<'a>(at: *const c_char) -> Cow<'a, Path> {
+    let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(at) }.to_bytes()));
+    match SPELLED.try_with(Cell::get) {
+        Ok(Some([other, here])) => Cow::Owned(path.to_string_lossy().replace(other, here).into()),
+        _ => Cow::Borrowed(path),
+    }
 }
 
 fn fail(code: c_int) -> c_int {
@@ -604,7 +589,7 @@ type OnePath = unsafe extern "C" fn(*const c_char) -> c_int;
 
 #[no_mangle]
 unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
-    match ask(|stick| stick.rename(path(from), path(to))) {
+    match ask(|stick| stick.rename(&path(from), &path(to))) {
         Some(done) => ended(done),
         None => unsafe { system!("rename", unsafe extern "C" fn(*const c_char, *const c_char) -> c_int)(from, to) },
     }
@@ -612,18 +597,18 @@ unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
 
 #[no_mangle]
 unsafe extern "C" fn unlink(at: *const c_char) -> c_int {
-    ask(|stick| stick.unlink(path(at))).map_or_else(|| unsafe { system!("unlink", OnePath)(at) }, ended)
+    ask(|stick| stick.unlink(&path(at))).map_or_else(|| unsafe { system!("unlink", OnePath)(at) }, ended)
 }
 
 #[no_mangle]
 unsafe extern "C" fn rmdir(at: *const c_char) -> c_int {
-    ask(|stick| stick.rmdir(path(at))).map_or_else(|| unsafe { system!("rmdir", OnePath)(at) }, ended)
+    ask(|stick| stick.rmdir(&path(at))).map_or_else(|| unsafe { system!("rmdir", OnePath)(at) }, ended)
 }
 
 #[no_mangle]
 unsafe extern "C" fn mkdir(at: *const c_char, mode: u16) -> c_int {
     let make = system!("mkdir", unsafe extern "C" fn(*const c_char, c_int) -> c_int);
-    let done = ask(|stick| stick.mkdir(path(at), |real| {
+    let done = ask(|stick| stick.mkdir(&path(at), |real| {
         let real = CString::new(real.as_os_str().as_bytes()).unwrap();
         if unsafe { make(real.as_ptr(), c_int::from(mode)) } == 0 { Ok(()) } else { Err(unsafe { *__error() }) }
     }));
@@ -632,7 +617,7 @@ unsafe extern "C" fn mkdir(at: *const c_char, mode: u16) -> c_int {
 
 /// `path` as the system finds it: through a doubled folder, or `Err` through a scrap.
 fn found(at: *const c_char) -> Option<Result<CString, c_int>> {
-    ask(|stick| stick.real(path(at)).map(|real| CString::new(real.as_os_str().as_bytes()).unwrap()).ok_or(EINVAL))
+    ask(|stick| stick.real(&path(at)).map(|real| CString::new(real.as_os_str().as_bytes()).unwrap()).ok_or(EINVAL))
 }
 
 /// Runs one call that takes a path first and says -1 (or null) when it fails.
@@ -667,7 +652,7 @@ unsafe extern "C" fn opendir(at: *const c_char) -> *mut c_void {
 #[no_mangle]
 unsafe extern "C" fn open(at: *const c_char, flags: c_int, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, mode: c_int) -> c_int {
     const O_TRUNC: c_int = 0x400;
-    if flags & O_TRUNC != 0 { ask(|stick| stick.emptied(path(at))); }
+    if flags & O_TRUNC != 0 { ask(|stick| stick.emptied(&path(at))); }
     by_path!(at, -1, |real| system!("open", unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int)(real, flags, mode))
 }
 
@@ -684,12 +669,18 @@ fn path_of(file: c_int) -> PathBuf {
     let mut buffer = [0_u8; 1024];
     let asked = unsafe { system!("fcntl", unsafe extern "C" fn(c_int, c_int, ...) -> c_int)(file, F_GETPATH, buffer.as_mut_ptr()) };
     assert_eq!(asked, 0);
-    path(buffer.as_ptr().cast()).to_owned()
+    path(buffer.as_ptr().cast()).into_owned()
 }
 
 #[no_mangle]
 unsafe extern "C" fn fsync(file: c_int) -> c_int {
     ask(|stick| stick.flush(&path_of(file))).map_or_else(|| unsafe { system!("fsync", unsafe extern "C" fn(c_int) -> c_int)(file) }, |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn ftruncate(file: c_int, size: i64) -> c_int {
+    ask(|stick| stick.cut(&path_of(file), usize::try_from(size).unwrap()));
+    unsafe { system!("ftruncate", unsafe extern "C" fn(c_int, i64) -> c_int)(file, size) }
 }
 
 #[no_mangle]

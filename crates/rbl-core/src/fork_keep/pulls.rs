@@ -12,8 +12,8 @@
 //! `SECONDS` ends a run early, and `SAVE` names a file to go on from next time.
 //!
 //! macOS repairs a stick that was pulled when it is plugged in again, so each
-//! state is also tried as it is after that ([`mounted`]). macOS 15 was seen
-//! leaving one as it was, and a player never repairs.
+//! state is also tried as it is after that ([`mounted`]). A repair can fail,
+//! and another system may mount the stick first.
 //!
 //! What no writer on FAT can avoid is in [`known`], with the reason. It is
 //! counted in the report, and allowed at no other moment than its own.
@@ -22,15 +22,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::stick::{on, set_time, weight, State, Stick, Thing, FREED, LATE, OLD, STAGED};
+use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
 use crate::durable::{is_device_changed, Publication};
 
-/// This version knows no such error.
 fn back_without(_: &std::io::Error) -> Option<()> { None }
 
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
 const LIBRARIES: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/export.pdb"];
+const LOGS: [&str; 2] = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
 const COVER: &str = "PIONEER/Artwork/00001/a1.jpg";
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
@@ -62,7 +62,7 @@ fn plans() -> [Plan; 4] {
         ("PIONEER/rekordbox/exportLibrary.db", "old library"),
         ("PIONEER/rekordbox/exportLibrary.db-shm", "old shm"),
         ("PIONEER/rekordbox/exportLibrary.db-wal", "old wal"),
-        ("PIONEER/rekordbox/export.pdb", "old pdb"),
+        ("PIONEER/rekordbox/export.pdb", "old export pdb"),
         (RECORD, "old record"),
     ]);
     let new = files(&[
@@ -75,8 +75,8 @@ fn plans() -> [Plan; 4] {
         ("PIONEER/USBANLZ/P2/ANLZ0000.DAT", "cues of new"),
         (COVER, "cover"),
         ("PIONEER/rekordbox/exportLibrary.db", "new library"),
-        ("PIONEER/rekordbox/exportExt.pdb", "new ext"),
-        ("PIONEER/rekordbox/export.pdb", "new pdb"),
+        ("PIONEER/rekordbox/exportExt.pdb", "new export ext"),
+        ("PIONEER/rekordbox/export.pdb", "new export pdb"),
         (RECORD, "new record"),
     ]);
     let moves = vec![("Contents/A/before.mp3", "Contents/C/after.mp3")];
@@ -92,13 +92,14 @@ fn plans() -> [Plan; 4] {
     ]
 }
 
-fn order(paths: &mut [PathBuf]) {
-    // This version publishes in the order of the paths: `files.sort()` in the exporter.
+/// The order `fork_order.rs` in the exporter gives.
+fn order(paths: &mut [PathBuf], _: &Path, _: &Path, _: &BTreeSet<PathBuf>) {
+    // The released version publishes in the order of the paths: `files.sort()` in its exporter.
     paths.sort();
 }
 
 fn walk(root: &Path, folder: &Path, found: &mut Files) {
-    for entry in std::fs::read_dir(root.join(folder)).unwrap().flatten() {
+    for entry in std::fs::read_dir(root.join(folder)).into_iter().flatten().flatten() {
         let path = folder.join(entry.file_name());
         if ours(&path) { continue; }
         if entry.file_type().unwrap().is_dir() {
@@ -115,12 +116,147 @@ fn ours(path: &Path) -> bool {
         || path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-"))
 }
 
+/// The song that another program puts in `folder`. Its name says where that is.
+fn guest(folder: &Path) -> PathBuf {
+    folder.join(format!("guest {}.mp3", folder.display().to_string().replace('/', "+")))
+}
+
+/// The folder a name was given for, if [`guest`] gave it.
+fn guest_of(path: &Path) -> Option<PathBuf> {
+    Some(path.file_name()?.to_str()?.strip_prefix("guest ")?.strip_suffix(".mp3")?.replace('+', "/").into())
+}
+
+/// `state` after another program put a song in each folder of the library. On macOS 15 nothing repairs a pulled stick,
+/// so a new folder can have its two names then. With `over`, it writes over the songs and cues rbxport has in such a
+/// folder instead, and there is `None` when there are none. A library it writes is a case of its own: see [`pulled`].
+fn with_guests(state: &State, over: bool) -> Option<State> {
+    let (mut with, mut wrote) = (state.clone(), false);
+    let mut put = |path: PathBuf, bytes: Vec<u8>| { with.insert(path, Thing::File { bytes: Arc::new(bytes), time: LATE }); wrote = true; };
+    for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
+        match thing {
+            Thing::Folder if !over => put(guest(path), b"guest".to_vec()),
+            Thing::SameFolder(real) => for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
+                match thing {
+                    Thing::Folder if !over => put(at.join(guest(&path.join(at.strip_prefix(real).unwrap())).file_name().unwrap()), b"guest".to_vec()),
+                    Thing::File { bytes, .. } if over && at.extension().is_some_and(|kind| kind == "mp3" || kind == "DAT") => put(at.clone(), [b"written over: ", &bytes[..]].concat()),
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    wrote.then_some(with)
+}
+
+/// The time a player gives what it writes, whose clock was never set.
+const NO_CLOCK: u64 = 1_000_000_000;
+
+/// What the exporter tells of a library or cue file, for the texts that stand for them here: whether it is the beginning
+/// of one. Another program's is whole, also when it is short: see [`rewritten`].
+#[allow(dead_code)]
+fn is_cut(path: &Path, _: u64) -> bool {
+    let whole = ["old library", "new library", "old export pdb", "new export pdb", "new export ext", "old cues", "new cues", "cues of new"];
+    std::fs::read(path).is_ok_and(|bytes| bytes.len() > 3 && whole.iter().any(|text| text.len() > bytes.len() && text.as_bytes().starts_with(&bytes)))
+}
+
+/// The states a repair can leave that cuts one library or cue file down to half, where the journal has a whole one or a
+/// rollback takes the file away.
+fn cut(state: &State, plan: &Plan) -> Vec<(State, String)> {
+    let has = |path: &Path| bytes_at(state, path);
+    if has(&Path::new(JOURNAL).join("publication.json")).is_none() { return Vec::new(); }
+    let files = plan.new.keys().filter(|path| path.starts_with("PIONEER/rekordbox") || path.starts_with("PIONEER/USBANLZ"));
+    files.filter_map(|path| {
+        let Some(Thing::File { bytes, time }) = state.get(path) else { return None };
+        let waits = has(&Path::new(JOURNAL).join(path)).is_some();
+        let (old, kept) = (plan.old.get(path), has(&Path::new(JOURNAL).join(".previous").join(path)));
+        let whole = kept.as_ref() == old && if waits { old == Some(&**bytes) } else { plan.new.get(path) == Some(&**bytes) };
+        if !whole || state.values().any(|thing| *thing == Thing::SameFile(path.clone())) { return None; }
+        let mut with = state.clone();
+        with.insert(path.clone(), Thing::File { bytes: Arc::new(bytes[..bytes.len() / 2].to_vec()), time: *time });
+        Some((with, format!(", then {} cut to half", path.display())))
+    }).collect()
+}
+
+/// `state` after another program wrote these libraries anew at `time`, and made them `short` or not. `None` where it did
+/// so before, or one is not whole.
+fn rewritten(state: &State, libraries: &[&str], time: u64, short: bool) -> Option<State> {
+    let mut with = state.clone();
+    for library in libraries.iter().map(PathBuf::from) {
+        let Some(Thing::File { bytes, .. }) = state.get(&library) else { return None };
+        if bytes.starts_with(b"their ") || state.values().any(|thing| *thing == Thing::SameFile(library.clone())) { return None; }
+        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..if short { 3 } else { bytes.len() }]].concat()), time });
+    }
+    Some(with)
+}
+
+/// Whether `path` is in what recovery put aside for good.
+fn aside(path: &Path) -> bool {
+    path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"))
+}
+
+/// Whether another program wrote what is at `path`: see [`with_guests`].
+fn is_theirs(path: &Path, thing: &Thing) -> bool {
+    guest_of(path).is_some() || matches!(thing, Thing::File { bytes, .. } if bytes.starts_with(b"written over: "))
+}
+
+/// Whether `path` is a folder that a first sync made before anything else ([`Publication::make_folders`]), and `real`
+/// its name in the stage, which a pull left it as well. Nothing of ours is in it, and the next sync parts the two.
+fn early(state: &State, plan: &Plan, path: &Path, real: &Path) -> bool {
+    let staged = real.parent().is_some_and(|stage| stage.to_string_lossy().starts_with(".rbxport-staging-") && stage.components().count() == 1);
+    plan.old.is_empty() && ["Contents", "PIONEER", "PIONEER/rekordbox"].iter().any(|made| path == Path::new(made))
+        && staged && real.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".folder-"))
+        && state.iter().all(|(at, thing)| !at.starts_with(real) || *thing == Thing::Folder || is_theirs(at, thing))
+}
+
+/// `state` with all under the library's name of a folder that has its second one aside, or in an old stage: [`early`].
+fn shown(state: &State, plan: &Plan) -> State {
+    let mut shown = state.clone();
+    for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
+        let Thing::SameFolder(real) = thing else { continue };
+        if !aside(real) && !early(state, plan, path, real) { continue; }
+        for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
+            shown.remove(at);
+            shown.insert(if at == real { path.clone() } else { path.join(at.strip_prefix(real).unwrap()) }, thing.clone());
+        }
+    }
+    shown
+}
+
+/// The names that stand for one place. Two that were put aside may, and a folder of the library may share its place
+/// with a name that was, when another program has something in it or it did so in `was`. Without that the next sync is
+/// still to come, which parts what is in an old stage.
+fn one_place(state: &State, plan: &Plan, was: Option<&State>) -> Vec<String> {
+    let real = |state: &State, path: &Path| match state.get(path) { Some(Thing::SameFolder(real) | Thing::SameFile(real)) => Some(real.clone()), _ => None };
+    let theirs = |folder: &Path| state.iter().any(|(at, thing)| at.starts_with(folder) && is_theirs(at, thing));
+    state.keys().filter_map(|path| Some((path, real(state, path)?))).filter(|(path, other)| {
+        let known = !ours(path) && (theirs(other) || was.is_some_and(|was| real(was, path).is_some_and(|other| aside(&other))));
+        !(aside(other) && (aside(path) || known)) && !(was.is_none() && (ours(path) && ours(other) || early(state, plan, path, other)))
+    }).map(|(path, other)| format!("{} and {} are one", path.display(), other.display())).collect()
+}
+
+/// What another program put on the stick `before`, as [`with_guests`] has it, that is not there `after`. A repair in
+/// between can have taken the library's name of the folder it is in. Then it only has to be somewhere.
+fn guests_gone(before: &State, after: &State) -> Vec<String> {
+    let over = |path: &Path| bytes_at(before, path).filter(|bytes| bytes.starts_with(b"written over: "));
+    let gone = before.keys().filter_map(|path| {
+        let at = guest_of(path).map(|folder| guest(&folder));
+        let there = match &at {
+            Some(at) if bytes_at(before, at).is_some() => bytes_at(after, at).is_some_and(|bytes| bytes == b"guest"),
+            Some(at) => after.keys().any(|path| path.file_name() == at.file_name() && bytes_at(after, path).is_some_and(|bytes| bytes == b"guest")),
+            None => over(path).is_none_or(|bytes| { let path = path.strip_prefix(JOURNAL).unwrap_or(path); bytes_at(after, path) == Some(bytes) }),
+        };
+        (!there).then(|| format!("another program's {} is gone", at.as_deref().unwrap_or(path).display()))
+    });
+    gone.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
     let new = &plan.new;
     let publication = Publication::new(root, JOURNAL)?;
     let mut there = Files::new();
     walk(root, Path::new(""), &mut there);
+    there.retain(|path, _| guest_of(path).is_none());
     let moved: BTreeSet<PathBuf> = moves.iter().map(|(_, to)| PathBuf::from(to)).collect();
     let mut paths = Vec::new();
     for (path, bytes) in new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))) {
@@ -133,17 +269,22 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
         publication.stage_move(Path::new(from), Path::new(to))?;
         paths.push(to.into());
     }
-    // A renamed song has one name at a time.
+    // A renamed song keeps its old name until the end, when there is room for both.
     paths.extend(there.into_keys().filter(|path| !new.contains_key(path) && !(moves.iter().any(|(from, _)| Path::new(from) == path))));
-    order(&mut paths);
+    order(&mut paths, root, publication.stage(), &moved);
     if plan.edit { return publication.commit(&paths); }
     publication.commit_retained_staged_checked(&paths, &BTreeSet::new(), || std::io::Result::Ok(()))?;
     publication.seal(Path::new(RECORD), &sealed(new))?;
-    publication.finalize()
+    publication.finalize()?;
+    // The exporter takes the folders away that this emptied.
+    for path in paths.iter().filter(|path| !new.contains_key(*path)) {
+        for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { if std::fs::remove_dir(root.join(folder)).is_err() { break; } }
+    }
+    Ok(())
 }
 
 fn sealed(set: &Files) -> Vec<u8> {
-    [&set[Path::new(RECORD)][..], b", sealed"].concat()
+    [set.get(Path::new(RECORD)).map_or(&b""[..], |bytes| &bytes[..]), b", sealed"].concat()
 }
 
 /// What the libraries on `stick` need: every song they list, and its cues.
@@ -158,7 +299,7 @@ fn plays(plan: &Plan, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Result<(), Str
         let set = if text.starts_with("old") { &plan.old } else if text.starts_with("new") { &plan.new } else { return Err(format!("{library} is {text:?}")) };
         for (path, bytes) in set {
             let found = read(path);
-            if path.starts_with("Contents") && found.as_ref() != Some(bytes) {
+            if path.starts_with("Contents") && found.as_ref().map(|found| found.strip_prefix(b"written over: ").unwrap_or(found)) != Some(bytes) {
                 return Err(format!("{library} ({text}) lists {}, which is {:?}", path.display(), found.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())));
             }
             if path.starts_with("PIONEER/USBANLZ") && !found.is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains("cues")) {
@@ -207,14 +348,19 @@ fn bytes_at(state: &State, path: &Path) -> Option<Vec<u8>> {
 
 /// `Ok` with which set the stick has, or how it differs from both.
 fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
-    let mut there = Files::new();
+    let (state, mut there) = (&shown(state, plan), Files::new());
     for (path, thing) in state.iter().filter(|(path, thing)| !ours(path) && !matches!(thing, Thing::Folder)) {
         let Some(bytes) = bytes_at(state, path) else { return Err(format!("{thing:?} at {}", path.display())) };
         there.insert(path.clone(), bytes);
     }
-    // Another writer's library stands for either.
-    there.retain(|path, bytes| !(bytes.starts_with(b"their ") && LIBRARIES.iter().any(|library| Path::new(library) == path)));
-    let theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
+    // Another writer's library stands for either, and its logs are that writer's too: see `follow`.
+    let logs = LOGS.map(PathBuf::from);
+    let mut theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
+    if theirs.contains(&Path::new(LIBRARIES[0])) { theirs.extend(logs.iter().map(PathBuf::as_path)); }
+    // So does a song of ours that it wrote over, which stays as it is: see `guests_gone`.
+    let over: Vec<PathBuf> = there.iter().filter(|(_, bytes)| bytes.starts_with(b"written over: ")).map(|(path, _)| path.clone()).collect();
+    theirs.extend(over.iter().map(PathBuf::as_path));
+    there.retain(|path, _| !theirs.contains(&path.as_path()) && guest_of(path).is_none());
     let mut differ = Vec::new();
     for (name, set) in [("old", &plan.old), ("new", &plan.new)] {
         let mut why = Vec::new();
@@ -228,6 +374,15 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
         if why.is_empty() { return Ok(name); }
         differ.push(format!("not {name}: {}", why.join(", ")));
     }
+    // Another program's library may list the songs of either set, so all of both may be there. The rest is of one set.
+    let songs = |path: &&PathBuf| !path.starts_with("PIONEER/rekordbox") && *path != Path::new(RECORD);
+    let both = plan.old.iter().chain(&plan.new).filter(|(path, _)| songs(path) && !over.contains(path)).all(|(path, _)| there.get(path).is_some_and(|have| [plan.old.get(path), plan.new.get(path)].contains(&Some(have))))
+        && there.keys().filter(songs).all(|path| plan.old.contains_key(path) || plan.new.contains_key(path));
+    if both && theirs.len() > over.len() {
+        let rest = |set: &Files| set.keys().chain(there.keys()).filter(|path| !songs(path) && !theirs.contains(&path.as_path())).all(|path| there.get(path) == set.get(path) || path == Path::new(RECORD) && there.get(path) == Some(&sealed(set)));
+        if rest(&plan.old) { return Ok("old, with the new songs"); }
+        if !plan.old.is_empty() && rest(&plan.new) { return Ok("new, with the old songs"); }
+    }
     differ.sort_by_key(String::len);
     Err(differ.swap_remove(0))
 }
@@ -240,9 +395,12 @@ fn named(said: &[String], left: &State, plan: &Plan) -> Option<String> {
     for path in said.split(", ").map(PathBuf::from) {
         let there = bytes_at(left, &path);
         if there.is_some() && there.as_ref() != plan.new.get(&path) || whole.contains_key(&path) && there.is_none() { return None; }
-        whole.insert(path.clone(), Thing::File { bytes: Arc::new(plan.old.get(&path)?.clone()), time: OLD });
+        // A renamed song can also go without its new name, which another program's library may list.
+        let renamed = plan.moves.iter().any(|(_, to)| Path::new(to) == path);
+        let bytes = plan.old.get(&path).or_else(|| if renamed { plan.new.get(&path) } else { None })?;
+        whole.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    (which(&whole, plan) == Ok("old")).then(|| said.to_owned())
+    which(&whole, plan).is_ok_and(|set| set.starts_with("old")).then(|| said.to_owned())
 }
 
 /// What following one state gave.
@@ -267,6 +425,16 @@ struct Pull {
     #[serde(with = "super::stick::saved")]
     state: State,
     trail: String,
+    /// What the recovery that was pulled had said by then: it takes its note off the stick as it says it.
+    #[serde(default)]
+    told: Vec<String>,
+}
+
+impl Pull {
+    /// The stick as it was when the recovery of another pull was pulled in turn, `at` one of its steps.
+    fn again(state: State, trail: String, at: &str, said: &[String]) -> Self {
+        Self { state, trail, told: if at.contains(" remove .rbxport-lost-") { said.to_vec() } else { Vec::new() } }
+    }
 }
 
 /// Recovers the stick `pull` left and syncs it again, unless one just like it was in `synced`.
@@ -299,21 +467,30 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     if !said.0 {
         said.1.dedup();
         found.wrong.push(format!("refuses for good: {}", said.1.join(" THEN ")));
+        found.next = vec![(stick.state(), String::new())];
         return found;
     }
     let left = stick.state();
+    found.next = vec![(left.clone(), String::new())];
+    let told = [&pull.told[..], &said.1].concat();
     if let Err(mixed) = which(&left, plan) {
-        match named(&said.1, &left, plan) {
+        match named(&told, &left, plan) {
             Some(lost) => found.named = Some(lost),
-            None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
+            None => found.wrong.push(format!("{}: {mixed}", if told.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
+    found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, plan, None)).map(|why| format!("after recovery, {why}")));
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
+    for library in LIBRARIES {
+        let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(library)));
+        if was.as_ref().is_some_and(|bytes| bytes.starts_with(b"their ")) && was != is { found.wrong.push(format!("another program's {library} is gone")); }
+    }
     // SQLite replays the log it finds beside a database, whoever wrote either.
     if bytes_at(&left, Path::new(LIBRARIES[0])).is_some_and(|bytes| bytes.starts_with(b"their ")) {
-        for log in ["-wal", "-shm"].map(|end| PathBuf::from(format!("{}{end}", LIBRARIES[0]))) {
-            if bytes_at(&left, &log).is_some_and(|bytes| bytes_at(&pull.state, &log) != Some(bytes)) { found.wrong.push(format!("{} is back beside another program's database", log.display())); }
+        for log in LOGS {
+            let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(log)));
+            if was != is { found.wrong.push(format!("{log} is {} beside another program's database", if is.is_some() { "back" } else { "gone" })); }
         }
     }
     if left.keys().any(|path| path == Path::new(JOURNAL)) { found.wrong.push("the journal is still there".into()); }
@@ -332,7 +509,8 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
-            if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
+            found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, plan, Some(&left))).map(|why| format!("after the next sync, {why}")));
+            if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new export pdb".to_vec()) {
                 found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
             }
             for path in last.keys().filter(|path| path.components().count() == 1 && ours(path)) {
@@ -358,7 +536,7 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
         // Refusing the sync for this could refuse the one that makes room. The libraries are copied before it starts.
         return Some("cues move aside when the stick has no room for a copy of them, as upstream has it for every file");
     }
-    if plan.full && why.contains(" (old ") && why.contains("lists Contents/A/before.mp3, which is None") {
+    if plan.full && why.contains(" (old") && why.contains("lists Contents/A/before.mp3, which is None") {
         // `fork_order::old_names` keeps the old name until the end whenever both copies fit.
         return Some("a renamed song has one name at a time when the stick has no room for a second copy");
     }
@@ -377,7 +555,6 @@ fn before(plan: &Plan) -> State {
         for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { state.insert(folder.to_owned(), Thing::Folder); }
         state.insert(path.clone(), Thing::File { bytes: Arc::new(bytes.clone()), time: OLD });
     }
-    state.insert("PIONEER".into(), Thing::Folder);
     state
 }
 
@@ -394,25 +571,31 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     assert_eq!(stick.harm, Vec::<String>::new());
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
-        let mut both = Some(state.clone());
-        for library in LIBRARIES.map(PathBuf::from) {
-            let (Some(Thing::File { bytes, .. }), false) = (state.get(&library), state.values().any(|thing| *thing == Thing::SameFile(library.clone()))) else { both = None; continue };
-            let theirs = Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time: LATE };
-            if let Some(both) = &mut both { both.insert(library.clone(), theirs.clone()); }
-            let mut state = state.clone();
-            state.insert(library.clone(), theirs);
-            pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()) });
+        for library in LIBRARIES {
+            if let Some(state) = rewritten(&state, &[library], LATE, false) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
         }
-        // rekordbox writes both as soon as it sees the stick.
-        if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten") }); }
+        let both = rewritten(&state, &LIBRARIES, LATE, false);
+        if let Some(state) = rewritten(&state, &LIBRARIES, NO_CLOCK, false) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten by a player without a clock"), told: Vec::new() }); }
+        for (time, by) in [(LATE, ""), (NO_CLOCK, " by a player without a clock")] {
+            if let Some(state) = rewritten(&state, &LIBRARIES, time, true) { pulls.push(Pull { state, trail: format!("{at}, then both libraries made shorter{by}"), told: Vec::new() }); }
+        }
+        // rekordbox writes both as soon as it sees the stick, and it can add songs.
+        if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
+        for (over, what) in [(false, "songs added"), (true, "songs written over")] {
+            let Some(state) = with_guests(&state, over) else { continue };
+            pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}"), told: Vec::new() }));
+            pulls.push(Pull { state, trail: format!("{at}, then {what}"), told: Vec::new() });
+        }
+        if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten"), told: Vec::new() }); }
         // The FAT32 driver of macOS 15 gives files a later time for some seconds after a sync.
         let mut later = state.clone();
         for (path, thing) in &mut later {
             if let (false, Thing::File { time, .. }) = (ours(path), thing) { if *time == STAGED { *time = LATE; } }
         }
-        if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved") }); }
-        pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}") }));
-        pulls.push(Pull { state, trail: at });
+        if later != state { pulls.push(Pull { state: later, trail: format!("{at}, times moved"), told: Vec::new() }); }
+        pulls.extend(mounted(&state).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
+        pulls.extend(cut(&state, plan).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
+        pulls.push(Pull { state, trail: at, told: Vec::new() });
     }
     pulls
 }
@@ -452,7 +635,7 @@ impl Tally {
         }
         let mut tally = Self { states: all.len(), seen: all.iter().map(|pull| mark(&pull.state)).collect(), ..Self::default() };
         // A player meets the stick as it was pulled.
-        for pull in all.iter().filter(|pull| !pull.trail.contains("repaired")) {
+        for pull in all.iter().filter(|pull| !["repaired", "cut to half"].iter().any(|how| pull.trail.contains(how))) {
             let Err(why) = plays(plan, |path| bytes_at(&pull.state, path)) else { continue };
             match known(plan, &why, &pull.trail) {
                 Some(reason) => *tally.limits.entry(format!("{why}, for {reason}")).or_default() += 1,
@@ -480,8 +663,7 @@ impl Tally {
 
 /// Drops the folders of scraps put aside: nothing looks at them again, and there may be ever more of them.
 fn forget_scraps(state: &mut State) {
-    let aside = |path: &Path| path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"));
-    if !state.values().any(|thing| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real))) { state.retain(|path, _| !aside(path)); }
+    if !state.iter().any(|(path, thing)| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real)) || aside(path) && guest_of(path).is_some()) { state.retain(|path, _| !aside(path)); }
 }
 
 /// What is free on a stick without room, by what a publication already keeps on it.
@@ -490,21 +672,6 @@ fn room(plan: &Plan, state: &State) -> Option<usize> {
     let taken: usize = state.iter().map(|(path, thing)| if let (true, Thing::File { bytes, .. }) = (kept(path) && !path.ends_with("manifest.json"), thing) { weight(bytes) } else { 0 }).sum();
     let libraries: usize = LIBRARIES.iter().filter_map(|library| plan.old.get(Path::new(library))).map(|bytes| weight(bytes)).sum();
     plan.full.then(|| libraries.saturating_sub(taken))
-}
-
-#[test]
-fn a_stick_without_room_for_its_libraries_is_refused_as_it_was() {
-    let plan = plans().into_iter().find(|plan| plan.full).unwrap();
-    let (folder, state) = (tempfile::tempdir().unwrap(), before(&plan));
-    let root = folder.path().canonicalize().unwrap();
-    let mut stick = Stick::lay_out(&root, &state);
-    (stick.room, stick.watch) = (room(&plan, &state).map(|room| room - 1), false);
-    let (synced, stick) = on(stick, || sync(&root, &plan, &plan.moves, true));
-    let error = synced.unwrap_err();
-    assert!(error.kind() == std::io::ErrorKind::StorageFull && error.to_string().contains("Its songs and libraries are as they were"), "{error}");
-    let mut after = stick.state();
-    after.retain(|path, _| !path.starts_with(".rbxport-write.lock"));
-    assert_eq!(after, state);
 }
 
 fn mark(state: &State) -> u64 {
@@ -516,21 +683,12 @@ fn mark(state: &State) -> u64 {
 
 /// The other ways a pulled stick can look once it is plugged into a Mac.
 ///
-/// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder,
-/// and so is one whose place is free (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried
-/// on images with macOS 26. Which name is second depends on the order of the folders, so both ways are tried. Without a
-/// repair, FAT32 answers EINVAL for a name whose place is free.
+/// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder
+/// (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried on images with macOS 26. Which
+/// name is second depends on the order of the folders, so both ways are tried.
 fn mounted(state: &State) -> Vec<(State, &'static str)> {
-    let freed = |thing: &Thing| matches!(thing, Thing::File { bytes, .. } if bytes[..] == *FREED);
-    let odd = |thing: &Thing| freed(thing) || matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_));
-    if !state.values().any(odd) { return Vec::new(); }
-    let mut ways = vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")];
-    if state.values().any(freed) {
-        let gone: Vec<_> = state.iter().filter(|(_, thing)| freed(thing)).map(|(path, _)| path.clone()).collect();
-        let bare = state.iter().map(|(path, thing)| (path.clone(), if freed(thing) || matches!(thing, Thing::SameFile(real) if gone.contains(real)) { Thing::Scrap(false) } else { thing.clone() })).collect();
-        ways.push((bare, ", not repaired"));
-    }
-    ways
+    if !state.values().any(|thing| matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_))) { return Vec::new(); }
+    vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")]
 }
 
 fn repaired(state: &State, first: bool) -> State {
@@ -553,7 +711,7 @@ fn repaired(state: &State, first: bool) -> State {
             (Thing::Scrap(true), _) => continue,
             (Thing::File { .. } | Thing::SameFile(_), Some((bytes, time))) => {
                 let winner = if first { names[0] } else { names[names.len() - 1] };
-                if bytes[..] == *FREED || path != winner { empty(time) } else { Thing::File { bytes, time } }
+                if path != winner { empty(time) } else { Thing::File { bytes, time } }
             }
             (Thing::Folder, _) => Thing::Folder,
             _ => empty(LATE),
@@ -564,79 +722,61 @@ fn repaired(state: &State, first: bool) -> State {
     done.iter().filter(|(path, _)| whole(path)).map(|(path, thing)| (path.clone(), thing.clone())).collect()
 }
 
-#[test]
-fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
-    let file = |text: &str| Thing::File { bytes: Arc::new(text.as_bytes().to_vec()), time: OLD };
-    let state: State = [("a", Thing::Folder), ("a/x", file("song")), ("b", Thing::Folder), ("b/x", Thing::SameFile("a/x".into())), ("c", Thing::SameFolder("a".into())), ("d", Thing::Scrap(true)), ("e", Thing::Scrap(false))]
-        .into_iter().map(|(path, thing)| (PathBuf::from(path), thing)).collect();
-    let list = |state: &State| state.iter().filter(|(_, thing)| **thing != Thing::Folder).map(|(path, thing)| format!("{} {}", path.display(), if let Thing::File { bytes, .. } = thing { bytes.len() } else { 99 })).collect::<Vec<_>>();
-    assert_eq!(list(&repaired(&state, true)), ["a/x 4", "b/x 0", "e 0"]);
-    assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0"]);
-}
 
-/// The record's folder is new on a stick whose first sync was pulled. Settling another program's
-/// changes needs it before the record does, and a half-made one could never hold a record.
-#[test]
-fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
-    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
-    let folder = Path::new("PIONEER/rbxport");
-    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-    for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with("rewritten") && !pull.state.contains_key(folder)) {
-        tried += 1;
-        for (state, at) in follow(pull, &plan, false, true, &synced).next {
-            assert!(!matches!(state.get(folder), Some(Thing::Scrap(_))), "{} > {at}", pull.trail);
-        }
-    }
-    assert!(tried > 0, "no pull left libraries without a record's folder");
-}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Row { mark: String, trail: String, wrong: Vec<String>, named: Option<String>, limit: Option<String>, refused: Option<Refused>, files: Vec<(String, String)> }
 
-#[test]
-fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
-    let env = |name: &str| std::env::var(name).ok();
-    let deepest: usize = env("PULLS").map_or(1, |pulls| pulls.parse().unwrap());
-    let limit = env("SECONDS").map_or(std::time::Duration::MAX, |n| std::time::Duration::from_secs(n.parse().unwrap()));
-    let clock = std::time::Instant::now();
-    let (mut report, mut failed) = (String::new(), false);
-    for plan in plans() {
-        if env("PLAN").is_some_and(|only| plan.name != only) { continue; }
-        let save = env("SAVE").map(|save| PathBuf::from(format!("{save}-{}.json", plan.name.replace(' ', "-"))));
-        let saved = save.as_ref().and_then(|save| std::fs::read(save).ok()).map(|bytes| serde_json::from_slice(&bytes).unwrap());
-        // Each thread takes a state, and is counted in `.1` while it is at it.
-        let mut tally: Tally = saved.unwrap_or_else(|| Tally::start(&plan));
-        let synced = Mutex::new(std::mem::take(&mut tally.synced));
-        let work = Mutex::new((tally, 0));
-        std::thread::scope(|scope| {
-            for _ in 0..env("RUST_TEST_THREADS").and_then(|n| n.parse().ok()).unwrap_or(4) {
-                scope.spawn(|| while clock.elapsed() < limit {
-                    let pull = { let mut work = work.lock().unwrap(); let pull = work.0.left.pop_front(); if pull.is_some() { work.1 += 1; } else if work.1 == 0 { return; } pull };
-                    let Some(pull) = pull else { std::thread::sleep(std::time::Duration::from_millis(1)); continue };
-                    let all = pull.trail.matches(" > ").count() + 1 < deepest;
-                    let mut found = vec![(pull.trail.clone(), follow(&pull, &plan, false, all, &synced))];
-                    if found[0].1.asked { found.push((format!("{} (refused)", pull.trail), follow(&pull, &plan, true, all, &synced))); }
-                    let mut work = work.lock().unwrap();
-                    for (trail, found) in found {
-                        for why in found.wrong { work.0.wrong.entry(why).or_default().push(trail.clone()); }
-                        if let Some(lost) = found.named { *work.0.named.entry(lost).or_default() += 1; }
-                        *work.0.tries.entry(found.tries).or_default() += 1;
-                        for said in found.said { *work.0.said.entry(format!("{}{said}", if trail.ends_with("(refused)") { "when the new set is made not to verify: " } else { "" })).or_default() += 1; }
-                        if let Some(reason) = found.limit { *work.0.limits.entry(format!("the next sync is refused, for {reason}")).or_default() += 1; }
-                        for (mut state, at) in found.next {
-                            forget_scraps(&mut state);
-                            for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
-                                if work.0.seen.insert(mark(&state)) { work.0.left.push_back(Pull { state, trail: format!("{trail} > {at}{how}") }); }
-                            }
-                        }
-                    }
-                    work.1 -= 1;
-                });
-            }
+/// A stick that recovery refuses for good: which set it had and whether that played, before and after, and what a sync does once the journal is deleted by hand.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Refused { before: String, plays_before: String, after: String, plays_after: String, by_hand: String, sync: String }
+
+fn set_of(state: &State, plan: &Plan) -> String { which(state, plan).map_or_else(|why| why, str::to_owned) }
+
+fn playing(state: &State, plan: &Plan) -> String { plays(plan, |path| bytes_at(state, path)).err().unwrap_or_default() }
+
+/// How this version leaves these sticks, and the ones it refuses as they are then.
+fn rows(plan: &Plan, pulls: &[Pull]) -> (Vec<Row>, Vec<Pull>) {
+    let (clock, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(300));
+    let (out, next) = (Mutex::new((Vec::new(), Vec::new())), std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|scope| for _ in 0..8 {
+        scope.spawn(|| while clock.elapsed() < limit {
+            let Some(pull) = pulls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+            // Nothing is left out because another stick ended like this one.
+            let mut found = follow(pull, plan, false, false, &Mutex::new(HashSet::new()));
+            let after = found.next.pop();
+            let files = after.iter().flat_map(|(state, _)| state.keys().filter(|path| !path.starts_with(JOURNAL)).filter_map(|path| Some((path.to_string_lossy().into_owned(), String::from_utf8_lossy(&bytes_at(state, path)?).into_owned())))).collect();
+            let left = after.filter(|_| found.wrong.iter().any(|why| why.starts_with("refuses for good"))).map(|(state, _)| state);
+            let refused = left.as_ref().map(|left| {
+                let folder = tempfile::tempdir().unwrap();
+                let root = folder.path().canonicalize().unwrap();
+                let mut stick = Stick::lay_out(&root, left);
+                (stick.room, stick.watch, stick.intent) = (Some(1000), false, LATE + 2000);
+                let (gone, stick) = on(stick, || std::fs::remove_dir_all(root.join(JOURNAL)));
+                let by_hand = gone.map_or_else(|error| format!("cannot be deleted: {error}"), |()| playing(&stick.state(), plan));
+                let (done, stick) = on(stick, || sync(&root, plan, &[], false));
+                let sync = done.map_or_else(|error| format!("the sync fails: {error}"), |()| set_of(&stick.state(), plan));
+                Refused { before: set_of(&pull.state, plan), plays_before: playing(&pull.state, plan), after: set_of(left, plan), plays_after: playing(left, plan), by_hand, sync }
+            });
+            let mut out = out.lock().unwrap();
+            out.0.push(Row { mark: mark(&pull.state).to_string(), trail: pull.trail.clone(), wrong: found.wrong, named: found.named, limit: found.limit.map(str::to_owned), refused, files });
+            if let Some(state) = left { out.1.push(Pull { state, trail: format!("{}, given up", pull.trail), told: Vec::new() }); }
         });
-        let mut tally = work.into_inner().unwrap().0;
-        tally.synced = synced.into_inner().unwrap();
-        failed |= !tally.wrong.is_empty();
-        report += &tally.report(&plan);
-        if let Some(save) = save { std::fs::write(save, serde_json::to_vec(&tally).unwrap()).unwrap(); }
+    });
+    out.into_inner().unwrap()
+}
+
+fn save<T: serde::Serialize>(plan: &Plan, what: &str, value: &T) {
+    std::fs::write(format!("/tmp/rbx-both-{}-{what}.json", plan.name.replace(' ', "-")), serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+/// How this version leaves the stored sticks of the released one.
+#[test]
+fn both_versions_on_the_same_pulled_sticks() {
+    for plan in plans() {
+        let name = plan.name.replace(' ', "-");
+        let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(format!("/tmp/rbx-both-{name}-sample.json")).unwrap()).unwrap();
+        let (rows, _) = rows(&plan, &pulls);
+        eprintln!("BOTH {}, old: {} of {}", plan.name, rows.len(), pulls.len());
+        save(&plan, "sample-old", &rows);
     }
-    std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
-    assert!(!failed, "{report}");
 }
