@@ -593,6 +593,20 @@ fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
     assert!(tried > 0, "no pull left libraries without a record's folder");
 }
 
+/// A new folder can be on the stick and still in the journal. What recovery made in it went with the journal,
+/// and stopped that sync.
+#[test]
+fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a first sync").unwrap();
+    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+    for pull in pulled(&plan).iter().filter(|pull| pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+        tried += 1;
+        let found = follow(pull, &plan, false, false, &synced);
+        assert_eq!((found.tries, &found.said), (1, &Vec::new()), "{}", pull.trail);
+    }
+    assert!(tried > 0, "no pull left a folder under two names");
+}
+
 #[test]
 fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     let env = |name: &str| std::env::var(name).ok();

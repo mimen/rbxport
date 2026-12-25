@@ -102,7 +102,8 @@ pub(crate) fn barrier_at(path: &Path) -> std::io::Result<()> {
 fn remove(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     crate::fork_fast::order::note(|| crate::fork_fast::order::Did::Remove(path.to_owned()));
-    in_stored_form(path, |path| std::fs::remove_file(path)).map_err(at("remove", path))
+    let folder = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    in_stored_form(path, |path| if folder { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }).map_err(at("remove", path))
 }
 
 /// The previous library is back on the stick, but for files that a pull had
@@ -330,7 +331,11 @@ pub(crate) fn refuse_changed_songs(root: &Path, journal: &Path, moves: &BTreeMap
 /// FAT32 the other can then be one that nothing removes or writes over, and
 /// in the journal that is in nobody's way.
 fn part(root: &Path, journal: &Path, names: [&Path; 2]) -> std::io::Result<()> {
-    let paths = names.map(|name| name.strip_prefix(root).unwrap_or(name));
+    part_all(root, journal, &names)
+}
+
+fn part_all(root: &Path, journal: &Path, names: &[&Path]) -> std::io::Result<()> {
+    let paths: Vec<&Path> = names.iter().map(|name| name.strip_prefix(root).unwrap_or(name)).collect();
     let note = write_note(journal, PARTING, &serde_json::to_vec(&paths)?)?;
     finish_parting(root, journal, &note)
 }
@@ -470,7 +475,58 @@ fn put_copy(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::R
 /// What recovery does before all else: `paths` are the files of the publication.
 pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>, moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     drop_emptied(root, journal, paths, moves)?;
-    finish_partings(root, journal)
+    finish_partings(root, journal)?;
+    part_folders(root, journal, Path::new(""))
+}
+
+/// Parts a new folder that a pull left on the stick and in the journal at once.
+///
+/// What is made in it under one name is in it under the other, and goes with
+/// the journal. All that is in it is new and the stick can do without, so it
+/// goes from both, and the publication can then only go back.
+fn part_folders(root: &Path, journal: &Path, inside: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(journal.join(inside))? {
+        let entry = entry?;
+        // The journal's own are hidden, and nothing is published from them.
+        if !entry.file_type()?.is_dir() || inside.as_os_str().is_empty() && entry.file_name().as_encoded_bytes().starts_with(b".") { continue; }
+        let folder = inside.join(entry.file_name());
+        let (published, staged) = (root.join(&folder), journal.join(&folder));
+        if !same_folder(&published, &staged) {
+            part_folders(root, journal, &folder)?;
+            continue;
+        }
+        let mut names = Vec::new();
+        list(&published, &mut names)?;
+        names.extend([published, staged]);
+        mark_rollback(journal)?;
+        part_all(root, journal, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
+/// Whether two names stand for one folder, as [`doubled`] says it of files. Elsewhere than on macOS nothing tells.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (Ok(a), Ok(b)) = (one.symlink_metadata(), other.symlink_metadata()) else { return false };
+        a.is_dir() && b.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (one, other);
+        false
+    }
+}
+
+/// Adds all that is below `folder`, what a folder holds before the folder itself.
+fn list(folder: &Path, names: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() { list(&entry.path(), names)?; }
+        names.push(entry.path());
+    }
+    Ok(())
 }
 
 /// Removes the names a repair of the stick left without a file.
@@ -872,7 +928,10 @@ fn before_theirs(journal: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
 /// Else only what was on its way at the end can be halfway: a step after a flush
 /// says that everything before the flush is on the stick. Without that rule a
 /// file published with the bytes it had before looks halfway for good.
+///
+/// A publication that was marked to go back can't go on either.
 pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::Result<bool> {
+    if Notes::of(journal)?.back { return Ok(true); }
     let before = before_theirs(journal)?;
     let steps: Vec<&Step<'_>> = steps.iter().filter(|step| !before.contains(step.path)).collect();
     for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
