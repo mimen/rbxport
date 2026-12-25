@@ -676,6 +676,8 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
         pulls.extend(cut(&state, plan).into_iter().map(|(state, how)| Pull { state, trail: format!("{at}{how}"), told: Vec::new() }));
         pulls.push(Pull { state, trail: at, told: Vec::new() });
     }
+    let all = pulls.iter().fold(0_u64, |all, pull| { use std::hash::{Hash as _, Hasher as _}; let mut one = std::hash::DefaultHasher::new(); (all, mark(&pull.state), &pull.trail).hash(&mut one); one.finish() });
+    eprintln!("MADE {}: {} states, {all:016x}", plan.name, pulls.len());
     pulls
 }
 
@@ -871,6 +873,7 @@ fn settling_never_leaves_a_half_made_folder_where_the_record_goes() {
             }
         }
         assert!(tried > 0, "no pull left libraries without a record's folder");
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -903,6 +906,7 @@ fn a_folder_of_the_library_is_parted_from_an_old_stage_beside_what_macos_puts_on
             tried += 1;
         }
         assert!(tried > 0, "no pull left one in its stage as well");
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -917,6 +921,7 @@ fn a_song_lost_on_its_way_in_shows_that_a_changed_library_lists_the_old_songs() 
             assert_eq!(follow(pull, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}: {}", plan.name, pull.trail);
         }
         assert!(tried > 0, "{}", plan.name);
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -950,6 +955,7 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
             assert_eq!((found.tries, found.said, found.wrong), (1, Vec::new(), Vec::new()), "{}", pull.trail);
         }
         assert!(tried > 0, "no pull left a folder under two names");
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -983,6 +989,7 @@ fn pulled_again_but(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool, kn
             }
         }
         assert!(tried > 0, "{}: no such pull", plan.name);
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
         assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
     }
     limits
@@ -1028,6 +1035,7 @@ fn a_journal_that_does_not_say_which_folders_move_whole_goes_on_file_by_file() {
         }
         // An edit brings no new folder.
         assert!(tried > 0 || plan.edit, "{}", plan.name);
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -1121,6 +1129,7 @@ fn what_another_program_puts_in_a_folder_stays_with_an_older_journal_too() {
             assert_eq!(wrong, Vec::<String>::new(), "{}", pull.trail);
         }
         assert!(tried > 0, "no pull left a folder under two names");
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
@@ -1162,6 +1171,7 @@ fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
             }
         }
         assert!(tried > 0, "no pull left the folder under two names");
+        eprintln!("TRIED {:?} {} {tried}", std::thread::current().name(), plan.name);
     }
 }
 
