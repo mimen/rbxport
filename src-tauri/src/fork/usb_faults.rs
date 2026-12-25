@@ -874,6 +874,46 @@ async fn a_bad_read_of_the_record_costs_the_librarys_own_mac_no_song() {
     }).await.unwrap();
 }
 
+/// Something else has the record's name for good. No button of the Sync Manager gets past that, here or at the
+/// library's own Mac, so what they say has to name the one that does: a format, after which the stick is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_never_reads_is_told_with_the_way_out() {
+    let world = World::new(|_, _| None).await;
+    assert_eq!(world.press(serde_json::json!({})).await.error, None);
+    let record = rbl_export::Manifest::path(world.stick.path());
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let before = contents(world.stick.path());
+    let mut told = Vec::new();
+    for more in [serde_json::json!({}), serde_json::json!({}), serde_json::json!({ "verifyAll": true }), serde_json::json!({ "deleteUnlistedMusic": true }), serde_json::json!({ "xdjR1Support": true })] {
+        let said = world.press(more.clone()).await;
+        told.push((format!("another Mac, {more}"), said.error));
+    }
+    for delete in [false, true] {
+        let (app, state, stick) = (world.app.handle().clone(), Arc::clone(&world.state), world.stick.path().to_path_buf());
+        let said = tokio::task::spawn_blocking(move || {
+            let (library, share) = (state.library().unwrap(), state.share_root());
+            let chosen = ExportSelection::from_playlists(&state, &library, &share, &[fixture::playlist_id(0)], false).unwrap();
+            let reservation = reserve_export(&app, &stick, None).unwrap();
+            let volume = rbl_core::durable::VolumeIdentity::capture(&stick).unwrap();
+            chosen.for_stick_inspected(&state, &library, &share, &stick, delete, Some(&volume))
+                .and_then(|chosen| write_export_registered(&app, &stick, &chosen, None, None, &reservation))
+        }).await.unwrap();
+        told.push((format!("the library's own Mac, delete {delete}"), said.err().map(|e| e.full_message())));
+    }
+    for (way, said) in &told { println!("{way}: {said:?}"); }
+    assert_eq!(contents(world.stick.path()), before, "none of them changed the stick");
+    for (way, said) in &told {
+        assert!(said.as_ref().is_some_and(|said| said.contains("did not run") && said.contains("format the USB, which erases everything on it")), "{way}: {said:?}");
+    }
+    // What a format leaves.
+    for entry in std::fs::read_dir(world.stick.path()).unwrap().flatten() {
+        if entry.path().is_dir() { std::fs::remove_dir_all(entry.path()).unwrap() } else { std::fs::remove_file(entry.path()).unwrap() }
+    }
+    let outcome = world.sync().await;
+    world.as_the_host_would(&outcome, "after a format").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pulled_stick_is_said_in_plain_words_at_any_moment() {
     for at in [0, 1, 3, 9] {
