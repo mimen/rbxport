@@ -477,6 +477,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     if !said.0 {
         said.1.dedup();
         found.wrong.push(format!("refuses for good: {}", said.1.join(" THEN ")));
+        found.next = vec![(stick.state(), String::new())];
         return found;
     }
     let left = stick.state();
@@ -1018,4 +1019,61 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     }
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Row { mark: String, trail: String, wrong: Vec<String>, named: Option<String>, limit: Option<String>, refused: Option<Refused> }
+
+/// A stick that recovery refuses for good: which set it had and whether that played, before and after, and what a sync does once the journal is deleted by hand.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Refused { before: String, plays_before: String, after: String, plays_after: String, by_hand: String, sync: String }
+
+fn set_of(state: &State, plan: &Plan) -> String { which(state, plan).map_or_else(|why| why, str::to_owned) }
+
+fn playing(state: &State, plan: &Plan) -> String { plays(plan, |path| bytes_at(state, path)).err().unwrap_or_default() }
+
+/// How this version leaves these sticks, and the ones it refuses as they are then.
+fn rows(plan: &Plan, pulls: &[Pull]) -> (Vec<Row>, Vec<Pull>) {
+    let (clock, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(300));
+    let (out, next) = (Mutex::new((Vec::new(), Vec::new())), std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|scope| for _ in 0..8 {
+        scope.spawn(|| while clock.elapsed() < limit {
+            let Some(pull) = pulls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+            // Nothing is left out because another stick ended like this one.
+            let mut found = follow(pull, plan, false, false, &Mutex::new(HashSet::new()));
+            let left = found.next.pop().filter(|_| found.wrong.iter().any(|why| why.starts_with("refuses for good"))).map(|(state, _)| state);
+            let refused = left.as_ref().map(|left| {
+                let folder = tempfile::tempdir().unwrap();
+                let root = folder.path().canonicalize().unwrap();
+                let mut stick = Stick::lay_out(&root, left);
+                (stick.room, stick.watch, stick.intent) = (Some(1000), false, LATE + 2000);
+                let (gone, stick) = on(stick, || std::fs::remove_dir_all(root.join(JOURNAL)));
+                let by_hand = gone.map_or_else(|error| format!("cannot be deleted: {error}"), |()| playing(&stick.state(), plan));
+                let (done, stick) = on(stick, || sync(&root, plan, &[], false));
+                let sync = done.map_or_else(|error| format!("the sync fails: {error}"), |()| set_of(&stick.state(), plan));
+                Refused { before: set_of(&pull.state, plan), plays_before: playing(&pull.state, plan), after: set_of(left, plan), plays_after: playing(left, plan), by_hand, sync }
+            });
+            let mut out = out.lock().unwrap();
+            out.0.push(Row { mark: mark(&pull.state).to_string(), trail: pull.trail.clone(), wrong: found.wrong, named: found.named, limit: found.limit.map(str::to_owned), refused });
+            if let Some(state) = left { out.1.push(Pull { state, trail: format!("{}, given up", pull.trail), told: Vec::new() }); }
+        });
+    });
+    out.into_inner().unwrap()
+}
+
+fn save<T: serde::Serialize>(plan: &Plan, what: &str, value: &T) {
+    std::fs::write(format!("/tmp/rbx-both-{}-{what}.json", plan.name.replace(' ', "-")), serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+/// How this version leaves the same sticks, and those the released one gave up on.
+#[test]
+fn both_versions_on_the_same_pulled_sticks() {
+    for plan in plans() {
+        for (sticks, what) in [("sticks", "new"), ("left", "new-left")] {
+            let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(format!("/tmp/rbx-both-{}-{sticks}.json", plan.name.replace(' ', "-"))).unwrap()).unwrap();
+            let (rows, _) = rows(&plan, &pulls);
+            eprintln!("BOTH {}, {sticks}: {} of {}", plan.name, rows.len(), pulls.len());
+            save(&plan, what, &rows);
+        }
+    }
 }
