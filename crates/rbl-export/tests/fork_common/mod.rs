@@ -179,10 +179,12 @@ pub fn walk(root: &Path, look: &mut dyn FnMut(String, &Path)) {
     }
 }
 
-/// Two spellings that are one name on some stick are one here.
+/// Two spellings that are one name on a Mac's disk are one here. The dotless
+/// i has `I` for a capital, and still no disk takes the two for one: not a
+/// Mac's, not FAT32 and not exFAT.
 fn one_spelling(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
-    path.nfc().collect::<String>().to_lowercase().to_uppercase()
+    path.nfc().collect::<String>().to_lowercase().split('ı').map(str::to_uppercase).collect::<Vec<_>>().join("ı")
 }
 
 /// The one name two spellings of a song's file have where the disk takes them
