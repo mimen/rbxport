@@ -508,7 +508,8 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     // SQLite replays the log it finds beside a database, whoever wrote either.
     if bytes_at(&left, Path::new(LIBRARIES[0])).is_some_and(|bytes| bytes.starts_with(b"their ")) {
         for log in LOGS {
-            let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(log)));
+            // One that a repair cut to nothing has nothing to replay, and is as good as gone.
+            let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(log)).filter(|bytes| !bytes.is_empty()));
             if was != is { found.wrong.push(format!("{log} is {} beside another program's database", if is.is_some() { "back" } else { "gone" })); }
         }
     }
