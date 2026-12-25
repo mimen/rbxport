@@ -81,6 +81,69 @@ fn a_library_file_with_the_same_bytes_is_left_alone_and_a_damaged_one_is_not() {
     assert!(sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date);
 }
 
+/// Syncs `tracks` and gives the library files the stage held, once it was complete and again right before the switch.
+fn staged_libraries(stick: &Path, tracks: &[SourceTrack]) -> [Vec<String>; 2] {
+    let mut held = Vec::new();
+    sync(stick, tracks, |at, stage| if ["verifying", "publishing"].contains(&at) {
+        let mut names: Vec<String> = std::fs::read_dir(stage.join("PIONEER/rekordbox")).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap()).collect();
+        names.sort();
+        held.push(names);
+    }).unwrap();
+    held.try_into().unwrap()
+}
+
+#[test]
+fn a_library_file_with_the_same_bytes_is_not_written_to_the_stage_unless_the_stick_has_it_damaged() {
+    let (home, stick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut tracks = library(home.path());
+    sync(stick.path(), &tracks, |_, _| {}).unwrap();
+    let libraries = stick.path().join("PIONEER/rekordbox");
+    let held = SAME.map(|name| std::fs::read(libraries.join(name)).unwrap());
+
+    change_a_cue(&mut tracks, 20_000);
+    assert_eq!(staged_libraries(stick.path(), &tracks), [["exportLibrary.db"], ["exportLibrary.db"]]);
+
+    // The record says that the stick has each of them, and only its bytes say that one is damaged.
+    for (number, name) in SAME.into_iter().enumerate() {
+        let file = libraries.join(name);
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut damaged = held[number].clone();
+        *damaged.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&file, &damaged).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        change_a_cue(&mut tracks, 30_000 + u32::try_from(number).unwrap() * 1_000);
+        let mut both = ["exportLibrary.db", name];
+        both.sort_unstable();
+        assert_eq!(staged_libraries(stick.path(), &tracks), [both, both], "{name}");
+        assert_eq!(SAME.map(|name| std::fs::read(libraries.join(name)).unwrap()), held, "{name} is whole again");
+        assert!(rbl_export::verify(stick.path()).unwrap().is_ok(), "{name}");
+    }
+    assert!(sync(stick.path(), &tracks, |_, _| {}).unwrap().up_to_date);
+}
+
+/// The choice not to write one again rests on what the sync read when it began.
+#[test]
+fn a_library_file_damaged_after_it_was_left_out_of_the_stage_stops_the_sync_and_the_next_one_mends_it() {
+    for (name, when) in SAME.into_iter().flat_map(|name| ["database", "verifying", "publishing"].map(|when| (name, when))) {
+        let (home, stick) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut tracks = library(home.path());
+        sync(stick.path(), &tracks, |_, _| {}).unwrap();
+        let (file, database) = (stick.path().join("PIONEER/rekordbox").join(name), stick.path().join("PIONEER/rekordbox/exportLibrary.db"));
+        let (whole, before) = (std::fs::read(&file).unwrap(), std::fs::read(&database).unwrap());
+        change_a_cue(&mut tracks, 20_000);
+        let refused = sync(stick.path(), &tracks, |at, _| if at == when {
+            let mut damaged = whole.clone();
+            *damaged.last_mut().unwrap() ^= 0xff;
+            std::fs::write(&file, damaged).unwrap();
+        }).unwrap_err().to_string();
+        assert!(refused.contains("device changed during sync"), "{name}, {when}: {refused}");
+        assert_eq!(std::fs::read(&database).unwrap(), before, "{name}, {when}: nothing was switched");
+        sync(stick.path(), &tracks, |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), whole, "{name}, {when}");
+        assert!(rbl_export::verify(stick.path()).unwrap().is_ok(), "{name}, {when}");
+    }
+}
+
 fn everything_below(folder: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).unwrap().flatten() {
         found.push(entry.path());
