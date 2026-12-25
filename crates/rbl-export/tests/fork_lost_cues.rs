@@ -169,3 +169,20 @@ fn a_song_without_cues_goes_without_files_of_ours() {
     assert_eq!(library.on_stick(stick.path()).0, Vec::<&str>::new());
     assert!(verify(stick.path()).unwrap().is_ok());
 }
+
+/// Cues set on a song that was never analysed.
+#[test]
+fn a_song_that_was_never_analysed_keeps_its_cues() {
+    let (mut library, stick) = (Library::new(), common::stick());
+    library.songs[0].analysis_source = None;
+    for round in 0..2 {
+        let report = library.sync(stick.path()).unwrap();
+        assert_eq!(library.on_stick(stick.path()), (vec![], false, false), "{:?}", report.warnings);
+        assert_eq!(report.up_to_date, round == 1);
+    }
+    library.songs[0].cues = Some(Vec::new());
+    library.sync(stick.path()).unwrap();
+    let record = Manifest::load(stick.path()).unwrap();
+    assert!(record.tracks.iter().find(|song| song.library_id == 1).unwrap().anlz_dir.is_empty(), "no cues, no analysis: nothing to write");
+    assert!(verify(stick.path()).unwrap().is_ok());
+}
