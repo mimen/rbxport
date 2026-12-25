@@ -239,7 +239,9 @@ fn clear(root: &Path, journal: &Path, places: BTreeSet<PathBuf>) -> std::io::Res
 /// For a publication that brings `paths`. Only one that goes on or back makes such folders, and not to stage in them.
 pub(super) fn clear_journal<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
     if !needed(root) { return Ok(()); }
-    clear(root, journal, paths.flat_map(|path| path.ancestors().skip(1)).map(Path::to_owned).collect())
+    // Settling makes a folder beside the record for what it keeps, also for a publication that brings no record.
+    let keeps = ["PIONEER/rbxport", ".PIONEER/rbxport"].map(PathBuf::from);
+    clear(root, journal, paths.flat_map(|path| path.ancestors().skip(1)).map(Path::to_owned).chain(keeps).collect())
 }
 
 /// For an old `stage`: in the folders of the library that it brings something for, and in those that a sync makes others

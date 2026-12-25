@@ -785,6 +785,36 @@ fn a_repaired_stick_has_one_whole_name_for_a_doubled_file() {
     assert_eq!(list(&repaired(&state, false)), ["b/x 0", "c/x 4", "e 0", "f 0", "g 99"]);
 }
 
+/// A pull can leave the old log under two names, and another program then write its library, with what is still only in
+/// that log. A repair cuts one of the names. Where that is the library's, the library is without its log before recovery
+/// starts. Recovery puts none back beside it, but keeps what the log says with all else that settling keeps.
+#[test]
+fn what_another_program_has_in_a_log_that_a_repair_cut_is_kept() {
+    let (log, twin) = (Path::new(LOGS[0]), Path::new(JOURNAL).join(".previous").join(LOGS[0]));
+    for plan in both("a sync") {
+        let mut tried = BTreeSet::new();
+        for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then both libraries rewritten")) {
+            if pull.state.get(&twin) != Some(&Thing::SameFile(log.into())) && pull.state.get(log) != Some(&Thing::SameFile(twin.clone())) { continue; }
+            let mut state = pull.state.clone();
+            for name in [log, &twin] { if let Some(thing @ Thing::File { .. }) = state.get_mut(name) { *thing = Thing::File { bytes: Arc::new(b"their log".to_vec()), time: LATE }; } }
+            for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                let folder = tempfile::tempdir().unwrap();
+                let root = folder.path().canonicalize().unwrap();
+                let mut stick = Stick::lay_out(&root, &state);
+                stick.watch = false;
+                let (done, stick) = on(stick, || recover(&root, &plan, false, &mut false));
+                done.unwrap();
+                let (left, was) = (stick.state(), bytes_at(&state, log).unwrap());
+                assert_eq!(bytes_at(&left, Path::new(LIBRARIES[0])), Some(b"their old library".to_vec()), "{}{how}", pull.trail);
+                assert_eq!(bytes_at(&left, log), Some(was.clone()).filter(|was| !was.is_empty()), "{}{how}", pull.trail);
+                assert!(left.keys().any(|path| bytes_at(&left, path).is_some_and(|bytes| bytes == b"their log")), "{}{how}: {left:?}", pull.trail);
+                tried.insert(was);
+            }
+        }
+        assert_eq!(tried.len(), 2, "{}: the log was cut in one case, and whole in another", plan.name);
+    }
+}
+
 /// The record's folder is new on a stick whose first sync was pulled. Settling another program's
 /// changes needs it before the record does, and a half-made one could never hold a record.
 #[test]
@@ -939,7 +969,7 @@ fn a_file_that_a_repair_puts_in_place_of_a_folder_stops_no_recovery() {
                 let first = follow(pull, plan, false, true, &synced);
                 for (state, at) in first.next.into_iter().filter(|(state, _)| state.values().any(|thing| *thing == Thing::Hollow)) {
                     made.extend(state.iter().filter(|(_, thing)| **thing == Thing::Hollow).map(|(path, _)| path.clone()));
-                    for (state, how) in mounted(&state) {
+                    for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
                         if !seen.insert(mark(&state)) { continue; }
                         let trail = format!("{} > {at}{how}", pull.trail);
                         for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), plan, false, false, &synced).wrong { wrong.lock().unwrap().entry(format!("{}: {why}", plan.name)).or_default().push(trail.clone()); }
