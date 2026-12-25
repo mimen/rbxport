@@ -46,7 +46,7 @@ fn a_note_stays_until_both_names_are_gone_for_certain() {
 fn a_spare_copy_is_called_whole_once_it_is() {
     let (root, [journal, song, kept]) = doubled_song();
     let path = Path::new("Contents/song.mp3");
-    let (done, log) = during(|| keep_spare(root.path(), &journal, path, [&song, &kept]).unwrap());
+    let (done, log) = during(|| keep_spare(root.path(), &journal, path, &[&song, &kept]).unwrap());
     assert!(done);
     let whole = first(&log, |did| matches!(did, Did::Make(path) if is_note(path, WHOLE)));
     let spare = previous(&journal, path).unwrap();

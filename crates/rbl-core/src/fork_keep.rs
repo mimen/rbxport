@@ -146,6 +146,8 @@ const THEIRS: &str = ".theirs-";
 /// All is in place, and only the previous files are still to be moved away.
 pub(crate) const SETTLED: &str = ".settled";
 const ROLLBACK: &str = ".rollback";
+/// Second names of renamed songs, see [`separate_names`].
+const ALIAS: &str = ".alias-";
 /// Folders on their way to their place.
 const MADE: &str = ".folder-";
 
@@ -382,7 +384,7 @@ fn finish_partings(root: &Path, journal: &Path) -> std::io::Result<()> {
 
 /// Parts the two `names` of the only copy of `path`, which is then in the journal for [`previous`].
 /// `false` when the stick has no room for that, and nothing was done.
-fn keep_spare(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std::io::Result<bool> {
+fn keep_spare(root: &Path, journal: &Path, path: &Path, names: &[&Path]) -> std::io::Result<bool> {
     if !is_spare(journal, path)? {
         let spare = aside(journal, SPARE, path)?;
         if !fill(&spare, names[0])? { return Ok(false); }
@@ -390,7 +392,7 @@ fn keep_spare(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> st
         barrier_at(&spare)?;
         note(journal, &format!("{WHOLE}{}", named_after(path)))?;
     }
-    part(root, journal, names)?;
+    part_all(root, journal, names)?;
     Ok(true)
 }
 
@@ -426,14 +428,15 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
         if !back && !step.present && !notes.stays(step.path, back) {
             part(root, journal, [&target, &kept])?;
         } else if back || !step.present {
-            separate(root, journal, step.path, [&target, &kept])?;
-        } else if readable(&image)? && !keep_spare(root, journal, step.path, [&target, &kept])? {
+            separate(root, journal, step.path, &[&target, &kept])?;
+        } else if readable(&image)? && !keep_spare(root, journal, step.path, &[&target, &kept])? {
             // The new file is here, so only a way back would miss it.
             note_lost(journal, step.path)?;
             part(root, journal, [&target, &kept])?;
         }
     }
     let mut fits = true;
+    let aliased = notes.names.iter().any(|name| name.to_string_lossy().starts_with(ALIAS));
     for (to, from) in moves {
         settle_outgoing(root, journal, from)?;
         let (old, new) = (root.join(from), root.join(to));
@@ -443,8 +446,8 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
             let out = aside(journal, OUTGOING, to)?;
             if twins(&new, &out)? { part(root, journal, [&new, &out])?; }
         }
-        if if both { doubled(&old, &new)? } else { same_song(&old, &new)? } {
-            separate(root, journal, from, [&new, &old])?;
+        if if both { doubled(&old, &new)? } else { same_song(&old, &new)? } || aliased && !aliases(journal, &old)?.is_empty() {
+            separate_names(root, journal, from, &old, &new)?;
         } else if is_spare(journal, from)? && !old.try_exists()? && !new.try_exists()? {
             put_copy(root, journal, &previous(journal, from)?, from)?;
         }
@@ -466,11 +469,11 @@ pub(crate) fn one_name<'a>(root: &Path, notes: &Notes, to: &'a Path, from: &'a P
 }
 
 /// Parts the two `names` of the only copy of `path`, and puts it at `path` with a place of its own.
-fn separate(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std::io::Result<()> {
+fn separate(root: &Path, journal: &Path, path: &Path, names: &[&Path]) -> std::io::Result<()> {
     if keep_spare(root, journal, path, names)? && put_copy(root, journal, &previous(journal, path)?, path)? { return Ok(()); }
     // No room for a second copy until the first is gone. A stick pulled before the file is back has lost it, and recovery says so.
     let (bytes, time) = (std::fs::read(names[0])?, names[0].metadata()?.modified()?);
-    part(root, journal, names)?;
+    part_all(root, journal, names)?;
     put_with(root, journal, path, |out| {
         let mut file = std::fs::File::create(out)?;
         file.write_all(&bytes)?;
@@ -479,11 +482,36 @@ fn separate(root: &Path, journal: &Path, path: &Path, names: [&Path; 2]) -> std:
     }).map(drop)
 }
 
+/// Parts a renamed song that is under its old name `path`, at `old`, and its `new` one.
+///
+/// Once one of two names has gone, the other can be one that nothing writes over. So the new name moves
+/// into the journal first, where that is in nobody's way, and the old one is there to be written.
+fn separate_names(root: &Path, journal: &Path, path: &Path, old: &Path, new: &Path) -> std::io::Result<()> {
+    if new.try_exists()? {
+        rename(new, &free_name(journal, ALIAS)?)?;
+        left(Some(journal))?;
+        left(new.parent())?;
+    }
+    let aliases = aliases(journal, old)?;
+    let names: Vec<&Path> = std::iter::once(old).chain(aliases.iter().map(PathBuf::as_path)).collect();
+    separate(root, journal, path, &names)
+}
+
+/// The names in the journal that stand for the file at `name` too.
+fn aliases(journal: &Path, name: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(journal)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(ALIAS) && doubled(name, &entry.path())? { found.push(entry.path()); }
+    }
+    Ok(found)
+}
+
 /// Parts a file from its name in the journal, where [`put_with`] had it. It is put again from the journal's other copy, if there is one.
 fn settle_outgoing(root: &Path, journal: &Path, path: &Path) -> std::io::Result<()> {
     let (out, target) = (aside(journal, OUTGOING, path)?, root.join(path));
     if !twins(&target, &out)? { return Ok(()); }
-    if readable(&previous(journal, path)?)? { part(root, journal, [&target, &out]) } else { separate(root, journal, path, [&target, &out]) }
+    if readable(&previous(journal, path)?)? { part(root, journal, [&target, &out]) } else { separate(root, journal, path, &[&target, &out]) }
 }
 
 // ---- Out of the journal ----
