@@ -1036,6 +1036,8 @@ pub(crate) fn with_digests(stage: &Path, record: &[u8], sizes: &BTreeMap<PathBuf
 pub(crate) struct Digests {
     libraries: BTreeMap<PathBuf, String>,
     staged: Staged,
+    /// The names, [`unspelled`], that had no file before.
+    free: BTreeSet<String>,
     /// When the publication last did something.
     last: SystemTime,
 }
@@ -1048,7 +1050,8 @@ impl Digests {
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         let libraries = entries.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["digest"].as_str()?.to_owned()))).collect();
         let seen = std::fs::read_dir(journal)?.flatten().find_map(|entry| entry.file_name().to_str()?.strip_prefix(SEEN)?.parse().ok());
-        Ok(Self { libraries, staged: Staged::of(journal)?, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)) })
+        let free = entries.iter().filter(|entry| entry["had_target"] == false).filter_map(|entry| Some(unspelled(entry["path"].as_str()?.as_ref()))).collect();
+        Ok(Self { libraries, staged: Staged::of(journal)?, free, last: seen.map_or_else(|| last_change(journal), |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)) })
     }
 
     /// Keeps that time before recovery changes anything, for its own steps look like the publication's.
@@ -1061,15 +1064,27 @@ impl Digests {
     }
 
     /// Whether another program wrote the file at `path`, which has a time `late` enough for it.
-    /// A file that is still to be replaced has its copy to tell: a player's clock is often wrong.
+    /// Where the journal can tell, the time says nothing: a player's clock is often wrong.
     pub(crate) fn theirs(&self, root: &Path, journal: &Path, path: &Path, present: bool, late: bool) -> std::io::Result<bool> {
-        let image = journal.join(path);
-        if present && !is_manifest(path) && readable(&image)? {
-            let (target, kept) = (root.join(path), previous(journal, path)?);
+        let (target, image, kept) = (root.join(path), journal.join(path), previous(journal, path)?);
+        if !is_manifest(path) && readable(&target)? {
+            let (waits, kept, free) = (present && readable(&image)?, readable(&kept)?.then_some(kept), self.free.contains(&unspelled(path)));
+            // Nothing has been put under this name yet, or ever is.
+            if free && (waits || !present) { return Ok(!waits || !twins(&target, &image)?); }
             // The new one can have its name and still be in the journal, when a pull kept half of that rename.
-            if readable(&kept)? && target.try_exists()? { return Ok(!same_file_contents(&target, &kept)? && !same_file_contents(&target, &image)?); }
+            if let (true, Some(kept)) = (waits, &kept) { return Ok(!same_file_contents(&target, kept)? && !same_file_contents(&target, &image)?); }
+            // It is in place, and recovery would put the previous one over it, or take it away.
+            if present && !waits && (free || kept.is_some()) && self.changed(path, &target)? { return Ok(kept.is_none_or(|kept| !same_file_contents(&target, &kept).unwrap_or(false))); }
         }
         Ok(late && !self.ours(root, journal, path, present)?)
+    }
+
+    /// Whether `target` is certainly not what was staged for `path`: a library that reads otherwise, or cues of another length.
+    fn changed(&self, path: &Path, target: &Path) -> std::io::Result<bool> {
+        if let Some(known) = self.libraries.get(path) { return Ok(digest(target)? != *known); }
+        // A repair of the stick can cut a song of ours.
+        let size = if path.starts_with("Contents") { None } else { self.staged.0.get(&unspelled(path)).copied().flatten() };
+        Ok(size.is_some_and(|size| target.metadata().is_ok_and(|meta| meta.len() != size)))
     }
 
     /// Whether the file at `path`, though its time is late, is this
@@ -1489,7 +1504,9 @@ pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::
     let before = before_theirs(journal)?;
     let steps: Vec<&Step<'_>> = steps.iter().filter(|step| !before.contains(step.path)).collect();
     for step in steps.iter().filter(|step| step.present && step.from.is_none()) {
-        if step.replaced(journal)? && twins(&journal.join(step.path), &root.join(step.path))? {
+        let (image, target) = (journal.join(step.path), root.join(step.path));
+        // Another program can have put the same song under a name that was free. It stays, for there the way forward ends.
+        if step.replaced(journal)? && twins(&image, &target)? || step.had_target == Some(false) && same_song(&image, &target)? {
             return Ok(true);
         }
     }
@@ -1794,6 +1811,87 @@ mod tests {
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"old cues".to_vec()), Some(b"song".to_vec())]);
         assert_eq!(read(root.path(), &format!("kept/previous/{LIBRARY}")).as_deref(), Some(&b"old library"[..]));
+    }
+
+    fn years_ago(path: &Path) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    }
+
+    /// Recovers as the exporter does, and says whether it saw another program's file.
+    fn recovered(root: &Path) -> bool {
+        let Err(error) = Publication::recover(root, ".journal") else { return false };
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root, ".journal", &root.join("kept")).unwrap();
+        true
+    }
+
+    /// The new library was in place when the stick was pulled. A player added to it, and then recovery has to go back.
+    #[test]
+    fn a_new_library_changed_by_a_player_with_a_wrong_clock_stays() {
+        for path in [LIBRARY, CUES] {
+            for marked in [false, true] {
+                let root = pulled(5, |root, journal| {
+                    // The record's name went back to the old one, which is half of its rename.
+                    std::fs::copy(journal.join(".previous").join(RECORD), root.join(RECORD)).unwrap();
+                    if marked { super::mark_rollback(journal).unwrap(); }
+                });
+                put(root.path(), path, b"written on a player");
+                years_ago(&root.path().join(path));
+                let seen = recovered(root.path());
+                assert_eq!(read(root.path(), path).as_deref(), Some(&b"written on a player"[..]), "{path}, marked {marked}, seen {seen}");
+                assert!(!root.path().join(".journal").exists());
+            }
+        }
+    }
+
+    /// Nothing was published yet under the name another program took, whatever time its file has.
+    #[test]
+    fn a_file_with_an_early_time_under_a_name_that_was_free_does_not_stop_recovery_for_good() {
+        for bytes in [&b"another song"[..], b"song"] {
+            let root = pulled(0, |_, _| {});
+            put(root.path(), SONG, bytes);
+            years_ago(&root.path().join(SONG));
+            recovered(root.path());
+            assert_eq!([SONG, LIBRARY, RECORD, GONE].map(|path| read(root.path(), path)), [bytes, b"old library", b"old record", b"old song"].map(|bytes| Some(bytes.to_vec())));
+            assert!(!root.path().join(".journal").exists());
+        }
+    }
+
+    /// Every sync names the log of the database, to take away the one there is. A player can leave one where there was none.
+    #[test]
+    fn a_log_with_an_early_time_does_not_stop_recovery_for_good() {
+        const DATABASE: &str = "PIONEER/rekordbox/exportLibrary.db";
+        for (database, done) in [(false, true), (true, true), (false, false), (true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            for path in [DATABASE, RECORD] { put(root.path(), path, b"old"); }
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            for path in [DATABASE, RECORD] { put(publication.stage(), path, b"new"); }
+            let log = format!("{DATABASE}-wal");
+            publication.commit_retained(&[log.as_str(), DATABASE, RECORD].map(PathBuf::from)).unwrap();
+            drop(publication);
+            let journal = root.path().join(".journal");
+            if !done {
+                for path in [RECORD, DATABASE] {
+                    std::fs::create_dir_all(journal.join(path).parent().unwrap()).unwrap();
+                    std::fs::rename(root.path().join(path), journal.join(path)).unwrap();
+                    std::fs::copy(journal.join(".previous").join(path), root.path().join(path)).unwrap();
+                }
+                // A library is copied before the journal is there, the record only as it goes.
+                std::fs::remove_file(journal.join(".previous").join(RECORD)).unwrap();
+            }
+            put(root.path(), &log, b"written on a player");
+            years_ago(&root.path().join(&log));
+            if database {
+                put(root.path(), DATABASE, b"changed on a player");
+                years_ago(&root.path().join(DATABASE));
+            }
+            let said = format!("the database too: {database}, published: {done}");
+            assert!(recovered(root.path()), "{said}");
+            assert!(!journal.exists(), "{said}");
+            // A log belongs to the database it was written beside.
+            assert_eq!(read(root.path(), &log).is_some(), database, "{said}");
+            if database { assert_eq!(read(root.path(), DATABASE).as_deref(), Some(&b"changed on a player"[..]), "{said}"); }
+        }
     }
 
     #[test]
