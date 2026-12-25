@@ -66,12 +66,17 @@ fn check(image: &Path, fs: &str, at: &Path) -> (&'static str, String, Option<(us
         run("perl", &args)
     };
     let (code, first) = fsck("-n");
-    let found = if code == 0 { "sound" } else if (0..2).any(|_| fsck("-y").0 == 0) { "repaired" } else { "lost" };
+    // Only what the check then calls sound is mounted. The system's own repair of the rest can go round for ever, as root.
+    let found = if code == 0 { "sound" } else if (0..2).any(|_| fsck("-y").0 == 0) && fsck("-n").0 == 0 { "repaired" } else { "lost" };
     let songs = (found != "lost").then(|| {
         std::fs::create_dir_all(at).unwrap();
-        let (code, said) = run("diskutil", &["mount", "readOnly", "-mountPoint", at.to_str().unwrap(), &device]);
+        // By hand, as this user: that starts no repair, and asks nothing of the system's disk service.
+        let kind = match fs { "ExFAT" => "exfat", "MS-DOS FAT32" => "msdos", _ => "hfs" };
+        let (code, said) = run("perl", &["-e", "alarm 60; exec @ARGV", "/sbin/mount", "-r", "-t", kind, &device, at.to_str().unwrap()]);
         assert_eq!(code, 0, "{said}");
-        songs(at)
+        let songs = songs(at);
+        run("/sbin/umount", &["-f", at.to_str().unwrap()]);
+        songs
     }).flatten();
     run("hdiutil", &["detach", "-quiet", "-force", &device]);
     let first: Vec<_> = first.lines().map(str::trim).filter(|line| !line.starts_with("**") && !line.starts_with("Executing") && !line.is_empty()).take(4).map(str::to_owned).collect();
@@ -84,19 +89,6 @@ fn songs(stick: &Path) -> Option<(usize, usize)> {
     let rows = pdb.table(rbl_pdb::PageType::Tracks).map(|table| pdb.track_rows(table)).unwrap_or_default();
     let gone = rows.iter().filter(|row| !std::fs::metadata(stick.join(row.file_path.trim_start_matches('/'))).is_ok_and(|meta| meta.len() > 0)).count();
     Some((rows.len(), gone))
-}
-
-/// What a Mac makes of a clone when it is put in: how it is mounted, and what is on it.
-fn put_in(image: &Path, at: &Path) -> String {
-    std::fs::create_dir_all(at).unwrap();
-    let (code, said) = run("perl", &["-e", "alarm 90; exec @ARGV", "hdiutil", "attach", "-nobrowse", "-mountpoint", at.to_str().unwrap(), image.to_str().unwrap()]);
-    let device = said.lines().find_map(|line| line.split_whitespace().next().filter(|word| word.starts_with("/dev/disk"))).map(str::to_owned);
-    let mounts = run("mount", &[]).1;
-    let mounted = mounts.lines().find(|line| line.contains(at.to_str().unwrap()));
-    let how = match mounted { None => "does not mount", Some(line) if line.contains("read-only") => "mounts read-only", Some(_) => "mounts" };
-    let story = format!("{how} (attach {code}{}), songs {:?}", if code == 0 { String::new() } else { format!(": {}", said.trim()) }, mounted.and_then(|_| songs(at)));
-    if let Some(device) = device { run("hdiutil", &["detach", "-quiet", "-force", &device]); }
-    story
 }
 
 fn pull(fs: &str) {
@@ -148,7 +140,7 @@ fn pull(fs: &str) {
             let place = format!("round {round}, {at} of {took} ms, {stage}");
             if found == "lost" {
                 if stories.len() < 3 && std::fs::create_dir_all(keep).is_ok() { let _ = std::fs::copy(&untouched, keep.join(format!("{}-{}.dmg", std::process::id(), stories.len()))); }
-                stories.push(format!("{place}: {story}. A Mac: {}", put_in(&untouched, &look)));
+                stories.push(format!("{place}: {story}"));
             } else {
                 match songs {
                     Some((_, 0)) => *without.entry("all songs there").or_default() += 1,
