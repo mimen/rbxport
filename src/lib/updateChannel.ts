@@ -6,7 +6,7 @@ import type { UpdateChannel } from "./preferences";
 
 /** A nightly build's version: `1.14.0-nightly.202612190300`. */
 export function isPrerelease(version: string): boolean {
-  return version.includes("-");
+  return version.includes("-") && !version.includes("-fork."); // fork: fork builds
 }
 
 /** Whether the channel carries this version. Stable carries no prerelease. */
