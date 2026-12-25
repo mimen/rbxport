@@ -213,6 +213,17 @@ fn songs_kept_for_a_library_rekordbox_changed_are_found_in_another_time_zone() {
     kept_for_a_changed_library(false, &an_hour_off, &|_| {});
 }
 
+/// What a player adds to a library stays, though its clock was never set.
+#[test]
+fn songs_kept_for_a_library_a_player_without_a_clock_changed_never_stand_in_the_way_of_a_later_sync() {
+    let start = std::time::SystemTime::now();
+    kept_for_a_changed_library(false, &|stick| for library in LIBRARIES.map(|library| stick.join(library)) {
+        // Only what `rekordbox_writes` wrote has a time after this.
+        if library.metadata().unwrap().modified().unwrap() < start + std::time::Duration::from_secs(29) { continue; }
+        std::fs::File::options().write(true).open(library).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    }, &|_| {});
+}
+
 /// A file under the song's new name with another length is not our copy, whatever its time says. The sync leaves it as it
 /// is and goes on, also where a library lists it.
 #[test]
@@ -243,6 +254,18 @@ fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
     assert!(seen > 1, "{seen} pulls left the song under its new name");
 }
 
+/// A sync copies the old libraries before anything changes, and [`pull_back`] takes the copies of those that wait back.
+fn libraries_kept(stick: &Path) {
+    let journal = stick.join(JOURNAL);
+    for change in changes(stick).iter().filter(|change| change.present && change.path.starts_with("PIONEER/rekordbox/") && journal.join(&change.path).exists()) {
+        let (target, kept) = (stick.join(&change.path), journal.join(".previous").join(&change.path));
+        if !target.exists() || kept.exists() { continue; }
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::copy(&target, &kept).unwrap();
+        std::fs::File::options().write(true).open(&kept).unwrap().set_modified(target.metadata().unwrap().modified().unwrap()).unwrap();
+    }
+}
+
 /// `pulled` happens to the stick before recovery, `back` after it.
 fn kept_for_a_changed_library(converted: bool, pulled: &dyn Fn(&Path), back: &dyn Fn(&Path)) {
     let case = Case::with(converted, |_| {});
@@ -257,9 +280,12 @@ fn kept_for_a_changed_library(converted: bool, pulled: &dyn Fn(&Path), back: &dy
             let stick = case.at(&said);
             copy_tree(&case.at("done"), &stick);
             pull_back(&stick, at, false);
+            libraries_kept(&stick);
             for library in libraries { rekordbox_writes(&stick, library); }
             pulled(&stick);
+            let theirs: Vec<_> = libraries.iter().map(|library| std::fs::read(stick.join(library)).unwrap()).collect();
             rbl_export::before_sync(&stick, None).unwrap_or_else(|error| panic!("{said}, recovery: {error}"));
+            for (library, theirs) in libraries.iter().zip(&theirs) { assert!(std::fs::read(stick.join(library)).unwrap() == *theirs, "{said}: {library} is gone"); }
             back(&stick);
             // Then the old set again, whose names what stayed may have taken, and the new one once more.
             for (tracks, set) in [(&case.after, "new"), (&case.before, "old"), (&case.after, "new")] {

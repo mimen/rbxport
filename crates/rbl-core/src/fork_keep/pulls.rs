@@ -157,13 +157,16 @@ fn with_guests(state: &State, over: bool) -> Option<State> {
     wrote.then_some(with)
 }
 
-/// `state` after another program wrote these libraries anew. `None` where it did so before, or one is not whole.
-fn rewritten(state: &State, libraries: &[&str]) -> Option<State> {
+/// The time a player gives what it writes, whose clock was never set.
+const NO_CLOCK: u64 = 1_000_000_000;
+
+/// `state` after another program wrote these libraries anew at `time`. `None` where it did so before, or one is not whole.
+fn rewritten(state: &State, libraries: &[&str], time: u64) -> Option<State> {
     let mut with = state.clone();
     for library in libraries.iter().map(PathBuf::from) {
         let Some(Thing::File { bytes, .. }) = state.get(&library) else { return None };
         if bytes.starts_with(b"their ") || state.values().any(|thing| *thing == Thing::SameFile(library.clone())) { return None; }
-        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time: LATE });
+        with.insert(library, Thing::File { bytes: Arc::new([b"their ", &bytes[..]].concat()), time });
     }
     Some(with)
 }
@@ -460,6 +463,10 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, plan, None)).map(|why| format!("after recovery, {why}")));
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
+    for library in LIBRARIES {
+        let [was, is] = [&pull.state, &left].map(|state| bytes_at(state, Path::new(library)));
+        if was.as_ref().is_some_and(|bytes| bytes.starts_with(b"their ")) && was != is { found.wrong.push(format!("another program's {library} is gone")); }
+    }
     // SQLite replays the log it finds beside a database, whoever wrote either.
     if bytes_at(&left, Path::new(LIBRARIES[0])).is_some_and(|bytes| bytes.starts_with(b"their ")) {
         for log in LOGS {
@@ -546,9 +553,10 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
     let mut pulls = Vec::new();
     for (state, at) in stick.states {
         for library in LIBRARIES {
-            if let Some(state) = rewritten(&state, &[library]) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
+            if let Some(state) = rewritten(&state, &[library], LATE) { pulls.push(Pull { state, trail: format!("{at}, then {library} rewritten"), told: Vec::new() }); }
         }
-        let both = rewritten(&state, &LIBRARIES);
+        let both = rewritten(&state, &LIBRARIES, LATE);
+        if let Some(state) = rewritten(&state, &LIBRARIES, NO_CLOCK) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten by a player without a clock"), told: Vec::new() }); }
         // rekordbox writes both as soon as it sees the stick, and it can add songs.
         if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added"), told: Vec::new() }); }
         for (over, what) in [(false, "songs added"), (true, "songs written over")] {
@@ -817,7 +825,7 @@ fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
         for pull in pulled(&plan).iter().filter(|pull| pick(pull)) {
             let first = follow(pull, &plan, false, true, &synced);
             for (state, at) in first.next {
-                let theirs = rewritten(&state, &LIBRARIES).map(|state| (state, ", then both libraries rewritten"));
+                let theirs = rewritten(&state, &LIBRARIES, LATE).map(|state| (state, ", then both libraries rewritten"));
                 for (state, how) in mounted(&state).into_iter().chain(theirs).chain([(state, "")]) {
                     tried += 1;
                     let trail = format!("{} > {at}{how}", pull.trail);
