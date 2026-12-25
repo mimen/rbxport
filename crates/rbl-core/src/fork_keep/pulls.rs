@@ -1007,6 +1007,27 @@ fn only_lacks(folder: &str, why: &str) -> bool {
     image.is_some_and(|(path, more)| inside(path) && (more.is_empty() || more.starts_with(" THEN The previous library is back, without ")))
 }
 
+/// A journal says which folders in it may move whole. One of an older version doesn't, and a drive can lose half of that
+/// note. No folder moves whole then, and the rest goes on as ever.
+#[test]
+fn a_journal_that_does_not_say_which_folders_move_whole_goes_on_file_by_file() {
+    let list = Path::new(JOURNAL).join(beside::HOME);
+    for plan in plans().into_iter().filter(|plan| plan.fat) {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for pull in pulled(&plan).into_iter().filter(|pull| !pull.trail.contains(", then ") && !pull.trail.contains("times")) {
+            let Some(Thing::File { bytes, time }) = pull.state.get(&list).cloned() else { continue };
+            for half in [false, true] {
+                let mut state = pull.state.clone();
+                if half { state.insert(list.clone(), Thing::File { bytes: Arc::new(bytes[..bytes.len() / 2].to_vec()), time }); } else { state.remove(&list); }
+                tried += 1;
+                assert_eq!(follow(&Pull { state, trail: pull.trail.clone(), told: Vec::new() }, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}, half {half}: {}", plan.name, pull.trail);
+            }
+        }
+        // An edit brings no new folder.
+        assert!(tried > 0 || plan.edit, "{}", plan.name);
+    }
+}
+
 /// Every folder that recovery makes can be there without its list when that is pulled, and a repair then puts a file
 /// without bytes in its place. All pulls of the sync are followed, and of those of the recovery the ones with such a folder.
 #[test]

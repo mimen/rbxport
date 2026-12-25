@@ -1381,6 +1381,8 @@ fn clear(folder: &Path, stays: &dyn Fn(&Path) -> bool) -> bool {
 /// made on the stick is written in two parts, its name first, and one pulled
 /// in between could not be read, nor could anything be put in it later. On a
 /// blank stick that is `PIONEER` with the libraries in it, once the songs are there.
+///
+/// On FAT a folder notes the one it is in, so there it also has to be made for this very place (`beside.rs`).
 pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &Arrivals<'_>) -> std::io::Result<Option<PathBuf>> {
     let mut missing = Vec::new();
     for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
@@ -1389,6 +1391,7 @@ pub(crate) fn new_folder(root: &Path, journal: &Path, path: &Path, arrivals: &Ar
         }
         missing.push(folder);
     }
+    if let Some(home) = &arrivals.home { missing = missing.pop().filter(|highest| home.contains(*highest)).into_iter().collect(); }
     for folder in missing.into_iter().rev() {
         let library = arrivals.has_library(folder);
         if all_new(journal, folder, &arrivals.new, !library)? && (!library || arrivals.only_left(journal, folder)?) {
@@ -1404,16 +1407,17 @@ pub(crate) struct Arrivals<'a> {
     /// Asked about for every new folder, of which a first sync has thousands.
     libraries: Vec<&'a Path>,
     new: BTreeSet<&'a Path>,
+    home: Option<BTreeSet<PathBuf>>,
 }
 
 impl<'a> Arrivals<'a> {
-    pub(crate) fn new(entries: impl Iterator<Item = (&'a Path, bool)>) -> Self {
+    pub(crate) fn new(root: &Path, journal: &Path, entries: impl Iterator<Item = (&'a Path, bool)>) -> std::io::Result<Self> {
         let (mut all, mut new) = (Vec::new(), BTreeSet::new());
         for (path, is_new) in entries {
             all.push(path);
             if is_new { new.insert(path); }
         }
-        Self { libraries: all.iter().copied().filter(|path| is_catalog_or_record(path)).collect(), all, new }
+        Ok(Self { libraries: all.iter().copied().filter(|path| is_catalog_or_record(path)).collect(), all, new, home: beside::at_home(root, journal)? })
     }
 
     pub(crate) fn has_library(&self, folder: &Path) -> bool {
