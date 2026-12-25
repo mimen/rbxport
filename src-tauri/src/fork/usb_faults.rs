@@ -1313,3 +1313,77 @@ async fn a_song_is_read_no_further_once_nobody_waits_for_its_hash() {
     println!("let go after {:?}", since.elapsed());
     assert!(!open(), "it reads on");
 }
+
+/// Try only. A library of 500 songs and a stick that has them, one cue changed since. A process of its own then serves the library, as a
+/// host that has just started, and is asked four times: `cargo test -p rbxport --lib -- --ignored --nocapture how_long_a_host_takes_to_answer`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn how_long_a_host_takes_to_answer() {
+    let n: usize = std::env::var("ANSWER_SONGS").ok().and_then(|n| n.parse().ok()).unwrap_or(500);
+    if let Some(at) = std::env::var_os("ANSWER_ASK").map(PathBuf::from) { return ask_the_host(&at, n).await; }
+    // Each song has the grid, waveforms and cues of a six-minute one, and a cover.
+    let noise = |length: usize, song: usize| (0..length).map(|n| (n.wrapping_mul(2_654_435_761).wrapping_add(song * 977) >> 13) as u8).collect::<Vec<_>>();
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().to_path_buf();
+    let made = library_of(&at, n, 17_640);
+    let beats: Vec<_> = (0..750_u32).map(|n| rbl_anlz::Beat { beat_number: (n % 4) as u16 + 1, tempo_x100: 12_500, time_ms: n * 480 }).collect();
+    for i in 0..n {
+        let analysis = made.0.share_root.join(format!("PIONEER/USBANLZ/{i:03}/0000{i:04}/ANLZ0000.DAT"));
+        std::fs::write(&analysis, rbl_anlz::AnlzBuilder::new().path("/x.wav").beat_grid(&beats).waveform_preview(b"PWAV", &noise(400, i)).waveform_preview(b"PWV2", &noise(100, i)).finish()).unwrap();
+        std::fs::write(analysis.with_extension("EXT"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV3", 1, &noise(54_000, i)).waveform_scroll(b"PWV5", 2, &noise(108_000, i)).waveform_scroll(b"PWV4", 6, &noise(7_200, i)).finish()).unwrap();
+        std::fs::write(analysis.with_extension("2EX"), rbl_anlz::AnlzBuilder::new().path("/x.wav").waveform_scroll(b"PWV7", 3, &noise(162_000, i)).waveform_scroll(b"PWV6", 3, &noise(3_600, i)).finish()).unwrap();
+    }
+    let mut world = World::serving(dir, made, |_, _| None).await;
+    load(&world.state, &world.location);
+    world.state.write(|library| {
+        for i in 0..n {
+            for (at, kind) in [1, 2, 3, 5, 6, 7, 8, 9, 0, 0, 0, 0].into_iter().enumerate() { library.add_cue(&fixture::track_id(i), kind, 1_000 + 29_000 * at as u32)?; }
+        }
+        Ok(())
+    }).unwrap();
+    world.host.waits.patience = Duration::from_secs(600);
+    let (app, host, stick) = (world.client.handle().clone(), world.host.clone(), at.join("stick"));
+    std::fs::create_dir_all(&stick).unwrap();
+    let to = stick.clone();
+    let first = tokio::task::spawn_blocking(move || fill(&app, &host, &to)).await.unwrap().unwrap();
+    assert!(first.verified && first.tracks as usize == n, "{first:?}");
+    fixture::add_raw_cue(&world.location, 1, 7777).unwrap();
+    std::fs::write(at.join("host"), &world.host.name).unwrap();
+    for probe in ["", "1"] {
+        println!("ANSWER {n} songs, a host that has just started{}", if probe.is_empty() { "" } else { ", asked to look into every song" });
+        let done = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--nocapture", "--exact", "fork::usb::faults::how_long_a_host_takes_to_answer"])
+            .env("ANSWER_ASK", &at).env("ANSWER_PROBE", probe).status().unwrap();
+        assert!(done.success());
+    }
+    drop(world);
+}
+
+async fn ask_the_host(at: &Path, n: usize) {
+    let location = rbl_db::LibraryLocation { master_db: at.join("master.db"), share_root: at.join("share"), passphrase: fixture::FIXTURE_PASSPHRASE.into(), is_real_install: false };
+    let (app, state) = (tauri::test::mock_app(), Arc::new(AppState::with_backups(at.join("backups"))));
+    app.manage(Arc::clone(&state));
+    let mut world = World::serving(tempfile::tempdir().unwrap(), (location, state, app), |_, _| None).await;
+    load(&world.state, &world.location);
+    // What the client fetched before is still there.
+    world.host.name = std::fs::read_to_string(at.join("host")).unwrap();
+    let probe = std::env::var("ANSWER_PROBE").is_ok_and(|probe| !probe.is_empty());
+    let stick = at.join("stick");
+    for time in 1..=4 {
+        let (host, stick) = (world.host.clone(), stick.clone());
+        let (ms, tracks, files) = tokio::task::spawn_blocking(move || {
+            let request = SelectionRequest { op: Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false }, delete_unlisted_music: false, stick: snapshot(&stick, true).unwrap(), probe, library_context: None };
+            let since = Instant::now();
+            step("client asks");
+            let answer: Answer = host.post("/usb/selection", &request, &std::sync::atomic::AtomicBool::new(false)).map_err(fetch::Stop::into_error).unwrap();
+            step("client has the answer");
+            (since.elapsed().as_secs_f64() * 1e3, answer.selection.tracks.len(), answer.files.len())
+        }).await.unwrap();
+        assert_eq!(tracks, n);
+        println!("ANSWER {time}: {ms:.0} ms, {tracks} songs, {files} files");
+    }
+    if probe { return; }
+    let (app, host) = (world.client.handle().clone(), world.host.clone());
+    let since = Instant::now();
+    let report = tokio::task::spawn_blocking(move || fill(&app, &host, &stick)).await.unwrap().unwrap();
+    println!("ANSWER the whole sync to a plain folder: {:.0} ms, verified {}, {} bytes copied", since.elapsed().as_secs_f64() * 1e3, report.verified, report.bytes_copied);
+}

@@ -320,22 +320,37 @@ fn host_files(tracks: &[rbl_export::SourceTrack], probe: bool) -> Vec<HostFile> 
     files
 }
 
+/// Try only: prints how long it is since the step before, for `how_long_a_host_takes_to_answer`.
+fn step(name: &str) {
+    static LAST: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    if cfg!(test) && std::env::var_os("ANSWER_ASK").is_some() {
+        let (now, mut last) = (std::time::Instant::now(), LAST.lock());
+        println!("STEP {name}: {:.1} ms", last.map_or(0.0, |last| (now - last).as_secs_f64() * 1e3));
+        *last = Some(now);
+    }
+}
+
 fn build(state: &AppState, request: &SelectionRequest) -> AppResult<Answer> {
+    step("host has the request");
     let library = crate::commands::bound_export_library(state, request.library_context.as_deref())?;
     let share = state.share_root();
     let stick = unpack(&request.stick)?;
     let stick = stick.path();
     let delete = request.delete_unlisted_music;
     let volume = rbl_core::durable::VolumeIdentity::capture(stick).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
+    step("host unpacked the stick's files");
     let selection = match &request.op {
         Op::Sync { playlists, automatic } => {
             let chosen = ExportSelection::from_playlists(state, &library, &share, playlists, *automatic)?;
+            step("host read the playlists");
             chosen.for_stick_inspected(state, &library, &share, stick, delete, Some(&volume))?.into_owned()
         }
         Op::Playlist { playlist } => crate::commands::playlist_export_selection(state, &library, &share, stick, &volume, playlist, delete, true)?,
         Op::Tracks { tracks } => crate::commands::track_export_selection(state, &library, &share, stick, &volume, tracks)?,
     };
+    step("host compared with the stick");
     let files = host_files(&selection.tracks, request.probe);
+    step("host looked at its files");
     Ok(Answer { selection: selection.into(), files })
 }
 
@@ -649,7 +664,9 @@ fn write_in_tries<R: Runtime>(
     let _awake = rbl_devices::awake::KeepAwake::new(&format!("RBXport is filling {}", stick.display()));
     let cache = fetch::cache().join(&host.name);
     let mut changed: HashMap<PathBuf, usize> = HashMap::new();
+    step("client begins");
     let packs = host.takes_packed(&reservation.cancel).map_err(fetch::Stop::into_error)?;
+    step("client asked for the version");
     let result = loop {
         reservation.check(stick)?;
         // Playlists that were reviewed are written over as they are, as upstream does.
@@ -659,7 +676,9 @@ fn write_in_tries<R: Runtime>(
         let request = SelectionRequest { op: op.clone(), delete_unlisted_music, stick: snapshot(stick, packs)?, probe: converts, library_context: library_context.map(str::to_owned) };
         // One that was pulled meanwhile looked empty.
         reservation.check(stick)?;
+        step("client read the stick's libraries");
         let answer: Answer = host.post("/usb/selection", &request, &reservation.cancel).map_err(fetch::Stop::into_error)?;
+        step("client has the answer");
         let places = Places::new(&cache, &answer.files);
         let mut selection = answer.selection;
         let unread = unread(stick, &selection.tracks, &answer.files, &places);
@@ -687,6 +706,7 @@ fn write_in_tries<R: Runtime>(
             }
             localize(track, &places);
         }
+        step("client has its own names for the files");
         let selection: ExportSelection = selection.into();
         let replaced = replaced(stick, &selection.tracks, &revisions);
         let mut ahead = ahead(stick, &selection.tracks, &revisions);
@@ -716,6 +736,7 @@ fn write_in_tries<R: Runtime>(
             }),
         );
         fetch::keep(&replaced);
+        step("client looked at the songs on the stick, the exporter begins");
         let written = fetch::exporting(&session, ahead, || {
             let report = write(&selection)?;
             match kept_old(&report.warnings, &selection.tracks, |path| revisions.contains_key(path) && !fetch::unreadable(path)) {
