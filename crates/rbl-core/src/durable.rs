@@ -1511,7 +1511,7 @@ impl Publication {
             if entry.present {
                 if image.try_exists()? {
                     // fork: pulled sticks. When the stick lost the previous file on its way out, the new one is still here.
-                    if mode != FinishMode::Replay && entry.had_target == Some(true)
+                    if !notes.lost(&entry.path) && entry.had_target == Some(true)
                         && !target.try_exists()?
                         && !previous.try_exists()?
                     {
@@ -1519,9 +1519,6 @@ impl Publication {
                             "Publication target vanished at {}; recovery data was retained",
                             entry.path.display()
                         )));
-                    }
-                    if entry.had_target == Some(true) && !target.try_exists()? && !previous.try_exists()? {
-                        fork_keep::note_lost(journal, &entry.path)?;
                     }
                     let target_exists = if entry.had_target == Some(false) {
                         path_entry_exists(&target)?

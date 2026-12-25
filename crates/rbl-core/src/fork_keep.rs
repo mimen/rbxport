@@ -389,6 +389,8 @@ pub(crate) fn settle(root: &Path, journal: &Path, steps: &[Step<'_>], moves: &BT
             }
         }
         settle_outgoing(root, journal, step.path)?;
+        // The previous file was lost on its way out. The new one is still here, so the way forward does not miss it.
+        if !back && step.present && step.had_target == Some(true) && readable(&image)? && !target.try_exists()? && !readable(&previous(journal, step.path)?)? { note_lost(journal, step.path)?; }
         if back && step.present && step.replaced(journal)? && twins(&target, &image)? { part(root, journal, [&target, &image])?; }
         // What is removed is only moved, and what is replaced was copied.
         if !(if step.present { doubled(&target, &kept)? } else { twins(&target, &kept)? }) { continue; }
@@ -1210,6 +1212,19 @@ mod tests {
         assert!(crate::durable::is_device_changed(&error), "{error}");
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"old library".to_vec()), Some(b"theirs".to_vec()), None]);
+    }
+
+    #[test]
+    fn a_record_lost_on_its_way_out_does_not_stop_the_settling() {
+        // The pull took the old record as it was set aside, and rekordbox then changed the library.
+        let root = pulled(4, |root, _| std::fs::remove_file(root.join(RECORD)).unwrap());
+        put(root.path(), LIBRARY, b"theirs");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(root.path().join(LIBRARY)).unwrap().set_modified(later).unwrap();
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(crate::durable::is_device_changed(&error), "{error}");
+        Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
+        assert_eq!([LIBRARY, RECORD, CUES, GONE].map(|path| read(root.path(), path)), [Some(b"theirs".to_vec()), Some(b"new record".to_vec()), Some(b"new cues".to_vec()), None]);
     }
 
     #[test]
