@@ -1459,8 +1459,8 @@ impl Publication {
         let moves = Self::moves(journal)?;
         let incomplete = journal.join(".incomplete");
         if incomplete.try_exists()? {
-            // fork: pulled sticks. An older version stopped at this file for good.
-            if mode == FinishMode::Replay && fork_keep::old_one_is_here(root, journal, &incomplete)? {
+            // fork: pulled sticks. An older version stopped at this file for good. A journal that doesn't say what was there stays.
+            if mode == FinishMode::Replay && entries.iter().all(|entry| entry.had_target.is_some()) && fork_keep::old_one_is_here(root, journal, &incomplete)? {
                 fork_keep::Digests::of(journal)?.note(journal)?;
                 fork_keep::mark_rollback(journal)?;
                 return Self::go_back(root, journal, mode);
