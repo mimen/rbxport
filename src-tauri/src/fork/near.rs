@@ -36,6 +36,8 @@ const UNWRITTEN: usize = 32;
 /// Songs warmed from one screen view.
 const WARM_LIMIT: usize = 32;
 const ANSWER: Duration = Duration::from_secs(10);
+/// Before a question that failed is asked again, and before a player hears that it is refused.
+const REFUSAL: Duration = Duration::from_millis(300);
 pub const REVISION: &str = "x-rbxport-revision";
 
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
@@ -402,7 +404,17 @@ fn key(track: &str, token: &str) -> String {
     format!("{track} {token}")
 }
 
-async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request: Request) -> Response {
+/// A player that is refused in mid-song asks again at once, 300 times a second.
+/// So a refusal takes its time, and the host has others to answer too.
+async fn audio(near: State<Arc<Near>>, track: Path<String>, request: Request) -> Response {
+    let response = answer(near, track, request).await;
+    if !response.status().is_success() {
+        tokio::time::sleep(REFUSAL).await;
+    }
+    response
+}
+
+async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, request: Request) -> Response {
     let token = token_of(request.uri());
     let key = key(&track, &token);
     let name = super::server::query_value(request.uri(), "play");
@@ -442,11 +454,11 @@ async fn audio(State(near): State<Arc<Near>>, Path(track): Path<String>, request
             }
             None => match loop {
                 match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
-                    // Outlasts a line that breaks for a moment, as `play` does. A player that is refused asks 300 times a second.
+                    // Outlasts a line that breaks for a moment, as `play` does.
                     Err(Lost::Gone) if failures < 3 => failures += 1,
                     came => break came,
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(REFUSAL).await;
             } {
                 Ok(song) => match song.piece(from / PIECE) {
                     Some(piece) => piece,
@@ -533,7 +545,7 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
                         let _ = send.send(Err(std::io::ErrorKind::ConnectionReset.into())).await;
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(REFUSAL).await;
                     continue;
                 }
             }
@@ -1017,6 +1029,37 @@ mod tests {
         let (status, got) = next.await.unwrap();
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(got, bytes[65_536..131_072]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_player_that_asks_again_at_once_does_not_flood_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        // The host gives a warm song's start, and then only refuses, as one that loads its library again.
+        let refused = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&refused);
+        let app = Router::new().route("/audio/{track}", get(move |request: Request| {
+            let (song, count) = (song.with_extension("one"), Arc::clone(&count));
+            async move {
+                if !matches!(request.headers()["range"].to_str().unwrap(), "bytes=0-65535" | "bytes=0-") {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                ServeFile::new(song).oneshot(request).await.unwrap().map(Body::new)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        refused.store(0, Ordering::Relaxed);
+        // As WebKit does in mid-song.
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(1_500) {
+            assert_eq!(read(&base, Some("bytes=400000-999999")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let refused = refused.load(Ordering::Relaxed);
+        assert!(refused <= 8, "asked {refused} times in a second and a half");
     }
 
     /// Plays of track 7, each with the name the page gives it.
