@@ -4,6 +4,8 @@ use std::path::Path;
 
 use rbl_core::durable::{back_without, VolumeIdentity};
 
+use crate::manifest::ManifestTrack;
+
 /// As [`crate::recover_bound`], for a sync that is about to begin.
 ///
 /// Recovery ends in an error when the previous library came back without a
@@ -23,4 +25,26 @@ pub fn before_sync(destination: &Path, bound: Option<&VolumeIdentity>) -> std::i
         }
         other => other,
     }
+}
+
+/// The record `old` of a song whose copy is on the stick under its new name already, with that name in it. `wanted` is
+/// the name the song gets now; the copy of a converted one keeps its own in the same folder. `None` when it isn't there.
+///
+/// Recovery leaves the songs of both sets when rekordbox changed a library after the pull and may list either. The
+/// record then has the old name, so upstream takes the file under the new one for somebody else's and gives the song a
+/// number. That is another name than in rekordbox's library, which counts as a change made on the stick and refuses
+/// this sync and every later one. A file is the song's copy when it is as long and as old as the record says, or reads
+/// the same.
+pub(crate) fn under_new_name(destination: &Path, old: Option<&ManifestTrack>, wanted: &str, taken: &dyn Fn(&str) -> bool, cancelled: &dyn Fn() -> bool) -> Option<ManifestTrack> {
+    let old = old.filter(|old| !old.in_place && old.preserved != Some(true) && old.audio_hash != 0)?;
+    let recorded = old.copy_stamp?;
+    let same = |audio: &String| {
+        let Ok(file) = crate::checked_under(destination, audio) else { return false };
+        let Ok(Some(now)) = crate::copy_stamp(&file) else { return false };
+        crate::same_copy(Some(recorded), Some(now)) || now.0 == recorded.0 && crate::file_hash_cancellable(&file, cancelled).is_ok_and(|hash| hash == old.audio_hash)
+    };
+    let beside = wanted.rsplit_once('/')?.0;
+    let name = if old.conversion.is_empty() { wanted.to_owned() } else { format!("{beside}/{}", old.audio.rsplit_once('/')?.1) };
+    let audio = Some(name).filter(|audio| crate::path_key(audio) != crate::path_key(&old.audio) && !taken(audio) && same(audio))?;
+    Some(ManifestTrack { audio, ..old.clone() })
 }
