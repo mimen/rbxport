@@ -39,8 +39,9 @@ struct Plan {
     old: Files,
     new: Files,
     moves: Vec<(&'static str, &'static str)>,
-    /// The stick has room for a second copy of the libraries, and of nothing else.
+    /// The stick has room for a second copy of the libraries, and of nothing else but what `fits`.
     full: bool,
+    fits: &'static [&'static str],
     /// An edit of the stick itself: no record, and nothing to verify.
     edit: bool,
 }
@@ -49,7 +50,7 @@ fn files(list: &[(&str, &str)]) -> Files {
     list.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect()
 }
 
-fn plans() -> [Plan; 4] {
+fn plans() -> [Plan; 5] {
     let old = files(&[
         ("Contents/A/keep.mp3", "song keep"),
         ("Contents/A/gone.mp3", "song gone"),
@@ -82,11 +83,20 @@ fn plans() -> [Plan; 4] {
     let mut edited = old.clone();
     edited.retain(|path, _| !path.to_string_lossy().contains("db-"));
     edited.extend(new.iter().filter(|(path, _)| old.contains_key(*path) && !path.starts_with("Contents") && **path != Path::new(RECORD)).map(|(path, bytes)| (path.clone(), bytes.clone())));
+    // One more song and one more file of cues, both too big for the room that is left. The smaller ones fit.
+    let with = |set: &Files, more: &[(&str, &str)]| set.clone().into_iter().chain(files(more)).collect::<Files>();
+    let some = Plan {
+        name: "a sync with some room",
+        old: with(&old, &[("Contents/A/long.mp3", "song renamed, a long one"), ("PIONEER/USBANLZ/P3/ANLZ0000.DAT", "old cues of a long song")]),
+        new: with(&new, &[("Contents/C/longer.mp3", "song renamed, a long one"), ("PIONEER/USBANLZ/P3/ANLZ0000.DAT", "new cues of a long song")]),
+        moves: vec![moves[0], ("Contents/A/long.mp3", "Contents/C/longer.mp3")], full: true, fits: &["Contents/A/before.mp3", "PIONEER/USBANLZ/P1/ANLZ0000.DAT"], edit: false,
+    };
     [
-        Plan { name: "a sync", old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, edit: false },
-        Plan { name: "a sync without room", old: old.clone(), new: new.clone(), moves, full: true, edit: false },
-        Plan { name: "a first sync", old: Files::new(), new, moves: Vec::new(), full: false, edit: false },
-        Plan { name: "an edit", old, new: edited, moves: Vec::new(), full: false, edit: true },
+        Plan { name: "a sync", old: old.clone(), new: new.clone(), moves: moves.clone(), full: false, fits: &[], edit: false },
+        Plan { name: "a sync without room", old: old.clone(), new: new.clone(), moves, full: true, fits: &[], edit: false },
+        some,
+        Plan { name: "a first sync", old: Files::new(), new, moves: Vec::new(), full: false, fits: &[], edit: false },
+        Plan { name: "an edit", old, new: edited, moves: Vec::new(), full: false, fits: &[], edit: true },
     ]
 }
 
@@ -260,7 +270,7 @@ fn guests_gone(before: &State, after: &State) -> Vec<String> {
 
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
-    let (new, full) = (&plan.new, plan.full);
+    let new = &plan.new;
     let publication = Publication::new(root, JOURNAL)?;
     if !plan.edit { publication.make_folders(&["Contents", "PIONEER/rekordbox"].map(Path::new))?; }
     let mut there = Files::new();
@@ -279,7 +289,8 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
         paths.push(to.into());
     }
     // A renamed song keeps its old name until the end, when there is room for both.
-    paths.extend(there.into_keys().filter(|path| !new.contains_key(path) && !(full && moves.iter().any(|(from, _)| Path::new(from) == path))));
+    let one_name = |path: &Path| plan.full && moves.iter().any(|(from, _)| Path::new(from) == path && !plan.fits.contains(from));
+    paths.extend(there.into_keys().filter(|path| !new.contains_key(path) && !one_name(path)));
     order(&mut paths, root, publication.stage(), &moved);
     if plan.edit { return publication.commit(&paths); }
     publication.commit_retained_staged_checked(&paths, &BTreeSet::new(), || std::io::Result::Ok(()))?;
@@ -483,7 +494,10 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
     let told = [&pull.told[..], &said.1].concat();
     if let Err(mixed) = which(&left, plan) {
         match named(&told, &left, plan) {
-            Some(lost) => found.named = Some(lost),
+            Some(lost) => {
+                found.wrong.extend(lost.split(", ").filter(|path| plan.fits.contains(path)).map(|path| format!("{path} is lost, though a copy of it fits")));
+                found.named = Some(lost);
+            }
             None => found.wrong.push(format!("{}: {mixed}", if told.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
@@ -540,12 +554,12 @@ fn known(plan: &Plan, why: &str, trail: &str) -> Option<&'static str> {
         // `msdosfs_vnop_rename`. Both changes are mostly in one block and so arrive together; FAT has no way to ask for it.
         return Some("a rename on FAT that replaces a file is two changes to the folder");
     }
-    if plan.full && replaced.and_then(|path| path.strip_prefix(".rbxport-publication/.previous/")).is_some_and(|path| path.starts_with("PIONEER/USBANLZ") && why.ends_with(&format!("lists cues that are gone: {path}"))) {
+    if plan.full && replaced.and_then(|path| path.strip_prefix(".rbxport-publication/.previous/")).is_some_and(|path| path.starts_with("PIONEER/USBANLZ") && !plan.fits.contains(&path) && why.ends_with(&format!("lists cues that are gone: {path}"))) {
         // Refusing the sync for this could refuse the one that makes room. The libraries are copied before it starts.
         return Some("cues move aside when the stick has no room for a copy of them, as upstream has it for every file");
     }
-    if plan.full && why.contains(" (old") && why.contains("lists Contents/A/before.mp3, which is None") {
-        // `fork_order::old_names` keeps the old name until the end whenever both copies fit.
+    if plan.full && why.contains(" (old") && plan.moves.iter().any(|(from, _)| !plan.fits.contains(from) && why.contains(&format!("lists {from}, which is None"))) {
+        // `fork_order::old_names` keeps the old name until the end for as many songs as both copies fit of.
         return Some("a renamed song has one name at a time when the stick has no room for a second copy");
     }
     None
@@ -654,8 +668,19 @@ impl Tally {
         tally
     }
 
+    /// The files a pull can cost, though recovery says so and the next sync writes them again, with on how many sticks.
+    fn lost(&self) -> BTreeMap<&str, usize> {
+        let mut lost = BTreeMap::new();
+        for (paths, count) in &self.named {
+            for path in paths.split(", ") { *lost.entry(path).or_default() += count; }
+        }
+        lost
+    }
+
     fn report(&self, plan: &Plan) -> String {
-        let mut report = format!("{}: {} states of the sync, {} in all, {} left, {} faults\n", plan.name, self.states, self.seen.len(), self.left.len(), self.wrong.len());
+        let lost = self.lost();
+        let mut report = format!("{}: {} states of the sync, {} in all, {} left, {} faults, {} files can be lost\n", plan.name, self.states, self.seen.len(), self.left.len(), self.wrong.len(), lost.len());
+        for (path, count) in lost { report += &format!("  can be lost, on {count} sticks: {path}\n"); }
         report += &format!("  so many syncs until one went through: {:?}\n", self.tries);
         for (said, count) in &self.said { report += &format!("  said, {count} times: {said}\n"); }
         for (lost, count) in &self.named { report += &format!("  named as lost, {count} times: {lost}\n"); }
@@ -674,12 +699,14 @@ fn forget_scraps(state: &mut State) {
     if !state.iter().any(|(path, thing)| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real)) || aside(path) && guest_of(path).is_some()) { state.retain(|path, _| !aside(path)); }
 }
 
-/// What is free on a stick without room, by what a publication already keeps on it.
+/// What is free on a stick without room for all, by what a publication already keeps on it.
 fn room(plan: &Plan, state: &State) -> Option<usize> {
     let kept = |path: &Path| path.iter().any(|part| part == ".previous" || [".spare-", ".outgoing-"].iter().any(|start| part.to_string_lossy().starts_with(start)));
     let taken: usize = state.iter().map(|(path, thing)| if let (true, Thing::File { bytes, .. }) = (kept(path) && !path.ends_with("manifest.json"), thing) { weight(bytes) } else { 0 }).sum();
-    let libraries: usize = LIBRARIES.iter().filter_map(|library| plan.old.get(Path::new(library))).map(|bytes| weight(bytes)).sum();
-    plan.full.then(|| libraries.saturating_sub(taken))
+    // A song that fits has its second copy in the stage, which is not counted.
+    let copies = LIBRARIES.iter().chain(plan.fits.iter().filter(|path| !path.starts_with("Contents")));
+    let copies: usize = copies.filter_map(|path| plan.old.get(Path::new(path))).map(|bytes| weight(bytes)).sum();
+    plan.full.then(|| copies.saturating_sub(taken))
 }
 
 #[test]
