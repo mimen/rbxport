@@ -11,19 +11,28 @@
 //! an empty folder, or one place with the name in the stage or beside it, or
 //! a scrap. [`clear`] puts that right before the stage or the journal goes.
 //! It looks where that has folders, so those are on the drive first ([`lead`]).
+//! A repair by macOS makes a folder without its list a file without bytes, and
+//! that goes too.
+//!
+//! In the switch-over only such a folder moves whole, to the very place it was
+//! made for. The journal says which those are ([`HOME`]). In every other case
+//! the folder is made in the library, and only files move to it.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
 use super::{barrier_in, finish_partings, free_name, inside, list, macos_own, part_from, place, refused, rename};
-use crate::durable::Publication;
+use crate::durable::{plain_sync, Publication};
 use crate::fork_fast::{is_folder, left};
 
 /// A folder that waits for its real name, in the folder it is for. A number follows.
 const HERE: &str = ".rbxport-new-";
+/// In the journal, a list of the new folders in it that were made in the folder of the library they are for.
+const HOME: &str = ".at-home";
 
 /// Whether a folder on this stick notes the one it is in, and keeps that when it moves.
 pub(super) fn needed(root: &Path) -> bool {
@@ -35,6 +44,17 @@ pub(super) fn needed(root: &Path) -> bool {
 /// Whether `name` is one that is given here, and nothing like it.
 pub fn is_unnamed_folder(name: &OsStr) -> bool {
     name.to_str().and_then(|name| name.strip_prefix(HERE)).is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The folders of `journal` that may move into place whole. `None` on a stick where any may. A journal without the list,
+/// or with half of it, has none: files can always move by themselves.
+pub(super) fn at_home(root: &Path, journal: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
+    if !needed(root) { return Ok(None); }
+    match std::fs::read(journal.join(HOME)) {
+        Ok(list) => Ok(Some(serde_json::from_slice(&list).unwrap_or_default())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(Some(BTreeSet::new())),
+        Err(error) => Err(error),
+    }
 }
 
 /// Makes the folders `missing` in `root`, the ones above before those in them. Each that has its place in a folder
@@ -122,7 +142,7 @@ impl Publication {
             // FAT takes some names for one, and nothing brought these into one spelling.
             if stage.join(new).is_dir() { continue; }
             arrive(root, new, &stage.join(new), &[])?;
-            self.at_home(new);
+            self.made_at_home(new);
         }
         // Their names in the library are gone before anything else is staged.
         above.iter().try_for_each(|above| left(Some(&root.join(above))))
@@ -134,23 +154,23 @@ impl Publication {
         std::fs::create_dir_all(folder)
     }
 
-    fn at_home(&self, new: &Path) {
+    fn made_at_home(&self, new: &Path) {
         self.written.1.lock().unwrap_or_else(PoisonError::into_inner).extend(place(&self.stage().join(new)));
     }
 
     /// Does the same for new folders that were made in the stage itself, once all is staged in them. An export has none.
-    /// A backup that is put back can, and so can the settings of a blank stick.
+    /// A backup that is put back can, and so can the settings of a blank stick. Then notes which can move whole.
     pub(crate) fn bring_home(&self, paths: &[PathBuf]) -> std::io::Result<()> {
         let (root, stage) = (self.stage().parent().unwrap_or(Path::new(".")), self.stage());
         if !needed(root) { return Ok(()); }
         let folders: BTreeSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
         let mut new = BTreeSet::new();
-        for folder in folders { new.extend(highest_new(root, folder)?); }
-        for new in new {
+        for folder in folders { new.extend(highest_new(root, folder)?.filter(|new| stage.join(new).is_dir())); }
+        for new in &new {
             let staged = stage.join(new);
             // Nothing takes a folder out of a stage again, so no other can have the place of one that is noted.
             let known = place(&staged).is_some_and(|place| self.written.1.lock().unwrap_or_else(PoisonError::into_inner).contains(&place));
-            if known || !staged.is_dir() { continue; }
+            if known { continue; }
             // Folders before what is in them.
             let (mut folders, mut files, mut at) = (vec![PathBuf::new()], Vec::new(), 0);
             while at < folders.len() {
@@ -175,9 +195,13 @@ impl Publication {
             }
             crate::durable::remove_tree(&staged)?;
             rename(&home, &staged)?;
-            self.at_home(new);
+            self.made_at_home(new);
         }
-        Ok(())
+        if new.is_empty() { return Ok(()); }
+        // The stage is flushed after this, with its list of names, and then becomes the journal.
+        let mut list = std::fs::File::create(stage.join(HOME))?;
+        list.write_all(&serde_json::to_vec(&new)?)?;
+        plain_sync(&list)
     }
 }
 
@@ -195,6 +219,13 @@ fn clear(root: &Path, journal: &Path, places: BTreeSet<PathBuf>) -> std::io::Res
     for place in places {
         let (here, staged) = (root.join(&place), journal.join(&place));
         if !here.is_dir() { continue; }
+        for cut in std::fs::read_dir(&here)?.collect::<std::io::Result<Vec<_>>>()? {
+            // What a repair makes of one that was half made. Only by this very name: an empty file of any other can be somebody's.
+            if is_unnamed_folder(&cut.file_name()) && cut.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+                std::fs::remove_file(cut.path())?;
+                left(Some(&here))?;
+            }
+        }
         let (waiting, mut others): (Vec<_>, Vec<_>) = inside(&here, "")?.into_iter().partition(|folder| folder.file_name().is_some_and(is_unnamed_folder));
         if waiting.is_empty() { continue; }
         if staged.is_dir() { others.extend(inside(&staged, "")?); }
