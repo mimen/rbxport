@@ -666,3 +666,77 @@ fn a_library_rating_outside_zero_to_five_is_not_replaced_because_it_could_not_be
     assert_eq!((report.ratings, report.skipped), (1, 1));
     assert_eq!((fixture.desktop(0).0, fixture.desktop(1).0), (51, 5));
 }
+
+/// Only to be tested: export.pdb is the one of the sync before and all else is new, as the released version can leave a pulled
+/// stick. What each kind of player shows, what an import brings into the library, and what gets the stick going again.
+#[test]
+#[allow(clippy::pedantic, clippy::print_stderr)]
+fn an_old_export_pdb_beside_the_new_library() {
+    use rbl_export::{ExportOptions, SourcePlaylist, SourceTrack, SyncSource, sync_record::SyncNode, snapshot::{Library, Snapshot}};
+    use std::path::Path;
+    let copy = |from: &Path, to: &Path| assert!(std::process::Command::new("cp").arg("-Rp").arg(from).arg(to).status().unwrap().success());
+    let one = |library: &Option<Library>| library.as_ref().map_or("none".into(), |library| {
+        let title = |id: &u32| library.tracks.iter().find(|track| track.id == *id).map_or("?".to_owned(), |track| track.title.clone());
+        format!("{}; Set: {}", library.tracks.iter().map(|track| format!("{} {} stars", track.title, track.rating)).collect::<Vec<_>>().join(", "),
+            library.playlists.iter().filter(|list| list.name == "Set").map(|list| list.tracks.iter().map(title).collect::<Vec<_>>().join(" + ")).collect::<String>())
+    });
+    let shows = |usb: &Path| Snapshot::read(usb).map_or_else(|error| format!("cannot be read: {error}"), |now| format!("older players [{}], newer players [{}]", one(&now.legacy), one(&now.one)));
+    let put = |usb: &Path, tracks: &[SourceTrack], songs: usize, db_id: u64, way: &str| {
+        let list = SourcePlaylist { id: 10, name: "Set".into(), track_indices: (0..songs).collect(), ..Default::default() };
+        let source = SyncSource { db_id, tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }], ..Default::default() };
+        let options = ExportOptions { sync: Some(&source), verify_all: way.contains("every file checked"), keep_unlisted: way.contains("Export Playlist"), ..Default::default() };
+        match rbl_export::export_with_options(usb, tracks, &[list], &[], &options, &mut |_| {}) {
+            Ok(report) if report.up_to_date => "up to date".to_owned(),
+            Ok(report) => format!("syncs, warned {:?}", report.warnings.iter().map(|warning| (&warning.title, &warning.reason)).collect::<Vec<_>>()),
+            Err(error) => format!("refuses: {error}"),
+        }
+    };
+    for what in ["a title", "a rating", "a title and a rating", "a song more in the playlist"] {
+        for way in ["a sync", "a sync, every file checked", "Export Playlist", "an import, then a sync", "a sync, then an import", "export.pdb deleted, then a sync", "erased, then a sync"] {
+            let mut fixture = Fixture::new();
+            let usb = fixture._dir.path().join("stick");
+            fixture.usb = usb.clone();
+            let title = |fixture: &Fixture, index: usize| fixture.state.read_db(|db| Ok(db.connection().query_row("SELECT Title FROM djmdContent WHERE ID=?1", [rbl_db::fixture::track_id(index)], |row| row.get::<_, String>(0))?)).unwrap();
+            let library = |fixture: &Fixture| (0..3).map(|index| format!("{} {} stars", title(fixture, index), fixture.desktop(index).0)).collect::<Vec<_>>().join(", ");
+            let name = |fixture: &Fixture, index: usize, title: &str| {
+                let db = rbl_db::Library::open(fixture.state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+                db.connection().execute("UPDATE djmdContent SET Title=?1 WHERE ID=?2", rusqlite::params![title, rbl_db::fixture::track_id(index)]).unwrap();
+            };
+            for index in 0..3 { name(&fixture, index, &format!("Track {index}")); }
+            let id = fixture.sync.db_id;
+            assert!(put(&usb, &fixture.tracks, 2, id, "").starts_with("syncs"));
+            let pdb = usb.join("PIONEER/rekordbox/export.pdb");
+            let keep = fixture._dir.path().join("old.pdb");
+            copy(&pdb, &keep);
+            let mut songs = 2;
+            if what.contains("title") { name(&fixture, 0, "Track 0, renamed"); fixture.tracks[0].title = "Track 0, renamed".into(); }
+            if what.contains("rating") { fixture.rate(0, 5); fixture.tracks[0].rating = 5; }
+            if what.contains("playlist") { songs = 3; }
+            assert!(put(&usb, &fixture.tracks, songs, id, "").starts_with("syncs"));
+            let right = shows(&usb);
+            let settled = put(&usb, &fixture.tracks, songs, id, "");
+            if settled != "up to date" { eprintln!("OLDPDB {what} | BEFORE ANYTHING IS WRONG a second sync says: {settled}"); }
+            std::fs::remove_file(&pdb).unwrap();
+            copy(&keep, &pdb);
+            if way == "a sync" { eprintln!("OLDPDB {what} | the stick as it is left: {} | the library: {}", shows(&usb), library(&fixture)); }
+            let mut said = Vec::new();
+            let import_all = |fixture: &Fixture, said: &mut Vec<String>| for (kind, cues, history, settings, ratings) in [("cues", true, false, false, false), ("history", false, true, false, false), ("settings", false, false, true, false), ("ratings", false, false, false, true)] {
+                said.push(match import(&fixture.state, &GridEditor::at(fixture.state.backup_dir()), &fixture.usb, cues, history, settings, ratings) {
+                    Ok(report) => format!("{kind}: {} ratings, {} songs, warned {:?}", report.ratings, report.tracks, report.warnings),
+                    Err(error) => format!("{kind}: {}", error.message),
+                });
+            };
+            if way.starts_with("an import") {
+                import_all(&fixture, &mut said);
+                said.push(format!("the library then: {}", library(&fixture)));
+                for index in 0..3 { fixture.tracks[index].rating = fixture.desktop(index).0; fixture.tracks[index].title = title(&fixture, index); }
+            }
+            if way.starts_with("export.pdb") { std::fs::remove_file(&pdb).unwrap(); }
+            let at = if way.starts_with("erased") { fixture._dir.path().join("another stick") } else { usb.clone() };
+            said.push(put(&at, &fixture.tracks, songs, id, way));
+            if way.ends_with("an import") { import_all(&fixture, &mut said); }
+            let now = shows(&at);
+            eprintln!("OLDPDB {what} | {way}: {} | the stick is {} | the library: {} | and again: {}", said.join(" THEN "), if now == right { "right".to_owned() } else { format!("NOT RIGHT: {now}") }, library(&fixture), put(&at, &fixture.tracks, songs, id, ""));
+        }
+    }
+}
