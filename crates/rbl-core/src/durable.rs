@@ -1373,6 +1373,7 @@ impl Publication {
         check_rollback_journal_guards(root, &rollback_journals)?;
         // The device's earlier version of what stays theirs is kept.
         for path in &kept_paths {
+            fork_keep::set_apart(root, &journal, path)?; // fork: pulled sticks
             let previous = fork_keep::previous(&journal, path)?; // fork: pulled sticks
             if previous.try_exists()? {
                 let to = keep.join("previous").join(path);

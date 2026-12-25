@@ -12,8 +12,8 @@
 //! `SECONDS` ends a run early, and `SAVE` names a file to go on from next time.
 //!
 //! macOS repairs a stick that was pulled when it is plugged in again, so each
-//! state is also tried as it is after that ([`mounted`]). macOS 15 was seen
-//! leaving one as it was, and a player never repairs.
+//! state is also tried as it is after that ([`mounted`]). A repair can fail,
+//! and another system may mount the stick first.
 //!
 //! What no writer on FAT can avoid is in [`known`], with the reason. It is
 //! counted in the report, and allowed at no other moment than its own.
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::stick::{on, set_time, weight, State, Stick, Thing, FREED, LATE, OLD, STAGED};
+use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
 use crate::durable::{back_without, is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
@@ -541,21 +541,12 @@ fn mark(state: &State) -> u64 {
 
 /// The other ways a pulled stick can look once it is plugged into a Mac.
 ///
-/// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder,
-/// and so is one whose place is free (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried
-/// on images with macOS 26. Which name is second depends on the order of the folders, so both ways are tried. Without a
-/// repair, FAT32 answers EINVAL for a name whose place is free.
+/// Repairing FAT32, the second name `fsck_msdos` meets for one place is cut to no bytes, or removed when it is a folder
+/// (`remove_or_truncate` in lib_fsck_msdos/dir.c). `fsck_exfat` does the same, as tried on images with macOS 26. Which
+/// name is second depends on the order of the folders, so both ways are tried.
 fn mounted(state: &State) -> Vec<(State, &'static str)> {
-    let freed = |thing: &Thing| matches!(thing, Thing::File { bytes, .. } if bytes[..] == *FREED);
-    let odd = |thing: &Thing| freed(thing) || matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_));
-    if !state.values().any(odd) { return Vec::new(); }
-    let mut ways = vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")];
-    if state.values().any(freed) {
-        let gone: Vec<_> = state.iter().filter(|(_, thing)| freed(thing)).map(|(path, _)| path.clone()).collect();
-        let bare = state.iter().map(|(path, thing)| (path.clone(), if freed(thing) || matches!(thing, Thing::SameFile(real) if gone.contains(real)) { Thing::Scrap(false) } else { thing.clone() })).collect();
-        ways.push((bare, ", not repaired"));
-    }
-    ways
+    if !state.values().any(|thing| matches!(thing, Thing::SameFile(_) | Thing::SameFolder(_) | Thing::Scrap(_))) { return Vec::new(); }
+    vec![(repaired(state, true), ", repaired"), (repaired(state, false), ", repaired the other way")]
 }
 
 fn repaired(state: &State, first: bool) -> State {
@@ -578,7 +569,7 @@ fn repaired(state: &State, first: bool) -> State {
             (Thing::Scrap(true), _) => continue,
             (Thing::File { .. } | Thing::SameFile(_), Some((bytes, time))) => {
                 let winner = if first { names[0] } else { names[names.len() - 1] };
-                if bytes[..] == *FREED || path != winner { empty(time) } else { Thing::File { bytes, time } }
+                if path != winner { empty(time) } else { Thing::File { bytes, time } }
             }
             (Thing::Folder, _) => Thing::Folder,
             _ => empty(LATE),
