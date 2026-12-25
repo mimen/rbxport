@@ -688,14 +688,13 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
     assert!(tried > 0, "no pull left a folder under two names");
 }
 
-/// Pulls that left a folder under two names, each followed by a second pull at any moment of the recovery. `journal`
-/// picks those where that folder is the journal itself. The model does the same for every pull, but takes hours.
-fn pulled_again(journal: bool) {
-    for plan in plans() {
+/// The pulls that `pick` takes, each followed by a second pull at any moment of the recovery.
+/// The model does the same for every pull, but takes hours.
+fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
+    for plan in plans().into_iter().filter(of) {
         let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-        let doubled = |pull: &Pull| pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) && (path.components().count() == 1) == journal);
         let mut wrong = BTreeMap::<String, Vec<String>>::new();
-        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("rewritten") && !pull.trail.contains("times")).filter(|pull| doubled(pull)) {
+        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("rewritten") && !pull.trail.contains("times")).filter(|pull| pick(pull)) {
             for (state, at) in follow(pull, &plan, false, true, &synced).next {
                 for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
                     tried += 1;
@@ -704,19 +703,31 @@ fn pulled_again(journal: bool) {
                 }
             }
         }
-        assert!(tried > 0 || plan.edit && !journal, "{}: no pull left a folder under two names", plan.name);
+        assert!(tried > 0, "{}: no such pull", plan.name);
         assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
     }
 }
 
+/// Whether a folder has two names, at the top of the stick or below.
+fn doubled(pull: &Pull, top: bool) -> bool {
+    pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) && (path.components().count() == 1) == top)
+}
+
 #[test]
 fn a_new_folder_left_under_two_names_gives_way_when_recovery_is_pulled_too() {
-    pulled_again(false);
+    pulled_again(|plan| !plan.edit, |pull| doubled(pull, false));
 }
 
 #[test]
 fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
-    pulled_again(true);
+    pulled_again(|_| true, |pull| doubled(pull, true));
+}
+
+/// Without room for a copy of either, both are only renamed.
+#[test]
+fn a_song_and_a_cover_left_under_two_names_give_way_when_recovery_is_pulled_too() {
+    pulled_again(|plan| plan.full, |pull| pull.trail.contains(" rename to Contents/C/after.mp3"));
+    pulled_again(|plan| plan.full, |pull| pull.trail.contains(" rename to .rbxport-publication/.previous/PIONEER/Artwork"));
 }
 
 #[test]
