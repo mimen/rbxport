@@ -67,6 +67,27 @@ fn settle() {
     }
 }
 
+/// `SPEED_LOOK=5` looks at every file of the stick, as a client does once it shows one
+/// (`look.rs` in the app), and begins the sync so many seconds after that. Unset, Sync is pressed at once.
+fn look(stick: &Path) {
+    let Some(seconds) = std::env::var("SPEED_LOOK").ok().and_then(|v| v.parse().ok()) else { return };
+    let files = rbl_export::incremental::output_paths(&rbl_export::Manifest::load(stick).unwrap().tracks);
+    let start = Instant::now();
+    let found = files.iter().filter(|path| std::fs::metadata(stick.join(path)).is_ok()).count();
+    println!("LOOK files={found} ms={}", start.elapsed().as_millis());
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+}
+
+/// `SPEED_EJECT=1` also times the eject that follows a sync.
+fn eject(stick: &Path) {
+    if std::env::var_os("SPEED_EJECT").is_none() { return; }
+    let df = Command::new("df").arg(stick).output().unwrap();
+    let disk = String::from_utf8_lossy(&df.stdout).lines().last().and_then(|line| line.split_whitespace().next()).unwrap().to_owned();
+    let start = Instant::now();
+    let done = Command::new("diskutil").args(["eject", &disk]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    println!("EJECT ok={} ms={}", done.success(), start.elapsed().as_millis());
+}
+
 fn arm(on: bool) {
     if let Ok(path) = std::env::var("SLOWSTICK_ARM") {
         if on {
@@ -276,11 +297,13 @@ fn c17_one_cue_500_songs() {
     change_one_cue(&mut tracks);
 
     settle();
+    look(&stick.0);
     arm(true);
     let (ms, stages) = run_sync(&stick.0, &tracks);
     arm(false);
     println!("C17 format={format} tracks={count} total_ms={ms} stages={stages:?}");
     if counted().is_some() { println!("companions={}", companions(&stick.0)); }
+    eject(&stick.0);
     println!("{ms}");
 }
 
