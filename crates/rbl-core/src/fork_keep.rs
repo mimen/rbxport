@@ -26,10 +26,15 @@ use crate::fork_fast::{is_catalog_or_record, is_manifest, left};
 /// `to` that exists is complete. `false` when the stick has no room, and the
 /// caller moves the file as before.
 pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
+    copy_with(from, to, |_| ())
+}
+
+/// As [`copy`], and shows `saw` the bytes on their way.
+fn copy_with(from: &Path, to: &Path, saw: impl FnMut(&[u8])) -> std::io::Result<bool> {
     let folder = to.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
     let part = unfinished(to)?;
-    if !fill(&part, from)? { return Ok(false); }
+    if !fill_with(&part, from, saw)? { return Ok(false); }
     std::fs::rename(&part, to)?;
     left(Some(folder))?;
     Ok(true)
@@ -43,33 +48,39 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<bool> {
 pub(crate) fn keep_libraries<'a>(root: &Path, stage: &Path, replaced: impl Iterator<Item = &'a Path>) -> std::io::Result<()> {
     let mut note = String::from(KEPT);
     for path in replaced.filter(|path| is_catalog_or_record(path) && !is_manifest(path)) {
-        if !copy(&root.join(path), &stage.join(".previous").join(path)).map_err(at("keep the previous", path))? {
+        let (mut length, mut hash) = (0, NO_BYTES);
+        let kept = copy_with(&root.join(path), &stage.join(".previous").join(path), |bytes| {
+            length += bytes.len();
+            hash = hashed(hash, bytes);
+        });
+        if !kept.map_err(at("keep the previous", path))? {
             return Err(std::io::Error::new(ErrorKind::StorageFull, format!(
                 "The stick has no room to keep {} until the new one is in place. Its songs and libraries are as they were. Free some space on it and sync again", path.display()
             )));
         }
-        note += &format!("-{}{}", named_after(path), reads_as(&root.join(path))?);
+        note += &format!("-{}{}", short(&path.to_string_lossy()), short(&told(length, hash)));
     }
     if note == KEPT { return Ok(()); }
-    // What the copies read as is told by the name of an empty file, which is there whole or not at all.
+    // What the copies read as is told by the name of an empty file, which is there whole or not at all. A name holds
+    // 255 characters. This has 17 for each file, and a library's folder has twelve files (`catalogs::FILES`).
     plain_sync(&std::fs::File::create(stage.join(note))?)?;
     left(Some(stage))
 }
 
-/// The digest of a file, short enough for a name.
-fn reads_as(path: &Path) -> std::io::Result<String> {
-    Ok(named_after(Path::new(&digest(path)?)))
+/// Eight characters for `text`, for a name that has to hold many of them.
+fn short(text: &str) -> String {
+    named_after(Path::new(text)).split_off(8)
 }
 
 /// Drops a copy of an old library that is not what was copied. Not every drive
 /// writes in the order it is asked to, and such a copy must never be put back.
 fn drop_torn(journal: &Path, path: &Path) -> std::io::Result<()> {
-    let (copy, name) = (journal.join(".previous").join(path), named_after(path));
+    let (copy, name) = (journal.join(".previous").join(path), short(&path.to_string_lossy()));
     let noted = std::fs::read_dir(journal)?.flatten().find_map(|entry| {
         entry.file_name().to_str()?.strip_prefix(KEPT)?.split('-').find_map(|one| one.strip_prefix(&*name).map(str::to_owned))
     });
     let Some(noted) = noted else { return Ok(()) };
-    if !readable(&copy)? || noted == reads_as(&copy)? { return Ok(()); }
+    if !readable(&copy)? || noted == short(&digest(&copy)?) { return Ok(()); }
     // The old library may still be in use, and is then copied again. Else it is lost.
     if !readable(&journal.join(path))? { note_lost(journal, path)?; }
     remove(&copy)?;
@@ -85,6 +96,11 @@ fn unfinished(to: &Path) -> std::io::Result<PathBuf> {
 
 /// Writes the bytes and time of `from` to `to`. `false` when they do not fit, and then nothing is left of it.
 fn fill(to: &Path, from: &Path) -> std::io::Result<bool> {
+    fill_with(to, from, |_| ())
+}
+
+/// As [`fill`], and shows `saw` the bytes on their way.
+fn fill_with(to: &Path, from: &Path, mut saw: impl FnMut(&[u8])) -> std::io::Result<bool> {
     let mut source = std::fs::File::open(from)?;
     let time = source.metadata()?.modified()?;
     let mut file = std::fs::File::create(to)?;
@@ -94,6 +110,7 @@ fn fill(to: &Path, from: &Path) -> std::io::Result<bool> {
             let n = source.read(&mut buf)?;
             if n == 0 { break; }
             file.write_all(&buf[..n])?;
+            saw(&buf[..n]);
         }
         file.set_modified(time)?;
         // Plain fsync (not F_FULLFSYNC). The caller has a drive barrier follow before the source goes.
@@ -203,8 +220,14 @@ const MADE: &str = ".folder-";
 const BARRIER: &str = ".barrier-";
 
 fn named_after(path: &Path) -> String {
-    let hash = path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
-    format!("{hash:016x}")
+    format!("{:016x}", hashed(NO_BYTES, path.to_string_lossy().as_bytes()))
+}
+
+const NO_BYTES: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The hash of what gave `hash` and then `bytes`.
+fn hashed(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The first of these names that can be written to. A pull can leave a scrap
@@ -842,8 +865,11 @@ fn is_library(path: &Path) -> bool {
 
 fn digest(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3));
-    Ok(format!("{}:{hash:016x}", bytes.len()))
+    Ok(told(bytes.len(), hashed(NO_BYTES, &bytes)))
+}
+
+fn told(length: usize, hash: u64) -> String {
+    format!("{length}:{hash:016x}")
 }
 
 /// Adds to the publication record what each staged library reads as, and which files have no bytes: see [`drop_emptied`].
@@ -1564,6 +1590,34 @@ mod tests {
         Publication::recover(root.path(), ".journal").unwrap();
         Publication::finalize_pending(root.path(), ".journal").unwrap();
         assert_eq!(read(root.path(), LIBRARY).as_deref(), Some(&b"new library"[..]));
+    }
+
+    /// Replaces each of `files` in one publication that is not verified yet.
+    fn replaced(files: &[PathBuf]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for file in files { put(root.path(), file.to_str().unwrap(), b"old library"); }
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        for file in files { put(publication.stage(), file.to_str().unwrap(), b"new library"); }
+        publication.commit_retained(files).unwrap();
+        root
+    }
+
+    /// Putting a backup back (`device_backup::restore`) replaces the logs of both databases with the rest.
+    #[test]
+    fn a_torn_copy_is_found_among_all_the_files_a_library_can_have() {
+        for library in ["PIONEER", ".PIONEER"] {
+            let files = ["export.pdb", "exportExt.pdb", "playlists3.sync", "playlists3Plus.sync", "exportLibrary.db", "exportLibrary.db-wal", "exportLibrary.db-shm", "exportLibrary.db-journal", "exportSyncCore.db", "exportSyncCore.db-wal", "exportSyncCore.db-shm", "exportSyncCore.db-journal"]
+                .map(|file| PathBuf::from(format!("{library}/rekordbox/{file}")));
+            let root = replaced(&files);
+            let journal = root.path().join(".journal");
+            let copy = |file: &PathBuf| journal.join(".previous").join(file);
+            for (at, torn) in files.iter().enumerate() {
+                std::fs::write(copy(torn), b"old l\0\0\0\0\0\0").unwrap();
+                for file in &files { drop_torn(&journal, file).unwrap(); }
+                let kept: Vec<_> = files.iter().filter(|file| copy(file).exists()).collect();
+                assert_eq!(kept, files[at + 1..].iter().collect::<Vec<_>>(), "{} was torn", torn.display());
+            }
+        }
     }
 
     const RENAMED: &str = "Contents/b/renamed.mp3";
