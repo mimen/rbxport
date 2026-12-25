@@ -1170,6 +1170,40 @@ fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
     pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
 }
 
+/// A sync pulled at its very end, whose libraries another program wrote then, or only have a late time in a journal of an older version.
+/// Recovery takes the previous files that it keeps out of the journal, one by one, and is pulled in between. The next one must not stop
+/// for want of one of them.
+#[test]
+fn a_recovery_pulled_while_it_puts_the_previous_files_by_is_finished_by_the_next() {
+    let plans: Vec<Plan> = plans().into_iter().filter(|plan| ["a sync", "a sync, on FAT"].contains(&&*plan.name)).collect();
+    std::thread::scope(|scope| for plan in &plans { for (older, end) in [(false, ", then both libraries rewritten"), (true, ", times moved")] {
+        scope.spawn(move || {
+            let (synced, mut tried, mut wrong) = (Mutex::new(HashSet::new()), 0, BTreeMap::<String, Vec<String>>::new());
+            for mut pull in pulled(plan).into_iter().filter(|pull| pull.trail.contains(" rename to .rbxport-retired") && pull.trail.ends_with(end)) {
+                for (path, thing) in &mut pull.state {
+                    let Thing::File { bytes, .. } = thing else { continue };
+                    if !older || !path.ends_with("publication.json") { continue; }
+                    let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+                    for entry in &mut entries { entry.retain(|field, _| ["path", "present", "had_target", "exact"].contains(&field.as_str())); }
+                    *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+                }
+                let first = follow(&pull, plan, false, true, &synced);
+                for why in &first.wrong { wrong.entry(why.clone()).or_default().push(pull.trail.clone()); }
+                for (state, at) in first.next.into_iter().filter(|(_, at)| at.contains("/recovered-1/previous/")) {
+                    for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                        tried += 1;
+                        let trail = format!("{} > {at}{how}", pull.trail);
+                        for why in follow(&Pull::again(state, trail.clone(), &at, &first.said), plan, false, false, &synced).wrong { wrong.entry(why).or_default().push(trail.clone()); }
+                    }
+                }
+            }
+            eprintln!("{}, older: {older}: {tried} tried", plan.name);
+            assert!(tried > 0, "{}, older: {older}: no such pull", plan.name);
+            assert!(wrong.is_empty(), "{}, older: {older}: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
+        });
+    } });
+}
+
 /// What settling another program's changes takes off the library goes to a folder of its own, file by file.
 #[test]
 fn a_file_that_settling_keeps_has_one_place_of_its_own_when_that_is_pulled_too() {

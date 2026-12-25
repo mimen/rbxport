@@ -1353,7 +1353,7 @@ impl Publication {
             .collect();
         let rollback_journals = rollback_journal_guards(&journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
-        let (digests, moves) = (fork_keep::Digests::of(&journal)?, Self::moves(&journal)?); // fork: pulled sticks
+        let (digests, moves) = (fork_keep::Digests::of(&journal)?.as_if_back(), Self::moves(&journal)?); // fork: pulled sticks
         fork_keep::refuse_changed_songs(root, &journal, &moves, "Relocated audio is ambiguous")?;
         fork_keep::begin(root, &journal, files(&entries), &moves)?;
         fork_keep::settle_record(root, &journal, files(&entries))?;
@@ -1375,7 +1375,7 @@ impl Publication {
         let theirs: Vec<bool> = entries
             .iter()
             .zip(&changed)
-            .map(|(entry, this)| base_of(entry).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
+            .map(|(entry, this)| base_of(entry).filter(|base| !digests.only_late(root, &journal, &entries[*base].path)).map_or(*this, |base| changed[base])) // fork: pulled sticks. SQLite replays an old `-wal` into whatever database is beside it.
             .collect();
         let move_away = |path: &Path, under: &str| -> std::io::Result<()> {
             let to = keep.join(under).join(path);
@@ -1416,6 +1416,7 @@ impl Publication {
         // fork: pulled sticks. The record stays as it is. What the pull left halfway is settled first, and going back is a rollback like any other.
         fork_keep::note_theirs(&journal, &kept_paths, !forward, lists)?;
         if forward && !Self::half_done(root, &journal, &rest, &moves)? {
+            kept_paths.extend(fork_keep::keep_late(root, &journal, keep, digests, &steps(&rest, &moves), since)?); // fork: pulled sticks
             // Finish the rest as a run's own publication would.
             Self::finish(root, &journal, FinishMode::Publish)?;
             // A retained publication stops short of retiring its journal
