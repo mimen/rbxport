@@ -125,12 +125,92 @@ fn ours(path: &Path) -> bool {
         || path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-"))
 }
 
+/// The song that another program puts in `folder`. Its name says where that is.
+fn guest(folder: &Path) -> PathBuf {
+    folder.join(format!("guest {}.mp3", folder.display().to_string().replace('/', "+")))
+}
+
+/// The folder a name was given for, if [`guest`] gave it.
+fn guest_of(path: &Path) -> Option<PathBuf> {
+    Some(path.file_name()?.to_str()?.strip_prefix("guest ")?.strip_suffix(".mp3")?.replace('+', "/").into())
+}
+
+/// `state` after another program put a song in each folder of the library. On macOS 15 nothing repairs a pulled stick,
+/// so a new folder can have its two names then. With `over`, it writes over the songs and cues rbxport has in such a
+/// folder instead, and there is `None` when there are none. A library it writes is a case of its own: see [`pulled`].
+fn with_guests(state: &State, over: bool) -> Option<State> {
+    let (mut with, mut wrote) = (state.clone(), false);
+    let mut put = |path: PathBuf, bytes: Vec<u8>| { with.insert(path, Thing::File { bytes: Arc::new(bytes), time: LATE }); wrote = true; };
+    for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
+        match thing {
+            Thing::Folder if !over => put(guest(path), b"guest".to_vec()),
+            Thing::SameFolder(real) => for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
+                match thing {
+                    Thing::Folder if !over => put(at.join(guest(&path.join(at.strip_prefix(real).unwrap())).file_name().unwrap()), b"guest".to_vec()),
+                    Thing::File { bytes, .. } if over && at.extension().is_some_and(|kind| kind == "mp3" || kind == "DAT") => put(at.clone(), [b"written over: ", &bytes[..]].concat()),
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    wrote.then_some(with)
+}
+
+/// Whether `path` is in what recovery put aside for good.
+fn aside(path: &Path) -> bool {
+    path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"))
+}
+
+/// `state` with all under the library's name of a folder that has its second one aside.
+fn shown(state: &State) -> State {
+    let mut shown = state.clone();
+    for (path, thing) in state.iter().filter(|(path, _)| !ours(path)) {
+        let Thing::SameFolder(real) = thing else { continue };
+        if !aside(real) { continue; }
+        for (at, thing) in state.iter().filter(|(at, _)| at.starts_with(real)) {
+            shown.remove(at);
+            shown.insert(if at == real { path.clone() } else { path.join(at.strip_prefix(real).unwrap()) }, thing.clone());
+        }
+    }
+    shown
+}
+
+/// The names that stand for one place. Two that were put aside may, and a folder of the library may share its place
+/// with a name that was, when another program has something in it or it did so in `was`. Without that the next sync is
+/// still to come, which parts what is in an old stage.
+fn one_place(state: &State, was: Option<&State>) -> Vec<String> {
+    let real = |state: &State, path: &Path| match state.get(path) { Some(Thing::SameFolder(real) | Thing::SameFile(real)) => Some(real.clone()), _ => None };
+    let theirs = |folder: &Path| state.iter().any(|(at, thing)| at.starts_with(folder) && (guest_of(at).is_some() || matches!(thing, Thing::File { bytes, .. } if bytes.starts_with(b"written over: "))));
+    state.keys().filter_map(|path| Some((path, real(state, path)?))).filter(|(path, other)| {
+        let known = !ours(path) && (theirs(other) || was.is_some_and(|was| real(was, path).is_some_and(|other| aside(&other))));
+        !(aside(other) && (aside(path) || known)) && !(was.is_none() && ours(path) && ours(other))
+    }).map(|(path, other)| format!("{} and {} are one", path.display(), other.display())).collect()
+}
+
+/// What another program put on the stick `before`, as [`with_guests`] has it, that is not there `after`. A repair in
+/// between can have taken the library's name of the folder it is in. Then it only has to be somewhere.
+fn guests_gone(before: &State, after: &State) -> Vec<String> {
+    let over = |path: &Path| bytes_at(before, path).filter(|bytes| bytes.starts_with(b"written over: "));
+    let gone = before.keys().filter_map(|path| {
+        let at = guest_of(path).map(|folder| guest(&folder));
+        let there = match &at {
+            Some(at) if bytes_at(before, at).is_some() => bytes_at(after, at).is_some_and(|bytes| bytes == b"guest"),
+            Some(at) => after.keys().any(|path| path.file_name() == at.file_name() && bytes_at(after, path).is_some_and(|bytes| bytes == b"guest")),
+            None => over(path).is_none_or(|bytes| { let path = path.strip_prefix(JOURNAL).unwrap_or(path); bytes_at(after, path) == Some(bytes) }),
+        };
+        (!there).then(|| format!("another program's {} is gone", at.as_deref().unwrap_or(path).display()))
+    });
+    gone.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 /// Makes the stick hold `new`, as an export does: only what differs is touched.
 fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::io::Result<()> {
     let (new, full) = (&plan.new, plan.full);
     let publication = Publication::new(root, JOURNAL)?;
     let mut there = Files::new();
     walk(root, Path::new(""), &mut there);
+    there.retain(|path, _| guest_of(path).is_none());
     let moved: BTreeSet<PathBuf> = moves.iter().map(|(_, to)| PathBuf::from(to)).collect();
     let mut paths = Vec::new();
     for (path, bytes) in new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))) {
@@ -149,7 +229,12 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     if plan.edit { return publication.commit(&paths); }
     publication.commit_retained_staged_checked(&paths, &BTreeSet::new(), || std::io::Result::Ok(()))?;
     publication.seal(Path::new(RECORD), &sealed(new))?;
-    publication.finalize()
+    publication.finalize()?;
+    // The exporter takes the folders away that this emptied.
+    for path in paths.iter().filter(|path| !new.contains_key(*path)) {
+        for folder in path.ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) { if std::fs::remove_dir(root.join(folder)).is_err() { break; } }
+    }
+    Ok(())
 }
 
 fn sealed(set: &Files) -> Vec<u8> {
@@ -217,7 +302,7 @@ fn bytes_at(state: &State, path: &Path) -> Option<Vec<u8>> {
 
 /// `Ok` with which set the stick has, or how it differs from both.
 fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
-    let mut there = Files::new();
+    let (state, mut there) = (&shown(state), Files::new());
     for (path, thing) in state.iter().filter(|(path, thing)| !ours(path) && !matches!(thing, Thing::Folder)) {
         let Some(bytes) = bytes_at(state, path) else { return Err(format!("{thing:?} at {}", path.display())) };
         there.insert(path.clone(), bytes);
@@ -226,7 +311,7 @@ fn which(state: &State, plan: &Plan) -> Result<&'static str, String> {
     let logs = LOGS.map(PathBuf::from);
     let mut theirs: Vec<&Path> = LIBRARIES.iter().map(Path::new).filter(|library| bytes_at(state, library).is_some_and(|bytes| bytes.starts_with(b"their "))).collect();
     if theirs.contains(&Path::new(LIBRARIES[0])) { theirs.extend(logs.iter().map(PathBuf::as_path)); }
-    there.retain(|path, _| !theirs.contains(&path.as_path()));
+    there.retain(|path, bytes| !theirs.contains(&path.as_path()) && guest_of(path).is_none() && !bytes.starts_with(b"written over: "));
     let mut differ = Vec::new();
     for (name, set) in [("old", &plan.old), ("new", &plan.new)] {
         let mut why = Vec::new();
@@ -332,6 +417,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
             None => found.wrong.push(format!("{}: {mixed}", if said.1.is_empty() { "mixed, and said nothing" } else { "mixed, and said so" })),
         }
     }
+    found.wrong.extend(guests_gone(&pull.state, &left).into_iter().chain(one_place(&left, None)).map(|why| format!("after recovery, {why}")));
     // Whoever wrote the libraries last, their songs are there. `which` leaves out a library that is another program's.
     if let (Err(why), None) = (plays(plan, |path| bytes_at(&left, path)), &found.named) { found.wrong.push(format!("after recovery, {why}")); }
     // SQLite replays the log it finds beside a database, whoever wrote either.
@@ -357,6 +443,7 @@ fn follow(pull: &Pull, plan: &Plan, refuse: bool, watch: bool, synced: &Mutex<Ha
         Err(error) => found.wrong.push(format!("the next sync fails: {error}")),
         Ok(()) => {
             let last = stick.state();
+            found.wrong.extend(guests_gone(&left, &last).into_iter().filter(|gone| gone.contains("/guest ")).chain(one_place(&last, Some(&left))).map(|why| format!("after the next sync, {why}")));
             if which(&last, plan) != Ok("new") && which(&last, plan) != Ok("old") || bytes_at(&last, Path::new(LIBRARIES[1])) != Some(b"new pdb".to_vec()) {
                 found.wrong.push(format!("the next sync leaves {:?}", which(&last, plan)));
             }
@@ -428,7 +515,13 @@ fn pulled(plan: &Plan) -> Vec<Pull> {
             state.insert(library.clone(), theirs);
             pulls.push(Pull { state, trail: format!("{at}, then {} rewritten", library.display()) });
         }
-        // rekordbox writes both as soon as it sees the stick.
+        // rekordbox writes both as soon as it sees the stick, and it can add songs.
+        if let Some(state) = both.as_ref().and_then(|state| with_guests(state, false)) { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten and songs added") }); }
+        for (over, what) in [(false, "songs added"), (true, "songs written over")] {
+            let Some(state) = with_guests(&state, over) else { continue };
+            pulls.extend(mounted(&state).into_iter().filter(|_| !over).map(|(state, how)| Pull { state, trail: format!("{at}, then {what}{how}") }));
+            pulls.push(Pull { state, trail: format!("{at}, then {what}") });
+        }
         if let Some(state) = both { pulls.push(Pull { state, trail: format!("{at}, then both libraries rewritten") }); }
         // The FAT32 driver of macOS 15 gives files a later time for some seconds after a sync.
         let mut later = state.clone();
@@ -505,8 +598,7 @@ impl Tally {
 
 /// Drops the folders of scraps put aside: nothing looks at them again, and there may be ever more of them.
 fn forget_scraps(state: &mut State) {
-    let aside = |path: &Path| path.iter().next().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-damaged-"));
-    if !state.values().any(|thing| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real))) { state.retain(|path, _| !aside(path)); }
+    if !state.iter().any(|(path, thing)| matches!(thing, Thing::SameFile(real) | Thing::SameFolder(real) if aside(real)) || aside(path) && guest_of(path).is_some()) { state.retain(|path, _| !aside(path)); }
 }
 
 /// What is free on a stick without room, by what a publication already keeps on it.
@@ -634,14 +726,13 @@ fn a_new_folder_left_under_two_names_does_not_stop_the_next_sync() {
     assert!(tried > 0, "no pull left a folder under two names");
 }
 
-/// Pulls that left a folder under two names, each followed by a second pull at any moment of the recovery. `journal`
-/// picks those where that folder is the journal itself. The model does the same for every pull, but takes hours.
-fn pulled_again(journal: bool) {
-    for plan in plans() {
+/// The pulls that `pick` takes, each followed by a second pull at any moment of the recovery.
+/// The model does the same for every pull, but takes hours.
+fn pulled_again(of: impl Fn(&Plan) -> bool, pick: impl Fn(&Pull) -> bool) {
+    for plan in plans().into_iter().filter(of) {
         let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
-        let doubled = |pull: &Pull| pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) && (path.components().count() == 1) == journal);
         let mut wrong = BTreeMap::<String, Vec<String>>::new();
-        for pull in pulled(&plan).iter().filter(|pull| !pull.trail.contains("rewritten") && !pull.trail.contains("times")).filter(|pull| doubled(pull)) {
+        for pull in pulled(&plan).iter().filter(|pull| pick(pull)) {
             for (state, at) in follow(pull, &plan, false, true, &synced).next {
                 for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
                     tried += 1;
@@ -650,14 +741,88 @@ fn pulled_again(journal: bool) {
                 }
             }
         }
-        assert!(tried > 0 || plan.edit && !journal, "{}: no pull left a folder under two names", plan.name);
+        assert!(tried > 0, "{}: no such pull", plan.name);
         assert!(wrong.is_empty(), "{}, {tried} tried: {:#?}", plan.name, wrong.iter().map(|(why, trails)| (trails.len(), why, &trails[0])).collect::<Vec<_>>());
     }
 }
 
+/// Whether nothing but the pull happened to a folder that has two names, at the top of the stick or below.
+fn doubled(pull: &Pull, top: bool) -> bool {
+    !pull.trail.contains(", then ") && !pull.trail.contains("times") && pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(_)) && (path.components().count() == 1) == top)
+}
+
 #[test]
 fn a_new_folder_left_under_two_names_gives_way_when_recovery_is_pulled_too() {
-    pulled_again(false);
+    pulled_again(|plan| !plan.edit, |pull| doubled(pull, false));
+}
+
+/// Whether a new folder of the library has two names. The journal itself can have two as well.
+fn new_folder_doubled(pull: &Pull) -> bool {
+    pull.state.iter().any(|(path, thing)| matches!(thing, Thing::SameFolder(real) if !ours(path) || !ours(real)))
+}
+
+/// On macOS 15 nothing repairs a pulled stick, so another program can put songs in a new folder that has two names, and
+/// write over what is in it. All of that stays, whatever recovery does with the folder, and also when that is pulled.
+#[test]
+fn what_another_program_puts_in_a_folder_with_two_names_stays() {
+    pulled_again(|plan| !plan.edit, |pull| pull.trail.ends_with(", then songs added") && new_folder_doubled(pull));
+    pulled_again(|plan| !plan.edit, |pull| pull.trail.ends_with("songs written over") && new_folder_doubled(pull));
+}
+
+/// A journal that an older version left does not say how long its files are. All in a folder with two names stays then,
+/// ours too, until the next sync.
+#[test]
+fn what_another_program_puts_in_a_folder_stays_with_an_older_journal_too() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a sync").unwrap();
+    let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+    for mut pull in pulled(&plan).into_iter().filter(|pull| pull.trail.contains(", then songs ") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+        let Some(Thing::File { bytes, .. }) = pull.state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
+        let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+        assert!(entries.iter_mut().filter_map(|entry| entry.remove("size")).count() > 0);
+        *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+        tried += 1;
+        let wrong: Vec<String> = follow(&pull, &plan, false, false, &synced).wrong.into_iter().filter(|why| !why.ends_with("are one") && !(why.starts_with("mixed, and said nothing: not old: ") && !why.contains("missing"))).collect();
+        assert_eq!(wrong, Vec::<String>::new(), "{}", pull.trail);
+    }
+    assert!(tried > 0, "no pull left a folder under two names");
+}
+
+/// An older version's journal has accents apart from their letters, and a folder keeps the capitals it was made with. So
+/// the names in the journal can differ from those on the stick, and still tell our songs from another program's.
+#[test]
+fn a_song_in_a_new_folder_is_told_however_the_journal_spells_its_name() {
+    let plan = plans().into_iter().find(|plan| plan.name == "a sync").unwrap();
+    let named = |path: &Path| PathBuf::from(path.to_str().unwrap().replace("Contents/N", "Contents/K\u{f6}ln"));
+    let mut tried = 0;
+    for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then songs added") && new_folder_doubled(pull) && pull.state.contains_key(Path::new("Contents/N"))) {
+        for other in ["Ko\u{308}ln", "K\u{d6}LN"] {
+            let mut state: State = pull.state.iter().map(|(path, thing)| (named(path), match thing {
+                Thing::SameFolder(real) => Thing::SameFolder(named(real)),
+                Thing::SameFile(real) => Thing::SameFile(named(real)),
+                other => other.clone(),
+            })).collect();
+            let Some(Thing::File { bytes, .. }) = state.get_mut(&Path::new(JOURNAL).join("publication.json")) else { continue };
+            let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes).unwrap();
+            for entry in &mut entries {
+                let path = named(Path::new(entry["path"].as_str().unwrap())).to_str().unwrap().replace("K\u{f6}ln", other);
+                entry.insert("path".into(), path.into());
+                entry.remove("exact");
+            }
+            *bytes = Arc::new(serde_json::to_vec(&entries).unwrap());
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let mut stick = Stick::lay_out(&root, &state);
+            stick.watch = false;
+            let (recovered, stick) = on(stick, || Publication::new(&root, JOURNAL).map(drop));
+            recovered.unwrap();
+            let left = stick.state();
+            assert_eq!((stick.harm.clone(), guests_gone(&state, &left), one_place(&left, None)), Default::default(), "{other}: {}", pull.trail);
+            // The rest was shown to be ours, so it went back.
+            for song in ["Album/one.mp3", "Album/two.mp3"] { assert_eq!(bytes_at(&left, &Path::new("Contents/K\u{f6}ln").join(song)), None, "{other}: {}", pull.trail); }
+            tried += 1;
+        }
+    }
+    assert!(tried > 0, "no pull left the folder under two names");
 }
 
 #[test]

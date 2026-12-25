@@ -218,10 +218,17 @@ pub(crate) fn note_theirs(journal: &Path, paths: &[PathBuf], back: bool, lists: 
     write_note(journal, THEIRS, &serde_json::to_vec(&(paths, back, lists))?).map(drop)
 }
 
+/// A path that names the same file on a stick gives the same text, however it is spelled. Journals of older versions
+/// have accents apart from their letters, and a folder keeps the capitals it was made with.
+fn unspelled(path: &Path) -> String {
+    nfc_path(path).to_string_lossy().to_lowercase().to_uppercase()
+}
+
 /// The notes of a journal, read once.
 pub(crate) struct Notes {
     names: BTreeSet<OsString>,
-    theirs: BTreeSet<PathBuf>,
+    /// As [`unspelled`].
+    theirs: BTreeSet<String>,
     pub back: bool,
     /// What the libraries list that stay as another program wrote them, if any do.
     lists: Option<Lists>,
@@ -235,7 +242,7 @@ impl Notes {
             if name.to_string_lossy().starts_with(THEIRS) && !refused(&journal.join(&name)) {
                 // One that does not read was pulled while it was written, before anything was done by it.
                 if let Ok((paths, back, lists)) = serde_json::from_slice::<(Vec<PathBuf>, bool, Option<Lists>)>(&std::fs::read(journal.join(&name))?) {
-                    notes.theirs.extend(paths);
+                    notes.theirs.extend(paths.iter().map(|path| unspelled(path)));
                     notes.back |= back;
                     notes.lists = match (notes.lists, lists) { (Some(one), Some(other)) if one != other => Some(Lists::Either), (one, other) => one.or(other) };
                 }
@@ -252,7 +259,7 @@ impl Notes {
 
     /// Whether the publication still has something to do about `path`.
     pub(crate) fn due(&self, path: &Path) -> bool {
-        !self.has(SETTLED) && !self.theirs.contains(path)
+        !self.has(SETTLED) && (self.theirs.is_empty() || !self.theirs.contains(&unspelled(path)))
     }
 
     /// Where the previous file of `path` is, or would be.
@@ -580,11 +587,11 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
     finish_partings(root, journal)?;
     part_made(root, journal, &paths, moves)?;
-    part_folders(root, journal, Path::new(""))
+    part_folders(root, journal, Path::new(""), &Staged::of(journal)?)
 }
 
 /// Parts an empty folder that a pull left in its place and in the journal, where [`make_folders`] made it.
-/// It is made again when something needs it.
+/// It is made again when something needs it. One that is not empty has something of another program's: [`let_go`].
 fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
     let inside = |folder: &Path, start: &str| -> std::io::Result<Vec<PathBuf>> {
         let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -596,33 +603,88 @@ fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<Path
     let mut folders: BTreeSet<PathBuf> = named.flat_map(|path| path.ancestors().skip(1)).filter(|folder| !folder.as_os_str().is_empty()).map(|folder| root.join(folder)).collect();
     // What settling keeps is beside the record.
     if let Some(record) = paths.iter().find(|path| is_manifest(path)).and_then(|path| path.parent()).map(|folder| root.join(folder)).filter(|folder| folder.is_dir()) { folders.extend(inside(&record, "")?); }
-    for (folder, made) in folders.iter().flat_map(|folder| made.iter().map(move |made| (folder, made))) {
-        if same_folder(folder, made) && std::fs::read_dir(folder)?.next().is_none() { part_all(root, journal, &[folder, made])?; }
+    for made in made.into_iter().filter(|made| !refused(made)) {
+        let folder = folders.iter().find(|folder| same_folder(folder, &made));
+        let mut names = Vec::new();
+        list(&made, &mut names)?;
+        if !names.iter().all(|name| macos_own(name)) {
+            // Without its name in the library, which a repair can take, nothing tells where it belongs.
+            let_go(root, journal, &made, folder.and_then(|folder| folder.strip_prefix(root).ok()).or(made.file_name().map(Path::new)).unwrap_or(Path::new(MADE)))?;
+        } else if let Some(folder) = folder {
+            names.extend([folder.clone(), made]);
+            part_all(root, journal, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+        }
     }
     Ok(())
+}
+
+/// Notes which of `names`, below `base`, are another program's and stay. `false` when none is.
+fn note_kept(base: &Path, journal: &Path, names: &[PathBuf], theirs: impl Fn(&Path, &Path) -> bool) -> std::io::Result<bool> {
+    let kept: Vec<PathBuf> = names.iter().filter_map(|name| name.strip_prefix(base).ok().filter(|path| theirs(path, name)).map(Path::to_owned)).collect();
+    if !kept.is_empty() { note_theirs(journal, &kept, true, None)?; }
+    Ok(!kept.is_empty())
+}
+
+/// Takes the name `from` of a folder with another program's files out of the journal, which is deleted in the end, to
+/// where nothing is. The library keeps the folder, as `path`: one of two names can't be removed without the place of
+/// both. A later repair takes one of them, and when that is the library's, its files are here.
+fn let_go(root: &Path, journal: &Path, from: &Path, path: &Path) -> std::io::Result<()> {
+    let to = free_name(root, DAMAGED)?.join(path);
+    let above = to.parent().unwrap_or(root);
+    std::fs::create_dir_all(above)?;
+    for folder in above.ancestors().take_while(|folder| folder.starts_with(root)) { left(Some(folder))?; }
+    // The drive could keep the move and not the folder it goes to.
+    barrier_at(&journal.join("publication.json"))?;
+    rename(from, &to)?;
+    left(from.parent())?;
+    left(to.parent())
 }
 
 /// Parts a new folder that a pull left on the stick and in the journal at once.
 ///
 /// What is made in it under one name is in it under the other, and goes with
-/// the journal. All that is in it is new and the stick can do without, so it
-/// goes from both, and the publication can then only go back.
-fn part_folders(root: &Path, journal: &Path, inside: &Path) -> std::io::Result<()> {
+/// the journal. What was staged in it the stick can do without, so that goes
+/// from both, and the publication can then only go back.
+///
+/// Another program can have written in it since, for macOS 15 repairs no stick
+/// that was pulled. Then the folder stays, with a note of what is theirs in
+/// it, or can't be told, and going back only takes out what was staged.
+fn part_folders(root: &Path, journal: &Path, inside: &Path, staged_files: &Staged) -> std::io::Result<()> {
     for entry in std::fs::read_dir(journal.join(inside))? {
         let entry = entry?;
         // The journal's own are hidden, and nothing is published from them.
         if !entry.file_type()?.is_dir() || inside.as_os_str().is_empty() && entry.file_name().as_encoded_bytes().starts_with(b".") { continue; }
         let folder = inside.join(entry.file_name());
         let (published, staged) = (root.join(&folder), journal.join(&folder));
-        if !same_folder(&published, &staged) {
-            part_folders(root, journal, &folder)?;
+        let doubled = same_folder(&published, &staged);
+        let mut names = Vec::new();
+        // The folder above it in the journal changed when it left there.
+        let time = |path: &Path| path.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let last = time(&journal.join("publication.json")).max(time(&journal.join(inside)));
+        if !doubled {
+            if published.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+                // A repair can have taken the library's name of it, and with that what another program put there.
+                let _ = list(&staged, &mut names);
+                if note_kept(journal, journal, &names, |path, name| staged_files.theirs(path, name, last) == Some(true))? {
+                    if let Some(above) = folder.parent() { make_folders(root, journal, above)?; }
+                    rename(&staged, &published)?;
+                    left(staged.parent())?;
+                    left(published.parent())?;
+                }
+                continue;
+            }
+            part_folders(root, journal, &folder, staged_files)?;
             continue;
         }
         // By both names: a repair can take either of them away before the parting is finished.
-        let mut names = Vec::new();
-        for name in [&published, &staged] { list(name, &mut names)?; }
-        names.extend([published, staged]);
+        list(&published, &mut names)?;
         mark_rollback(journal)?;
+        if note_kept(root, journal, &names, |path, name| staged_files.theirs(path, name, last) != Some(false))? {
+            let_go(root, journal, &staged, &folder)?;
+            continue;
+        }
+        list(&staged, &mut names)?;
+        names.extend([published, staged]);
         part_all(root, journal, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
     }
     Ok(())
@@ -771,15 +833,18 @@ fn digest(path: &Path) -> std::io::Result<String> {
     Ok(format!("{}:{hash:016x}", bytes.len()))
 }
 
-/// Adds to the publication record what each staged library reads as, and which files have no bytes: see [`drop_emptied`].
-pub(crate) fn with_digests(stage: &Path, record: &[u8], empty: &BTreeSet<PathBuf>) -> std::io::Result<Vec<u8>> {
+/// Adds to the publication record what each staged library reads as, how long each staged file is ([`Staged`]), and
+/// which files have no bytes: see [`drop_emptied`].
+pub(crate) fn with_digests(stage: &Path, record: &[u8], sizes: &BTreeMap<PathBuf, u64>) -> std::io::Result<Vec<u8>> {
     let mut entries: Vec<serde_json::Value> = serde_json::from_slice(record)?;
     for entry in &mut entries {
         let Some(path) = entry["path"].as_str().map(PathBuf::from) else { continue };
         if is_catalog_or_record(&path) && stage.join(&path).is_file() {
             entry["digest"] = digest(&stage.join(&path))?.into();
         }
-        if empty.contains(&path) { entry["empty"] = true.into(); }
+        let Some(size) = sizes.get(&path) else { continue };
+        if *size == 0 { entry["empty"] = true.into(); }
+        if entry["present"] == true { entry["size"] = (*size).into(); }
     }
     Ok(serde_json::to_vec(&entries)?)
 }
@@ -846,16 +911,45 @@ fn last_change(journal: &Path) -> SystemTime {
     last
 }
 
-/// As `try_exists`: `Some` for what is there, and whether it is a file. Adds `path` to `empty` when that has no bytes.
-pub(crate) fn look(at: &Path, path: &Path, empty: &mut BTreeSet<PathBuf>) -> std::io::Result<Option<bool>> {
+/// As `try_exists`: `Some` for what is there, and whether it is a file. Notes how long the first file seen for `path`
+/// is, or that one of them has no bytes.
+pub(crate) fn look(at: &Path, path: &Path, sizes: &mut BTreeMap<PathBuf, u64>) -> std::io::Result<Option<bool>> {
     match at.metadata() {
         Ok(meta) => {
-            if meta.is_file() && meta.len() == 0 { empty.insert(path.to_owned()); }
+            if meta.is_file() {
+                let size = sizes.entry(path.to_owned()).or_insert(meta.len());
+                *size = (*size).min(if meta.len() == 0 { 0 } else { u64::MAX });
+            }
             Ok(Some(meta.is_file()))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The files of a publication, by [`unspelled`] path, and how long each is that was staged. A journal of an older
+/// version has no lengths.
+struct Staged(BTreeMap<String, Option<u64>>);
+
+impl Staged {
+    fn of(journal: &Path) -> std::io::Result<Self> {
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
+        Ok(Self(entries.iter().filter_map(|entry| Some((unspelled(entry["path"].as_str()?.as_ref()), entry["size"].as_u64()))).collect()))
+    }
+
+    /// Whether another program wrote what is at `there`, the file `path` of the library: the publication has no such
+    /// name, or not of that length, or it was written after `last`, when the publication last did something with it.
+    /// `None` when that can't be told. What macOS leaves in any folder is nobody's.
+    fn theirs(&self, path: &Path, there: &Path, last: SystemTime) -> Option<bool> {
+        let Some(meta) = there.symlink_metadata().ok().filter(|meta| meta.is_file() && !macos_own(there)) else { return Some(false) };
+        let Some(size) = self.0.get(&unspelled(path)) else { return Some(true) };
+        size.map(|size| size != meta.len() || !meta.modified().is_ok_and(|time| time <= last + RESTLESS))
+    }
+}
+
+/// Finder leaves these in every folder it shows.
+fn macos_own(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".DS_Store" || name.as_encoded_bytes().starts_with(b"._"))
 }
 
 /// Whether `path` is there to be read. A scrap is not.
@@ -1094,7 +1188,7 @@ fn before_theirs(journal: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
     if theirs.is_empty() { return Ok(BTreeSet::new()); }
     let record: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
     let files: Vec<(PathBuf, bool)> = record.iter().filter_map(|entry| Some((entry["path"].as_str()?.into(), entry["present"] == true))).collect();
-    let published = |(path, present): &(PathBuf, bool)| *present && theirs.contains(path) && is_catalog_or_record(path) && !journal.join(path).exists();
+    let published = |(path, present): &(PathBuf, bool)| *present && theirs.contains(&unspelled(path)) && is_catalog_or_record(path) && !journal.join(path).exists();
     Ok(files.iter().rposition(published).map(|at| files[..at].iter().map(|(path, _)| path.clone()).collect()).unwrap_or_default())
 }
 
@@ -1203,6 +1297,53 @@ mod tests {
         }
         undo(root.path(), &journal);
         root
+    }
+
+    /// Another program's song can have the name and the length of one that was staged: a WAV of as many seconds.
+    #[test]
+    fn a_file_is_only_ours_with_the_length_and_the_time_it_was_staged_with() {
+        let root = pulled(3, |_, _| {});
+        let staged = super::Staged::of(&root.path().join(".journal")).unwrap();
+        let last = std::time::SystemTime::now();
+        let theirs = |bytes: &[u8], after: u64| {
+            put(root.path(), SONG, bytes);
+            std::fs::File::options().write(true).open(root.path().join(SONG)).unwrap().set_modified(last + std::time::Duration::from_secs(after)).unwrap();
+            staged.theirs(Path::new(SONG), &root.path().join(SONG), last)
+        };
+        assert_eq!([theirs(b"song", 0), theirs(b"song", 20), theirs(b"gnos", 60), theirs(b"longer", 0)], [false, false, true, true].map(Some));
+        assert_eq!(staged.theirs(Path::new("Contents/a/other.mp3"), &root.path().join(SONG), last), Some(true), "not a name of ours");
+        assert_eq!(staged.theirs(Path::new(&SONG.to_uppercase()), &root.path().join(SONG), last), Some(true), "too long in capitals too");
+        put(root.path(), SONG, b"song");
+        assert_eq!(staged.theirs(Path::new(&SONG.to_uppercase()), &root.path().join(SONG), last), Some(false), "ours in capitals");
+        assert_eq!(super::Staged([(super::unspelled(Path::new(SONG)), None)].into()).theirs(Path::new(SONG), &root.path().join(SONG), last), None, "a journal that does not say how long");
+    }
+
+    /// What is noted as another program's stays, also when the journal spells it another way.
+    #[test]
+    fn a_note_is_about_a_file_however_its_name_is_spelled() {
+        let journal = tempfile::tempdir().unwrap();
+        super::note_theirs(journal.path(), &["Contents/K\u{f6}ln/\u{39d}\u{3af}\u{3ba}\u{3bf}\u{3c2}.mp3".into()], true, None).unwrap();
+        let notes = super::Notes::of(journal.path()).unwrap();
+        let due = |path: &str| notes.due(Path::new(path));
+        assert_eq!([due("Contents/Ko\u{308}ln/\u{39d}\u{3b9}\u{301}\u{3ba}\u{3bf}\u{3c2}.mp3"), due("CONTENTS/K\u{d6}LN/\u{39d}\u{3af}\u{3ba}\u{3bf}\u{3c3}.mp3"), due("Contents/K\u{f6}ln/other.mp3")], [false, false, true]);
+    }
+
+    /// An older version reads a journal that says more than it knows, and this one a journal that says less.
+    #[test]
+    fn a_journal_with_other_fields_is_recovered() {
+        for more in [false, true] {
+            let root = pulled(3, |_, journal| {
+                let record = journal.join("publication.json");
+                let mut entries: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                assert!(entries.iter().any(|entry| entry.contains_key("size")));
+                for entry in &mut entries { if more { entry.insert("later".into(), 1.into()); } else { entry.remove("size"); } }
+                let time = record.metadata().unwrap().modified().unwrap();
+                std::fs::write(&record, serde_json::to_vec(&entries).unwrap()).unwrap();
+                std::fs::File::options().write(true).open(&record).unwrap().set_modified(time).unwrap();
+            });
+            Publication::rollback_pending(root.path(), ".journal").unwrap();
+            assert_eq!([LIBRARY, CUES, SONG].map(|path| read(root.path(), path)), [Some(b"old library".to_vec()), Some(b"old cues".to_vec()), None], "more: {more}");
+        }
     }
 
     #[test]
