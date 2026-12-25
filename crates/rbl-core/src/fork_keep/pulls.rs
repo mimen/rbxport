@@ -1303,3 +1303,22 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// Test only: the states of a plan are the same each time they are made, and so are those that every test is handed.
+#[test]
+fn proof_the_states_of_a_plan_are_the_same_each_time() {
+    let left = Mutex::new(plans());
+    let same = |a: &[Pull], b: &[Pull]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.state == b.state && a.trail == b.trail && a.told == b.told);
+    std::thread::scope(|scope| for _ in 0..4 {
+        scope.spawn(|| loop {
+            let Some(plan) = ({ let next = left.lock().unwrap().pop(); next }) else { return };
+            super::stick::WALKS.set((0, 0));
+            let start = std::time::Instant::now();
+            let first = each_pull(&plan);
+            let (took, (asked, walked)) = (start.elapsed(), super::stick::WALKS.get());
+            assert!(same(&first, &each_pull(&plan)), "{}: made again, they differ", plan.name);
+            for _ in 0..2 { assert!(same(&first, &pulled(&plan)), "{}: handed out, they differ", plan.name); }
+            eprintln!("PROOF {}: {} states, the list asked for {asked} times and made {walked} times, {:.1} s", plan.name, first.len(), took.as_secs_f64());
+        });
+    });
+}
