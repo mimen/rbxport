@@ -1170,6 +1170,24 @@ fn a_journal_left_under_two_names_is_found_again_when_recovery_is_pulled_too() {
     pulled_again(|_| true, |pull| doubled(pull, true) && !new_folder_doubled(pull));
 }
 
+/// v1.14.1 moves a finished journal into a folder made for it. When the old name stayed as well, recovery deleted the journal by
+/// that one, and its place counted as free under the other. The next sync then deleted by that whatever had come there.
+#[test]
+fn a_journal_that_an_older_version_finished_with_is_found_by_its_other_name() {
+    for plan in plans() {
+        let (synced, mut tried) = (Mutex::new(HashSet::new()), 0);
+        for mut pull in pulled(&plan).into_iter().filter(|pull| doubled(pull, true)) {
+            let Some(name) = pull.state.keys().find(|path| path.components().count() == 1 && path.to_string_lossy().starts_with(".rbxport-retired-")).cloned() else { continue };
+            if !matches!(pull.state.remove(&name), Some(Thing::SameFolder(_))) { continue; }
+            pull.state.insert(name.join("completed"), Thing::SameFolder(JOURNAL.into()));
+            pull.state.insert(name, Thing::Folder);
+            assert_eq!(follow(&pull, &plan, false, false, &synced).wrong, Vec::<String>::new(), "{}: {}", plan.name, pull.trail);
+            tried += 1;
+        }
+        assert!(tried > 0, "{}: no such pull", plan.name);
+    }
+}
+
 /// A sync pulled at its very end, whose libraries another program wrote then, or only have a late time in a journal of an older version.
 /// Recovery takes the previous files that it keeps out of the journal, one by one, and is pulled in between. The next one must not stop
 /// for want of one of them.

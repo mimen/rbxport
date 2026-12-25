@@ -824,6 +824,23 @@ fn inside(folder: &Path, start: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
 }
 
+/// Where v1.14.1 put a finished journal, in a folder made for it. It flushed nothing before that, so a pull can leave the
+/// journal under its old name too, and a file of the library in the journal.
+const FINISHED: &str = "completed";
+
+/// Gives each file of the library that has a second name in `finished` a place of its own.
+fn part_finished(root: &Path, finished: &Path) -> std::io::Result<()> {
+    finish_partings(root, finished)?;
+    let mut names = Vec::new();
+    list(finished, &mut names)?;
+    for name in names.iter().filter(|name| name.is_file()) {
+        let path = name.strip_prefix(finished).map_err(std::io::Error::other)?;
+        let path = path.strip_prefix(".previous").unwrap_or(path);
+        if one_place(&root.join(path), name) { separate(root, finished, path, [&root.join(path), name])?; }
+    }
+    Ok(())
+}
+
 /// As [`part_made`], for an old stage, which has what [`Publication::make_folders`] made on the stick as well.
 fn part_early(root: &Path, stage: &Path) -> std::io::Result<()> {
     finish_partings(root, stage)?;
@@ -1449,9 +1466,12 @@ pub(crate) fn one_journal(root: &Path, journal: &Path) -> std::io::Result<()> {
         return sync_dir(root);
     }
     for entry in std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()? {
-        let (name, other) = (entry.file_name(), entry.path());
-        if other != journal && name.to_string_lossy().starts_with(".rbxport-") && !name.to_string_lossy().starts_with(&start) && same_folder(&other, journal) {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".rbxport-") || name.to_string_lossy().starts_with(&start) { continue; }
+        for other in [entry.path(), entry.path().join(FINISHED)] {
+            if other == journal || !same_folder(&other, journal) { continue; }
             rename(&other, &free_name(root, &start)?)?;
+            left(other.parent())?;
             sync_dir(root)?;
         }
     }
@@ -1497,6 +1517,12 @@ const DAMAGED: &str = ".rbxport-damaged-";
 /// for a disk repair to clear. The same goes for two names of one place, see [`part`],
 /// also when the library has one of them ([`part_early`]).
 pub(crate) fn discard(root: &Path, folder: &Path) {
+    let finished = folder.join(FINISHED);
+    if finished.is_dir() {
+        // Where that fails, the library may have the other name of a file in it, and all of it stays.
+        if part_finished(root, &finished).is_err() { return; }
+        discard(root, &finished);
+    }
     // A finished journal has none. Where that fails, the stage may have the other name of one, and stays.
     let staged = folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".rbxport-staging-"));
     if staged && beside::clear_stage(root, folder).is_err() { return; }
@@ -2255,6 +2281,29 @@ mod tests {
         Publication::set_aside(root.path(), ".journal", &root.path().join("kept")).unwrap();
         assert!(places().iter().zip(before).all(|(now, before)| *now != before));
         for (path, want) in [(SONG, &b"song"[..]), (SAME, b"cover"), (CUES, b"new cues"), (LIBRARY, b"their new library"), (RECORD, b"new record")] { assert_eq!(read(root.path(), path).as_deref(), Some(want), "{path}"); }
+    }
+
+    /// v1.14.1 put a finished journal in a folder made for it, and a pull can leave a file of the library under its old name there
+    /// as well. The next sync deleted that name, and so the place of the library's file counted as free.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_is_still_in_the_finished_journal_of_an_older_version_keeps_a_place_of_its_own() {
+        use std::os::unix::fs::MetadataExt;
+        for path in [SONG, SAME, LIBRARY] {
+            let root = tempfile::tempdir().unwrap();
+            let finished = root.path().join(".rbxport-retired-old/completed");
+            for path in [SONG, SAME, LIBRARY] { put(root.path(), path, b"new"); }
+            put(&finished, "publication.json", b"[]");
+            put(&finished, &format!(".previous/{path}"), b"old");
+            std::fs::create_dir_all(finished.join(path).parent().unwrap()).unwrap();
+            std::fs::hard_link(root.path().join(path), finished.join(path)).unwrap();
+            let place = || root.path().join(path).metadata().unwrap().ino();
+            let before = place();
+            drop(Publication::new(root.path(), ".journal").unwrap());
+            assert_ne!(place(), before, "{path}");
+            assert_eq!([SONG, SAME, LIBRARY].map(|path| read(root.path(), path)), [(); 3].map(|()| Some(b"new".to_vec())), "{path}");
+            assert!(!root.path().join(".rbxport-retired-old").exists(), "{path}");
+        }
     }
 
     /// A pull can keep the new name of a file and not that the old one is gone from the journal. By that name the previous file
