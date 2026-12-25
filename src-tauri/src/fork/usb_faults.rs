@@ -617,6 +617,31 @@ async fn songs_that_changed_stay_on_a_full_disk_until_the_exporter_has_seen_them
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn more_changed_songs_than_this_mac_has_room_for_are_said_and_come_once_it_has() {
+    let world = World::new(|_, _| None).await;
+    world.sync().await.unwrap();
+    let before = contents(world.stick.path());
+    // All five are new recordings, and the exporter has to see them all before it writes one. There is room for two,
+    // and the rest of the disk is not ours.
+    for i in 0..N { wav(&world.dir.path().join(format!("music/Träck {i}.wav")), 101 + 2 * i as u8) }
+    load(&world.state, &world.location);
+    std::fs::remove_dir_all(world.cache()).unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let disk = Small::at(&own.path().join("mnt"));
+    std::fs::create_dir(disk.mount.join("songs")).unwrap();
+    std::os::unix::fs::symlink(disk.mount.join("songs"), world.cache()).unwrap();
+    disk.fill("theirs", 100_000, 900_000);
+    let said = world.sync().await.unwrap_err().message;
+    assert_eq!(said, format!("This Mac's own disk is too full to hold the songs coming from {}. Free some space and sync again.", world.host.short()));
+    assert_eq!(contents(world.stick.path()), before, "the stick is as it was");
+    std::fs::remove_dir_all(disk.mount.join("theirs")).unwrap();
+    let outcome = world.sync().await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let there: HashSet<String> = contents(world.stick.path()).into_values().collect();
+    for i in 0..N { assert!(there.contains(&blake3::hash(&std::fs::read(world.dir.path().join(format!("music/Träck {i}.wav"))).unwrap()).to_string()), "song {i}") }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_host_stays_awake_while_a_stick_is_filled_from_it() {
     let held = Arc::new(parking_lot::Mutex::new(String::new()));
     let seen = Arc::clone(&held);
