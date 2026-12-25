@@ -36,7 +36,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
         generation_matches && !g.needs_source_analysis_recovery()
             && incremental::inputs(tracks).is_ok_and(|inputs| {
-                g.inputs_match(&inputs) && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
+                g.inputs_match(&crate::fork_away::deliverable(&inputs, tracks, &g.warnings)) && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
                     .is_ok_and(|request| request == g.request)
             })
             && incremental::receipts_match(destination, g).unwrap_or(false)

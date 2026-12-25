@@ -275,7 +275,7 @@ pub(crate) fn analysis_paths(base: &Path) -> [(&'static str, PathBuf); 3] {
     [("DAT", base.to_owned()), ("EXT", base.with_extension("EXT")), ("2EX", base.with_extension("2EX"))]
 }
 
-fn asset_paths(track: &SourceTrack) -> Vec<PathBuf> {
+pub(crate) fn asset_paths(track: &SourceTrack) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(base) = &track.analysis_source {
         paths.extend(analysis_paths(base).map(|(_, path)| path));

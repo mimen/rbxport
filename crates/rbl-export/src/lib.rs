@@ -18,6 +18,7 @@ pub mod device_library;
 pub mod estimate;
 pub mod ext_pdb;
 pub mod flac_seek;
+mod fork_away; // fork: upstream fix
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
 mod fork_recover; // fork: pulled sticks
@@ -1808,7 +1809,7 @@ fn export_cancellable_inner(
     let request_tracks = repaired_request.as_deref().unwrap_or(tracks);
     let request = incremental::request_for_sources(request_tracks, playlists, my_tags, options, &source_revisions)?;
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
-        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs_match(&source_revisions)
+        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs_match(&fork_away::deliverable(&source_revisions, tracks, &g.warnings)) // fork: upstream fix
             && !g.needs_source_analysis_recovery())
             && preview_repairs.is_empty()
             && settings_files.is_empty() && !requested_audio_migration(destination, tracks, previous.as_ref())
@@ -2954,7 +2955,7 @@ fn export_cancellable_inner(
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
             kept_existing: report.kept_existing, warnings: report.warnings.clone(),
             source_analysis_recovery: true,
-            request, inputs: source_revisions.clone(), outputs: BTreeMap::new(), databases: BTreeMap::new(),
+            request, inputs: fork_away::delivered(&source_revisions, requested_tracks, &report.warnings, previous.as_ref()), outputs: BTreeMap::new(), databases: BTreeMap::new(),
             analysis_recipes, analysis_cues: analysis_cue_receipts, artwork_recipes, transform_version: incremental::TRANSFORM_VERSION,
         }),
         db_id,

@@ -171,6 +171,121 @@ fn a_set_finished_after_a_pull_leaves_no_analysis_behind() {
     }
 }
 
+/// What happens to a song while the drive it is on is unplugged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile { Nothing, NewCue, NewGrid, Replaced, ReplacedAndAnalysed }
+
+fn cue(time_ms: u32) -> Option<Vec<rbl_anlz::cues::ExportCue>> {
+    let plain = r#"{"kind":0,"time_ms":0,"loop_time_ms":null,"color_id":0,"color_code":0,"comment":"","active_loop":false,"loop_numerator":0,"loop_denominator":0}"#;
+    Some(vec![rbl_anlz::cues::ExportCue { time_ms, ..serde_json::from_str(plain).unwrap() }])
+}
+
+/// One song, whose file goes away and comes back.
+struct Trip { desk: Desk, song: SourceTrack, home: PathBuf, away: PathBuf }
+
+impl Trip {
+    fn new() -> Self {
+        let desk = Desk::new();
+        let song = SourceTrack { cues: cue(501), ..desk.song(1, "Ann", "a.wav") };
+        let (home, away) = (song.source_path.clone(), song.source_path.with_file_name("away"));
+        Self { desk, song, home, away }
+    }
+
+    fn leaves(&self) {
+        std::fs::rename(&self.home, &self.away).unwrap();
+    }
+
+    fn returns(&self) {
+        std::fs::rename(&self.away, &self.home).unwrap();
+    }
+
+    fn meets(&mut self, what: Meanwhile) {
+        if matches!(what, Meanwhile::Replaced | Meanwhile::ReplacedAndAnalysed) {
+            std::fs::write(&self.away, audio(false, 2, 1502)).unwrap();
+        }
+        if matches!(what, Meanwhile::NewGrid | Meanwhile::ReplacedAndAnalysed) {
+            for (ext, bytes) in analysis(2) { std::fs::write(self.home.with_file_name(format!("ANLZ0000.{ext}")), bytes).unwrap(); }
+        }
+        if matches!(what, Meanwhile::NewCue | Meanwhile::ReplacedAndAnalysed) {
+            self.song.cues = cue(502);
+        }
+    }
+
+    fn sync(&self) -> ExportReport {
+        self.desk.sync_to(&self.desk.stick(), std::slice::from_ref(&self.song), &mut |_| {}, &|| false).unwrap()
+    }
+
+    /// The recording, the beat and the cue on the stick.
+    fn heard(&self) -> (u32, Option<u32>, Option<u32>) {
+        let track = Manifest::load(&self.desk.stick()).unwrap().tracks[0].clone();
+        let file = self.desk.stick().join(track.anlz_dir.trim_start_matches('/')).join("ANLZ0000.EXT");
+        let (beat, cue) = std::fs::read(file).ok().map_or((None, None), |bytes| { let heard = fork_common::heard(&bytes).unwrap(); (heard.1, heard.2) });
+        (self.desk.plays()[0].2, beat, cue)
+    }
+}
+
+fn warned(report: &ExportReport) -> Vec<&str> {
+    report.warnings.iter().map(|warning| warning.reason.as_str()).collect()
+}
+
+/// The stick keeps what it has while the file is away, and has all of the
+/// library's as soon as it is back.
+#[test]
+fn a_song_that_was_away_comes_back_with_what_the_library_made_of_it() {
+    let mut wrong = Vec::new();
+    for syncs_away in [1, 2] {
+        for (what, then, warnings) in [
+            (Meanwhile::Nothing, (1, Some(1), Some(501)), vec![]),
+            (Meanwhile::NewCue, (1, Some(1), Some(502)), vec![]),
+            (Meanwhile::NewGrid, (1, Some(2), Some(501)), vec![]),
+            (Meanwhile::Replaced, (2, None, None), vec!["analysis-stale"]),
+            (Meanwhile::ReplacedAndAnalysed, (2, Some(2), Some(502)), vec![]),
+        ] {
+            let mut trip = Trip::new();
+            let mut same = |when: &str, is: String, should: String| if is != should { wrong.push(format!("{what:?}, {syncs_away} syncs away, {when}: {is}, and not {should}")); };
+            trip.sync();
+            trip.leaves();
+            for sync in 1..=syncs_away {
+                if sync == syncs_away { trip.meets(what); }
+                trip.sync();
+                same("away", format!("{:?}", trip.heard()), format!("{:?}", (1, Some(1), Some(501))));
+                same("a repeated sync while it is away", format!("{}", trip.sync().up_to_date), "true".into());
+            }
+            trip.returns();
+            let back = trip.sync();
+            same("back", format!("{:?} {:?}", trip.heard(), warned(&back)), format!("{then:?} {warnings:?}"));
+            if what == Meanwhile::Nothing {
+                same("copied again", format!("{:?}", (back.bytes_copied, back.tracks_updated, back.analysis_files, back.artwork_files)), "(0, 0, 0, 0)".into());
+            }
+            same("the sync after it", format!("{} {:?}", trip.sync().up_to_date, trip.heard()), format!("true {then:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A record written before that fix says the stick has the new analysis. No
+/// sync can tell that it does not, so the song is still left without one. It
+/// gets it with its next cue, or when it is analysed again.
+#[test]
+fn a_song_an_older_build_left_without_its_analysis_gets_it_with_the_next_cue() {
+    let mut trip = Trip::new();
+    trip.sync();
+    trip.leaves();
+    trip.meets(Meanwhile::ReplacedAndAnalysed);
+    trip.sync();
+    let record = Manifest::path(&trip.desk.stick());
+    let mut said: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    for file in ["ANLZ0000.DAT", "ANLZ0000.EXT"].map(|name| trip.home.with_file_name(name)) {
+        said["generation"]["inputs"][file.to_str().unwrap()] = serde_json::to_value(rbl_export::incremental::revision(&file).unwrap()).unwrap();
+    }
+    std::fs::write(&record, serde_json::to_vec_pretty(&said).unwrap()).unwrap();
+    trip.returns();
+    assert_eq!((warned(&trip.sync()), trip.heard()), (vec!["analysis-stale"], (2, None, None)));
+    assert_eq!((trip.sync().up_to_date, trip.heard()), (true, (2, None, None)));
+    trip.song.cues = cue(503);
+    assert_eq!((warned(&trip.sync()), trip.heard()), (vec![], (2, Some(2), Some(503))));
+}
+
 /// The library's two entries for one file, one of them pointed at it only now.
 #[test]
 fn a_song_pointed_at_another_songs_file_gets_a_new_name() {
