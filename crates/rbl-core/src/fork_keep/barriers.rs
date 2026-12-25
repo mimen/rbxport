@@ -89,13 +89,16 @@ fn on_fat_a_new_folder_is_on_the_drive_before_it_gets_its_name() {
     let moves = first(&log, |did| matches!(did, Did::Rename(_)));
     assert!(["Contents", "PIONEER", "PIONEER/rekordbox"].iter().all(|folder| log[..moves].contains(&Did::Flush(number(root.path().join(folder).metadata())))));
     assert!(settled(&log, moves), "it moves ahead of the barrier: {:?}", &log[..=moves]);
-    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (1, 6));
+    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (1, 2 + 3 + 1 + 2));
 
     let new = ["Contents/A/One", "Contents/A/Two", "Contents/B/One", "PIONEER/USBANLZ/P1/0001", "PIONEER/USBANLZ/P2/0002"];
     let ((), log) = during(|| publication.stage_folders(new.map(PathBuf::from)).unwrap());
     assert_eq!(renamed(&log), ["Contents/A", "Contents/B", "PIONEER/USBANLZ"].map(|folder| publication.stage().join(folder)));
-    // Each by itself, and the two folders of the library they were made in.
-    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (0, 3 + 2));
+    // What leads recovery to them, each by itself, and the two folders of the library they were made in.
+    assert_eq!((count(&log, |did| *did == Did::Barrier), count(&log, |did| matches!(did, Did::Flush(_)))), (0, 4 + 3 + 2));
+    let moves = first(&log, |did| matches!(did, Did::Rename(_)));
+    let lead = [root.path().to_owned(), publication.stage().to_owned(), publication.stage().join("Contents"), publication.stage().join("PIONEER")];
+    assert!(lead.iter().all(|folder| log[..moves].contains(&Did::Flush(number(folder.metadata())))));
     let names = |folder: &str| std::fs::read_dir(root.path().join(folder)).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
     assert_eq!((names("Contents"), names("PIONEER")), (BTreeSet::new(), ["rekordbox".to_owned()].into()), "a name is left");
     let ((), log) = during(|| for folder in new { stage_folder(publication.stage(), &publication.stage().join(folder)).unwrap(); });

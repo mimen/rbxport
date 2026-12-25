@@ -801,6 +801,7 @@ impl Publication {
         if required > available {
             return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "Not enough temporary space to preserve overlapping audio relocations; publication was not started"));
         }
+        self.stage_folders(overlapping.iter().filter_map(|(to, ..)| to.parent()).map(Path::to_owned))?; // fork: pulled sticks
         let mut bytes = 0;
         for (to, from, size) in &overlapping {
             let target = self.stage.path().join(to);

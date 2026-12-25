@@ -10,6 +10,7 @@
 //! Until that is on the drive a pull can leave such a name behind. It is
 //! an empty folder, or one place with the name in the stage or beside it, or
 //! a scrap. [`clear`] puts that right before the stage or the journal goes.
+//! It looks where that has folders, so those are on the drive first ([`lead`]).
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -39,6 +40,7 @@ pub fn is_unnamed_folder(name: &OsStr) -> bool {
 pub(super) fn make(root: &Path, journal: &Path, missing: &BTreeSet<&Path>) -> std::io::Result<()> {
     let mut tops: Vec<(PathBuf, &Path)> = Vec::new();
     let made: std::io::Result<()> = (|| {
+        lead(root, journal, [])?;
         let mut made = Vec::new();
         for dir in missing.iter().copied() {
             let within = tops.iter().find_map(|(folder, top)| Some(folder.join(dir.strip_prefix(top).ok()?)));
@@ -64,44 +66,54 @@ pub(super) fn make(root: &Path, journal: &Path, missing: &BTreeSet<&Path>) -> st
     made
 }
 
-/// Makes the folder in the stage that `folder` will arrive in or with: the highest one the stick does not have. What is
-/// made in it afterwards is in its place already.
-fn stage_one(root: &Path, stage: &Path, folder: &Path) -> std::io::Result<Option<PathBuf>> {
-    let Some(new) = folder.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).last() else { return Ok(None) };
-    let (above, to) = (root.join(new.parent().unwrap_or(Path::new(""))), stage.join(new));
-    if to.is_dir() { return Ok(None); }
-    if let Some(folder) = to.parent() { std::fs::create_dir_all(folder)?; }
-    let here = free_name(&above, HERE)?;
-    std::fs::create_dir(&here)?;
-    // Whole before it moves. Else a pull could leave both its names as scraps, which nothing tells for one place.
-    if let Err(error) = left(Some(&here)).and_then(|()| rename(&here, &to)) {
-        take_off(&here);
-        return Err(error);
+/// Has the `folders` in `stage`, with all above them and `stage` itself, on the drive.
+fn lead<'a>(root: &Path, stage: &Path, folders: impl IntoIterator<Item = &'a Path>) -> std::io::Result<()> {
+    let mut all: BTreeSet<PathBuf> = [root, stage].map(Path::to_owned).into();
+    for folder in folders {
+        let folder = stage.join(folder);
+        std::fs::create_dir_all(&folder)?;
+        all.extend(folder.ancestors().take_while(|above| *above != stage).map(Path::to_owned));
     }
-    Ok(Some(above))
+    all.iter().try_for_each(|folder| left(Some(folder)))
+}
+
+/// Makes the folders in `stage` that `folders` will arrive in or with: of each the highest one the stick does not have.
+/// What is made in that afterwards is in its place already.
+///
+/// One after another, so that in each folder of the library only one name is ever waiting. Many at once could make its
+/// list longer, and a pull can keep the end of a list without its middle: a name past the gap is back once that fills.
+fn stage(root: &Path, stage: &Path, folders: impl IntoIterator<Item = PathBuf>) -> std::io::Result<()> {
+    let new = |folder: PathBuf| folder.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !root.join(dir).is_dir()).last().map(Path::to_owned);
+    let new: BTreeSet<PathBuf> = folders.into_iter().filter_map(new).filter(|new| !stage.join(new).is_dir()).collect();
+    if new.is_empty() { return Ok(()); }
+    let above: BTreeSet<&Path> = new.iter().filter_map(|new| new.parent()).collect();
+    lead(root, stage, above.iter().copied())?;
+    for new in &new {
+        let here = free_name(&root.join(new.parent().unwrap_or(Path::new(""))), HERE)?;
+        std::fs::create_dir(&here)?;
+        // Whole before it moves. Else a pull could leave both its names as scraps, which nothing tells for one place.
+        if let Err(error) = left(Some(&here)).and_then(|()| rename(&here, &stage.join(new))) {
+            take_off(&here);
+            return Err(error);
+        }
+    }
+    // Their names in the library are gone before anything else is staged.
+    above.iter().try_for_each(|above| left(Some(&root.join(above))))
 }
 
 impl Publication {
     /// Makes the new folders among `folders` in the stage, for files that are staged in them next. Only on FAT, and only
     /// the highest new one of each. The rest is made with the files.
-    ///
-    /// One after another, so that in each folder of the library only one name is ever waiting. Many at once could make its
-    /// list longer, and a pull can keep the end of a list without its middle: a name past the gap is back once that fills.
     pub fn stage_folders(&self, folders: impl IntoIterator<Item = PathBuf>) -> std::io::Result<()> {
         let root = self.stage().parent().unwrap_or(Path::new("."));
-        if !needed(root) { return Ok(()); }
-        let mut changed = BTreeSet::new();
-        for folder in folders.into_iter().collect::<BTreeSet<_>>() { changed.extend(stage_one(root, self.stage(), &folder)?); }
-        // Their names in the library are gone before anything else is staged.
-        for above in changed { left(Some(&above))?; }
-        Ok(())
+        if needed(root) { stage(root, self.stage(), folders) } else { Ok(()) }
     }
 }
 
-/// [`Publication::stage_folders`] for one `folder` in `stage`, with those above and below it.
-pub fn stage_folder(stage: &Path, folder: &Path) -> std::io::Result<()> {
-    if let (Some(root), Ok(path)) = (stage.parent(), folder.strip_prefix(stage)) {
-        if !folder.is_dir() && needed(root) { if let Some(above) = stage_one(root, stage, path)? { left(Some(&above))?; } }
+/// [`Publication::stage_folders`] for one `folder` in the stage `at`, with those above and below it.
+pub fn stage_folder(at: &Path, folder: &Path) -> std::io::Result<()> {
+    if let (Some(root), Ok(path)) = (at.parent(), folder.strip_prefix(at)) {
+        if !folder.is_dir() && needed(root) { stage(root, at, [path.to_owned()])?; }
     }
     std::fs::create_dir_all(folder)
 }
