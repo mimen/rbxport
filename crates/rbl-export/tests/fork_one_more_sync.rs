@@ -213,6 +213,17 @@ fn songs_kept_for_a_library_rekordbox_changed_are_found_in_another_time_zone() {
     kept_for_a_changed_library(false, &an_hour_off, &|_| {});
 }
 
+/// What a player adds to a library stays, though its clock was never set.
+#[test]
+fn songs_kept_for_a_library_a_player_without_a_clock_changed_never_stand_in_the_way_of_a_later_sync() {
+    let start = std::time::SystemTime::now();
+    kept_for_a_changed_library(false, &|stick| for library in LIBRARIES.map(|library| stick.join(library)) {
+        // Only what `rekordbox_writes` wrote has a time after this.
+        if library.metadata().unwrap().modified().unwrap() < start + std::time::Duration::from_secs(29) { continue; }
+        std::fs::File::options().write(true).open(library).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    }, &|_| {});
+}
+
 /// A file under the song's new name with another length is not our copy, whatever its time says. The sync leaves it as it
 /// is and goes on, also where a library lists it.
 #[test]
@@ -238,9 +249,134 @@ fn a_song_rekordbox_tagged_under_its_new_name_is_not_taken_for_ours() {
             assert!(report.verified && report.failed.is_empty(), "{said}, sync {turn}: {report:?}");
             plays(&stick, &case.after);
             assert!(tree(&stick).into_values().any(|bytes| bytes == theirs), "{said}, sync {turn}: the tagged file is gone");
+            assert!(turn == 1 || (report.reused, report.bytes_copied) == (case.after.len(), 0), "{said}: the second sync writes songs again: {report:?}");
         }
     }
     assert!(seen > 1, "{seen} pulls left the song under its new name");
+}
+
+/// Another program gives the file of Song 1 another name, on the stick and in both libraries, and does `more` to them.
+fn named_otherwise(stick: &Path, more: &str) -> PathBuf {
+    let [one, other] = LIBRARIES.map(|library| stick.join(library));
+    let mut bytes = std::fs::read(&other).unwrap();
+    let old = legacy(&bytes).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap().path;
+    let new = format!("{}Q.wav", old.strip_suffix(".wav").unwrap().split_at(old.len() - 5).0);
+    assert_eq!((new.len(), new != old, stick.join(&new[1..]).exists()), (old.len(), true, false));
+    std::fs::rename(stick.join(&old[1..]), stick.join(&new[1..])).unwrap();
+    let places: Vec<usize> = (0..bytes.len() - old.len()).filter(|at| bytes[*at..].starts_with(old.as_bytes())).collect();
+    assert!(!places.is_empty());
+    for at in places { bytes[at..at + new.len()].copy_from_slice(new.as_bytes()); }
+    std::fs::write(&other, bytes).unwrap();
+    let file = stick.with_extension("db");
+    std::fs::copy(&one, &file).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.execute_batch(&format!("update content set path = '{new}' where title = 'Song 1'; {more}; pragma wal_checkpoint(truncate);")).unwrap();
+    drop(db);
+    std::fs::write(&one, std::fs::read(&file).unwrap()).unwrap();
+    stick.join(&new[1..])
+}
+
+const CUE: &str = "insert into cue(content_id, kind, inUsec, outUsec) select content_id, 2, 700123, -1 from content where title = 'Song 1'";
+
+/// A player stores a hot cue in the analysis files of Song 1.
+fn cue_on_a_player(stick: &Path) {
+    let row = legacy(&std::fs::read(stick.join(LIBRARIES[1])).unwrap()).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap();
+    for ext in ["DAT", "EXT"] {
+        let file = stick.join(row.analysis.trim_start_matches('/')).with_extension(ext);
+        let mut analysis = rbl_anlz::Anlz::read(&file).unwrap();
+        analysis.sections.retain(|section| !section.is_cue_list());
+        analysis.sections.extend(rbl_anlz::cues::sections(&[cue()], ext == "EXT"));
+        std::fs::write(&file, analysis.to_bytes()).unwrap();
+    }
+}
+
+/// Whether Song 1 has that cue, in its analysis files or in the library.
+fn cue_is_there(stick: &Path, analysis: bool) -> bool {
+    if analysis {
+        let row = legacy(&std::fs::read(stick.join(LIBRARIES[1])).unwrap()).unwrap().into_iter().find(|row| row.title == "Song 1").unwrap();
+        let file = rbl_anlz::Anlz::read(&stick.join(row.analysis.trim_start_matches('/')).with_extension("DAT")).unwrap();
+        return file.legacy_cue_entries().iter().any(|cue| (cue.hot_cue, cue.time_ms) == (2, 700));
+    }
+    let file = stick.with_extension("look.db");
+    std::fs::copy(stick.join(LIBRARIES[0]), &file).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.query_row("select count(*) from cue join content using (content_id) where title = 'Song 1' and kind = 2 and inUsec / 1000 = 700", [], |row| row.get::<_, i64>(0)).unwrap() == 1
+}
+
+fn cue() -> rbl_anlz::cues::ExportCue {
+    rbl_anlz::cues::ExportCue { kind: 2, time_ms: 700, ..Default::default() }
+}
+
+/// The names of files don't count as changed on the stick, pull or not. The song is written once more, and the file with
+/// the other name stays.
+#[test]
+fn a_song_under_another_name_is_written_once_and_the_other_file_stays() {
+    let case = Case::new();
+    let stick = case.at("twin");
+    let other = named_otherwise(&stick, "");
+    let theirs = std::fs::read(&other).unwrap();
+    for turn in 1..=4 {
+        // The third sync has something else to do.
+        let tracks = if turn == 3 { &case.after[..2] } else { &case.after[..] };
+        let report = sync(&stick, tracks, &mut |_| {}).unwrap_or_else(|error| panic!("sync {turn}: {error}"));
+        assert!(report.verified && report.failed.is_empty(), "sync {turn}: {report:?}");
+        plays(&stick, tracks);
+        assert!(std::fs::read(&other).is_ok_and(|bytes| bytes == theirs), "sync {turn}: the other file");
+        assert_eq!(report.bytes_copied > 0, turn == 1 || turn == 4, "sync {turn}: {report:?}");
+        assert!(turn == 1 || report.reused >= 2, "sync {turn}: {report:?}");
+    }
+}
+
+/// What a person changed besides stops the sync, as it did.
+#[test]
+fn a_song_under_another_name_and_changed_on_the_stick_still_stops_the_sync() {
+    let case = Case::new();
+    let changed = [
+        ("title", "update content set title = 'Song 1 (VIP)' where title = 'Song 1'"),
+        ("rating", "update content set rating = 3 where title = 'Song 1'"),
+        ("comment", "update content set djComment = 'peak time' where title = 'Song 1'"),
+        ("cue in the library", CUE),
+        ("cue in the analysis", ""),
+    ];
+    for (what, sql) in changed {
+        let stick = case.at(what);
+        copy_tree(&case.at("twin"), &stick);
+        named_otherwise(&stick, sql);
+        if sql.is_empty() { cue_on_a_player(&stick); }
+        let mut tracks = case.after.clone();
+        if sql == CUE {
+            // A sync that isn't told which cues a song has leaves the library's rows as they are.
+            let other = case.at("untold");
+            copy_tree(&stick, &other);
+            assert!(sync(&other, &tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{what}, untold: {error}")).verified);
+            assert!(cue_is_there(&other, false), "{what}: a sync that knew nothing of it took it away");
+            // This one is told that there are none.
+            tracks[0].cues = Some(Vec::new());
+        }
+        let before = tree(&stick);
+        let error = sync(&stick, &tracks, &mut |_| {}).map(|_| format!("it went through; the cue is there: {}", cue_is_there(&stick, sql.is_empty()))).expect_err(what).to_string();
+        assert!(error.contains("changed on the USB. Import its changes"), "{what}: {error}");
+        assert!(tree(&stick) == before, "{what}: nothing was written");
+        if what.starts_with("cue") {
+            // Importing takes the cue over, and then it is only the name.
+            tracks[0].cues = Some(vec![cue()]);
+            assert!(sync(&stick, &tracks, &mut |_| {}).unwrap_or_else(|error| panic!("{what}, imported: {error}")).verified);
+            assert!(cue_is_there(&stick, true) && cue_is_there(&stick, false), "{what}: imported, and gone");
+            plays(&stick, &tracks);
+        }
+    }
+}
+
+/// A sync copies the old libraries before anything changes, and [`pull_back`] takes the copies of those that wait back.
+fn libraries_kept(stick: &Path) {
+    let journal = stick.join(JOURNAL);
+    for change in changes(stick).iter().filter(|change| change.present && change.path.starts_with("PIONEER/rekordbox/") && journal.join(&change.path).exists()) {
+        let (target, kept) = (stick.join(&change.path), journal.join(".previous").join(&change.path));
+        if !target.exists() || kept.exists() { continue; }
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::copy(&target, &kept).unwrap();
+        std::fs::File::options().write(true).open(&kept).unwrap().set_modified(target.metadata().unwrap().modified().unwrap()).unwrap();
+    }
 }
 
 /// `pulled` happens to the stick before recovery, `back` after it.
@@ -257,9 +393,12 @@ fn kept_for_a_changed_library(converted: bool, pulled: &dyn Fn(&Path), back: &dy
             let stick = case.at(&said);
             copy_tree(&case.at("done"), &stick);
             pull_back(&stick, at, false);
+            libraries_kept(&stick);
             for library in libraries { rekordbox_writes(&stick, library); }
             pulled(&stick);
+            let theirs: Vec<_> = libraries.iter().map(|library| std::fs::read(stick.join(library)).unwrap()).collect();
             rbl_export::before_sync(&stick, None).unwrap_or_else(|error| panic!("{said}, recovery: {error}"));
+            for (library, theirs) in libraries.iter().zip(&theirs) { assert!(std::fs::read(stick.join(library)).unwrap() == *theirs, "{said}: {library} is gone"); }
             back(&stick);
             // Then the old set again, whose names what stayed may have taken, and the new one once more.
             for (tracks, set) in [(&case.after, "new"), (&case.before, "old"), (&case.after, "new")] {
@@ -311,4 +450,144 @@ fn an_old_log_never_comes_back_beside_a_database_rekordbox_changed() {
     assert_eq!(logs.map(|log| stick.join(log).exists()), [false, false]);
     assert!(sync(&stick, &case.after, &mut |_| {}).unwrap().verified);
     plays(&stick, &case.after);
+}
+
+/// A sync that replaced both libraries and the analysis files of Song 2, which gets two cues. The libraries have pages to
+/// lose, for the comments are long.
+struct Replaced {
+    /// The stick before that sync, and after it, when nothing is verified yet.
+    was: PathBuf,
+    done: PathBuf,
+    tracks: Vec<SourceTrack>,
+}
+
+impl Replaced {
+    fn new(case: &Case) -> Self {
+        let (stick, was, done, tracks) = (case.at("replaced"), case.at("before it was replaced"), case.at("replaced, not verified"), Self::set(case, "b", 2));
+        copy_tree(&case.at("twin"), &stick);
+        sync(&stick, &Self::set(case, "a", 0), &mut |_| {}).unwrap();
+        copy_tree(&stick, &was);
+        sync(&stick, &tracks, &mut |stage| if stage == "finalizing" { copy_tree(&stick, &done) }).unwrap();
+        Self { was, done, tracks }
+    }
+
+    fn set(case: &Case, comment: &str, cues: u8) -> Vec<SourceTrack> {
+        let mut tracks = case.after.clone();
+        for track in &mut tracks { track.comment = comment.repeat(1500); }
+        tracks[1].cues = Some((1..=cues).map(|kind| rbl_anlz::cues::ExportCue { kind, time_ms: 100 * u32::from(kind), ..Default::default() }).collect());
+        tracks
+    }
+
+    /// The analysis file of Song 2 with this name.
+    fn cues(&self, name: &str) -> String {
+        changes(&self.done).into_iter().map(|change| change.path).find(|path| path.ends_with(name)).unwrap()
+    }
+}
+
+/// A repair of the stick can cut a file down, or leave it blank at the end. That is no change another program made, so
+/// a sync that was pulled ends with the whole file, of the old set or the new one.
+#[test]
+fn a_library_or_cues_that_a_repair_cut_never_stay() {
+    let case = Case::new();
+    let replaced = Replaced::new(&case);
+    let (done, steps) = (&replaced.done, changes(&replaced.done));
+    let cues = ["ANLZ0000.DAT", "ANLZ0000.EXT"].map(|name| replaced.cues(name));
+    let files = [LIBRARIES[0], LIBRARIES[1], cues[0].as_str(), cues[1].as_str()];
+    let read = |stick: &Path| files.map(|file| std::fs::read(stick.join(file)).unwrap_or_default());
+    let sets = [read(&replaced.was), read(done)];
+    for (file, (old, new)) in files.iter().zip(sets[0].iter().zip(&sets[1])) { assert!(old != new && !old.is_empty(), "{file} is replaced"); }
+    assert!(sets.iter().flatten().all(|bytes| bytes[bytes.len().saturating_sub(512)..].iter().any(|byte| *byte != 0)), "no file of ours is blank at the end");
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let mut wrong = Vec::new();
+    for (at, marked, file) in [first, steps.len()].into_iter().flat_map(|at| [false, true].into_iter().flat_map(move |marked| files.map(|file| (at, marked, file)))) {
+        for how in ["to nothing", "to one cluster", "to half", "blank at the end"] {
+            let said = format!("pulled after change {at} of {}, marked {marked}, {file} {how}", steps.len());
+            let stick = case.at("cut");
+            if stick.exists() { std::fs::remove_dir_all(&stick).unwrap(); }
+            copy_tree(done, &stick);
+            pull_back(&stick, at, false);
+            libraries_kept(&stick);
+            if marked { std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap(); }
+            let place = stick.join(file);
+            let (mut bytes, time) = (std::fs::read(&place).unwrap(), place.metadata().unwrap().modified().unwrap());
+            let length = bytes.len();
+            match how {
+                "to nothing" => bytes.clear(),
+                "to one cluster" => bytes.truncate(4096),
+                "to half" => bytes.truncate(length / 2),
+                // An EXT ends in a waveform, and a song that ends in silence has a blank one: only more than that is seen.
+                _ => bytes[if file.ends_with(".EXT") { length.min(1024) / 2 } else { length - length / 4 }..].fill(0),
+            }
+            if bytes == std::fs::read(&place).unwrap() { continue; }
+            std::fs::write(&place, bytes).unwrap();
+            std::fs::File::options().write(true).open(&place).unwrap().set_modified(time).unwrap();
+            // An error may ask for one more sync, and that one has to go through.
+            let mut errors = Vec::new();
+            for _ in 0..2 { match rbl_export::before_sync(&stick, None) { Ok(()) => break, Err(error) => errors.push(error.to_string()) } }
+            let now = read(&stick);
+            if errors.len() > 1 { wrong.push(format!("{said}: {errors:?}")); continue; }
+            if !errors.is_empty() { eprintln!("{said}, refused once: {errors:?}"); }
+            if !sets.contains(&now) { wrong.push(format!("{said}: {:?} {errors:?}", files.iter().zip(&now).enumerate().map(|(at, (file, bytes))| format!("{file} {}", if *bytes == sets[0][at] { "old" } else if *bytes == sets[1][at] { "new" } else { "IS NEITHER" })).collect::<Vec<_>>())); continue; }
+            match sync(&stick, &replaced.tracks, &mut |_| {}) {
+                Ok(report) if report.verified && media(&stick) == media(done) => {}
+                other => wrong.push(format!("{said}, the next sync: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `bytes` of an export.pdb without the rows of one table: well-formed, and a page or more shorter.
+fn with_a_table_empty(bytes: &[u8]) -> Vec<u8> {
+    (0..20).filter_map(|table| rbl_pdb::build::replace_table(bytes, table, &[])).min_by_key(Vec::len).unwrap()
+}
+
+/// `bytes` of an exportLibrary.db without its playlists and comments, packed.
+fn without_playlists(bytes: &[u8]) -> Vec<u8> {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("library.db");
+    std::fs::write(&file, bytes).unwrap();
+    let db = rbl_onelibrary::playlists::open_read_write(&file).unwrap();
+    db.execute_batch("delete from playlist_content; delete from playlist; update content set djComment = ''; vacuum;").unwrap();
+    drop(db);
+    std::fs::read(&file).unwrap()
+}
+
+/// Another program can make a library or a cue file shorter, or leave a page of it blank. That is a change made on the
+/// stick, whatever its clock says, and never passes for a file that was cut.
+#[test]
+fn a_library_or_cues_that_another_program_made_shorter_stay() {
+    let case = Case::new();
+    let (replaced, fewer) = (Replaced::new(&case), case.at("one cue less"));
+    let (done, steps, cues) = (&replaced.done, changes(&replaced.done), replaced.cues("ANLZ0000.DAT"));
+    copy_tree(&replaced.was, &fewer);
+    sync(&fewer, &Replaced::set(&case, "b", 1), &mut |_| {}).unwrap();
+    let first = steps.iter().position(|change| change.path.ends_with("exportLibrary.db")).unwrap();
+    let mut wrong = Vec::new();
+    for (at, marked, clock) in [first, steps.len()].into_iter().flat_map(|at| [false, true].into_iter().flat_map(move |marked| ["right", "wrong"].map(|clock| (at, marked, clock)))) {
+        for (what, file) in [("a shorter library", LIBRARIES[0]), ("a shorter export.pdb", LIBRARIES[1]), ("an export.pdb with a blank page", LIBRARIES[1]), ("a cue less", cues.as_str())] {
+            let said = format!("pulled after change {at} of {}, marked {marked}, {what}, a {clock} clock", steps.len());
+            let stick = case.at("shorter");
+            if stick.exists() { std::fs::remove_dir_all(&stick).unwrap(); }
+            copy_tree(done, &stick);
+            pull_back(&stick, at, false);
+            libraries_kept(&stick);
+            if marked { std::fs::write(stick.join(JOURNAL).join(".rollback"), b"1").unwrap(); }
+            let place = stick.join(file);
+            let ours = std::fs::read(&place).unwrap();
+            let theirs = match what {
+                "a shorter library" => without_playlists(&ours),
+                "a shorter export.pdb" => with_a_table_empty(&ours),
+                "an export.pdb with a blank page" => { let mut bytes = with_a_table_empty(&ours); bytes.resize(ours.len(), 0); bytes }
+                _ => std::fs::read(fewer.join(file)).unwrap(),
+            };
+            assert_eq!(theirs.len() < ours.len(), !what.contains("blank"), "{said}: {} and {} bytes", theirs.len(), ours.len());
+            std::fs::write(&place, &theirs).unwrap();
+            let time = if clock == "right" { std::time::SystemTime::now() + std::time::Duration::from_secs(60) } else { std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000) };
+            std::fs::File::options().write(true).open(&place).unwrap().set_modified(time).unwrap();
+            let result = rbl_export::before_sync(&stick, None).map_err(|error| error.to_string());
+            if std::fs::read(&place).ok().as_ref() != Some(&theirs) { wrong.push(format!("{said}: it is gone, {result:?}")); }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
