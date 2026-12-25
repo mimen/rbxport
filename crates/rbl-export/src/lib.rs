@@ -21,7 +21,7 @@ pub mod flac_seek;
 mod fork_away; // fork: upstream fix
 mod fork_inside; // fork: fast-write
 mod fork_order; // fork: pulled sticks
-mod fork_record; // fork: fast-write
+mod fork_record; // fork: fast-write, upstream fix
 mod fork_recover; // fork: pulled sticks
 mod fork_same; // fork: fast-write
 pub use fork_recover::before_sync; // fork: pulled sticks
@@ -1332,7 +1332,7 @@ fn add_sources_to_device_playlist(
         ));
     }
     let before = snapshot::Snapshot::read(root)?;
-    let manifest = Manifest::load(root);
+    let manifest = Manifest::load_to_write(root)?; // fork: upstream fix
     let record = sync_record::read(root);
     if manifest.as_ref().is_some_and(|manifest| manifest.db_id != 0)
         && record.as_ref().is_some_and(|record| record.db_id != 0 && Some(record.db_id) != manifest.as_ref().map(|manifest| manifest.db_id)) {
@@ -1757,7 +1757,7 @@ fn export_cancellable_inner(
     };
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
-    let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
+    let mut previous = Manifest::load_to_write(destination)?.filter(|m| !m.superseded_by(destination, db_id)); // fork: upstream fix
     let managed_owner = sync.is_some_and(|source| db_id != 0 && source.db_id == db_id);
     let history_epoch = previous.as_ref()
         .and_then(|manifest| manifest.history_epoch(db_id)).map(str::to_owned);
@@ -3378,7 +3378,7 @@ pub fn create_library_with_root(
         // Convert by reading and retaining the existing content. Never publish
         // an empty sibling over a populated library.
         let existing = snapshot::Snapshot::read(destination)?;
-        let (tracks, playlists) = reconcile::all(destination, &existing, Manifest::load(destination).as_ref())?;
+        let (tracks, playlists) = reconcile::all(destination, &existing, Manifest::load_to_write(destination)?.as_ref())?; // fork: upstream fix
         drop(publication);
         export_with_options(destination, &tracks, &playlists, my_tags, &ExportOptions { defaults, sync, request_source: RequestSource::DeviceContents, ..Default::default() }, &mut |_| {})?;
         return Ok(true);
