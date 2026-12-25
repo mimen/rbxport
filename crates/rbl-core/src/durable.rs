@@ -2,7 +2,7 @@
 //! rename and the containing directory flushed afterwards on Unix.
 use crate::fork_fast; // fork: fast-write
 use crate::fork_keep; // fork: pulled sticks
-pub use crate::fork_keep::{back_without, cut_is_told_by, recovery_pending, BackWithout}; // fork: pulled sticks
+pub use crate::fork_keep::{back_without, cut_is_told_by, is_unnamed_folder, recovery_pending, stage_folder, BackWithout}; // fork: pulled sticks
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -801,6 +801,7 @@ impl Publication {
         if required > available {
             return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "Not enough temporary space to preserve overlapping audio relocations; publication was not started"));
         }
+        self.stage_folders(overlapping.iter().filter_map(|(to, ..)| to.parent()).map(Path::to_owned))?; // fork: pulled sticks
         let mut bytes = 0;
         for (to, from, size) in &overlapping {
             let target = self.stage.path().join(to);

@@ -169,6 +169,21 @@ impl Image {
         }
     }
 
+    /// The folders below the one at `place` that say they are in another than they are. Only on FAT they say it.
+    fn astray(&self, place: u32, above: &str) -> Vec<String> {
+        let (size, first, _, root) = self.layout();
+        self.list(place).0.into_iter().filter(|entry| entry.folder).flat_map(|entry| {
+            let name = format!("{above}{}", entry.name);
+            let up: [u8; 32] = self.read(first + u64::from(entry.place - 2) * size + 32);
+            let half = |at: usize| u32::from(u16::from_le_bytes([up[at], up[at + 1]]));
+            let says = half(20) << 16 | half(26);
+            let wrong = &up[..11] != b"..         " || says != if place == root { 0 } else { place };
+            let mut found = self.astray(entry.place, &format!("{name}/"));
+            if wrong { found.push(format!("{name} is in {place} and says {says}")); }
+            found
+        }).collect()
+    }
+
     /// The names below the folder at `place` whose place counts as free.
     fn dead(&self, place: u32, above: &str) -> Vec<String> {
         let (size, first, table, root) = self.layout();
@@ -251,4 +266,34 @@ fn a_new_folder_and_a_new_song_under_two_names_harm_nothing_on_a_real_stick() {
             assert!(big.len() > 30 << 20 && big.iter().all(|byte| *byte == 7), "{how}: the big song has {} bytes after the next repair", big.len());
         }
     }
+}
+
+/// Two artists that FAT takes for one can both be new in one sync, and nothing brings them into one spelling before.
+#[test]
+fn new_folders_in_two_spellings_are_one_on_a_real_stick() {
+    let image = Image::new(true);
+    let folders = ["Contents/ABBA/ONE", "Contents/Abba/TWO", "Contents/Bj\u{f6}rk/ONE", "Contents/Bjo\u{308}rk/TWO", "Contents/THIRD/ONE"];
+    let songs = folders.map(|folder| format!("{folder}/SONG.MP3"));
+    {
+        let stick = image.mount();
+        for name in ["WAITS", "THERE"] { std::fs::create_dir(stick.0.join(name)).unwrap(); }
+        eprintln!("an empty folder that is renamed to another's name: {:?}", std::fs::rename(stick.0.join("WAITS"), stick.0.join("There")));
+        // Pulled between two such folders: one is in the stage, and the next still waits.
+        for left in [".rbxport-staging-old/Contents/ABBA", "Contents/.rbxport-new-7"] { std::fs::create_dir_all(stick.0.join(left)).unwrap(); }
+        let publication = Publication::new(&stick.0, JOURNAL).unwrap();
+        let left: Vec<_> = std::fs::read_dir(stick.0.join("Contents")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!((left, stick.0.join(".rbxport-staging-old").exists()), (Vec::<std::ffi::OsString>::new(), false));
+        publication.make_folders(&[Path::new("Contents")]).unwrap();
+        publication.stage_folders(folders.map(PathBuf::from)).unwrap();
+        for song in &songs {
+            super::stage_folder(publication.stage(), publication.stage().join(song).parent().unwrap()).unwrap();
+            std::fs::write(publication.stage().join(song), super::image::song(song)).unwrap();
+        }
+        publication.commit(&songs.each_ref().map(PathBuf::from)).unwrap();
+        for song in &songs { assert!(std::fs::read(stick.0.join(song)).unwrap() == super::image::song(song), "{song}"); }
+        let mut names: Vec<_> = std::fs::read_dir(stick.0.join("Contents")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| !name.starts_with("._")).collect();
+        names.sort();
+        assert_eq!(names.len(), 3, "{names:?}");
+    }
+    assert_eq!(image.astray(image.layout().3, ""), Vec::<String>::new());
 }
