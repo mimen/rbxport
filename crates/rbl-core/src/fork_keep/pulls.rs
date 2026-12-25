@@ -1157,3 +1157,29 @@ fn every_pull_leaves_a_stick_that_recovers_and_syncs_again() {
     std::fs::write(env("PULLS_REPORT").unwrap_or("/dev/stderr".into()), &report).unwrap();
     assert!(!failed, "{report}");
 }
+
+/// Try only: what a second pull and a repair leave of a folder that is let go with another program's song in it.
+#[test]
+fn try_a_folder_with_a_guest_and_two_pulls() {
+    for plan in plans().into_iter().filter(|plan| !plan.edit && plan.name != "a sync without room") {
+        let synced = Mutex::new(HashSet::new());
+        let mut ends = BTreeMap::<(String, String), (usize, String)>::new();
+        for pull in pulled(&plan).iter().filter(|pull| pull.trail.ends_with(", then songs added") && pull.state.values().any(|thing| matches!(thing, Thing::SameFolder(_)))) {
+            let first = follow(pull, &plan, false, true, &synced);
+            let step = pull.trail.split_once(' ').unwrap().1.to_owned();
+            let entry = |end: &str| (step.clone(), end.to_owned());
+            ends.entry(entry("first")).or_insert((0, format!("{:?} said {:?}", first.wrong, first.said))).0 += 1;
+            if let Some((state, at)) = first.next.last() {
+                let names: Vec<String> = state.iter().filter_map(|(path, thing)| match thing { Thing::SameFolder(real) => Some(format!("{} = {}", path.display(), real.display())), _ => None }).collect();
+                ends.entry(entry("last state")).or_insert((0, format!("{at}: {names:?}, library {:?}", bytes_at(state, Path::new(LIBRARIES[0])).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())))).0 += 1;
+            }
+            for (state, at) in first.next {
+                for (state, how) in mounted(&state).into_iter().chain([(state, "")]) {
+                    let found = follow(&Pull::again(state, at.clone(), &at, &first.said), &plan, false, false, &synced);
+                    for why in found.wrong { ends.entry(entry(&format!("WRONG{how}: {why}"))).or_insert((0, at.clone())).0 += 1; }
+                }
+            }
+        }
+        for ((step, end), (count, at)) in ends { eprintln!("GUEST {}: {step}: {count} x {end} [{at}]", plan.name); }
+    }
+}
