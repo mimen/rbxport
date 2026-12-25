@@ -743,3 +743,40 @@ fn what_is_left_of_every_stick_is_written_for_the_newer_version() {
         for (kind, (count, trail)) in told { eprintln!("WAYBACK {} | {count:4} x {kind} | first at {trail}", plan.name); }
     }
 }
+
+/// Try only: a newer version's journal has a list, `.at-home`. This one does with each stick what it does without it.
+#[test]
+fn try_the_list_of_a_newer_version_changes_nothing() {
+    let mut differ = 0;
+    for plan in plans() {
+        let pulls: Vec<Pull> = serde_json::from_slice(&std::fs::read(format!("/tmp/w-exporter-list-{}.json", plan.name.replace(' ', "-"))).unwrap()).unwrap();
+        let list = Path::new(JOURNAL).join(".at-home");
+        let end = |state: State, trail: &str| {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let mut stick = Stick::lay_out(&root, &state);
+            (stick.room, stick.watch, stick.intent) = (room(&plan, &state), false, LATE + 1000);
+            let (_, stick) = on(stick, || { for _ in 0..4 { if recover(&root, &plan, false, &mut false).is_ok() { break; } } });
+            let mut left = stick.state();
+            left.retain(|path, _| !path.ends_with(".at-home"));
+            let found = follow(&Pull { state, trail: trail.to_owned() }, &plan, false, false, &Mutex::new(HashSet::new()));
+            (found.wrong, found.tries, left)
+        };
+        let (mut told, mut tried) = (BTreeMap::<String, (usize, String)>::new(), 0);
+        for pull in pulls.iter().filter(|pull| pull.state.contains_key(&list)) {
+            tried += 1;
+            let mut bare = pull.state.clone();
+            bare.remove(&list);
+            let (with, without) = (end(pull.state.clone(), &pull.trail), end(bare, &pull.trail));
+            if with != without { differ += 1; }
+            let end = format!("{}, {} syncs, {:?}", if with == without { "the same" } else { "DIFFERENT" }, with.1, with.0);
+            told.entry(end).or_insert_with(|| (0, pull.trail.clone())).0 += 1;
+        }
+        eprintln!("LIST {}: {tried} sticks with the list", plan.name);
+        for (end, (count, first)) in told { eprintln!("LIST {}: {count} x {end} | first at {first}", plan.name); }
+        let mut own = pulled(&plan);
+        own.retain(|pull| !pull.trail.contains(", then ") && !pull.trail.contains("times moved"));
+        std::fs::write(format!("/tmp/w-exporter-old-{}.json", plan.name.replace(' ', "-")), serde_json::to_vec(&own).unwrap()).unwrap();
+    }
+    assert_eq!(differ, 0);
+}
