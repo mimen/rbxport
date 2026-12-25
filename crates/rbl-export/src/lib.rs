@@ -1517,7 +1517,7 @@ pub fn export_cancellable(
     progress: &mut dyn FnMut(&ExportProgress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExportReport> {
-    export_cancellable_inner(destination, tracks, playlists, my_tags, options, progress, cancelled)
+    fork_away::again(|| export_cancellable_inner(destination, tracks, playlists, my_tags, options, progress, cancelled)) // fork: upstream fix
         .map_err(|error| if cancelled() { ExportError::Cancelled } else { error })
 }
 
@@ -1787,6 +1787,9 @@ fn export_cancellable_inner(
                         if let Some(cache) = cache { let _ = cache.invalidate(&track.source_path); }
                         if let Some(generation) = &mut manifest.generation { generation.inputs.insert(track.source_path.to_string_lossy().into_owned(), None); }
                     }
+                // fork: upstream fix. A chosen song that the stick goes without, whatever the record says of its file.
+                } else if let Some(generation) = &mut manifest.generation {
+                    generation.inputs.insert(track.source_path.to_string_lossy().into_owned(), None);
                 }
             }
         }
@@ -1810,7 +1813,7 @@ fn export_cancellable_inner(
     let request_tracks = repaired_request.as_deref().unwrap_or(tracks);
     let request = incremental::request_for_sources(request_tracks, playlists, my_tags, options, &source_revisions)?;
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
-        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs_match(&fork_away::deliverable(&source_revisions, tracks, &g.warnings)) // fork: upstream fix
+        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs_match(&fork_away::deliverable(&source_revisions, tracks, g)) // fork: upstream fix
             && !g.needs_source_analysis_recovery())
             && preview_repairs.is_empty()
             && settings_files.is_empty() && !requested_audio_migration(destination, tracks, previous.as_ref())
@@ -2116,6 +2119,7 @@ fn export_cancellable_inner(
         }, false)?;
     publication.check_root()?;
     if cancelled() { return Err(ExportError::Cancelled); }
+    fork_away::none_dropped_out(tracks, &audio_plan)?; // fork: upstream fix
     // Copies accepted outside a trusted generation keep their observed stamp
     // bound across upfront preparation, including a relocation's original.
     let mut inspected_copies = Vec::new();
@@ -2575,7 +2579,7 @@ fn export_cancellable_inner(
                 artwork_recipes.insert(art_key, stamp);
                 id
             }
-            None => 0,
+            None => { fork_away::no_cover(&mut report, track, &source_revisions); 0 } // fork: upstream fix
         };
 
         // An adopted file is not read: on a stick of music that would be
@@ -2956,7 +2960,7 @@ fn export_cancellable_inner(
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
             kept_existing: report.kept_existing, warnings: report.warnings.clone(),
             source_analysis_recovery: true,
-            request, inputs: fork_away::delivered(&source_revisions, requested_tracks, &report.warnings, previous.as_ref()), outputs: BTreeMap::new(), databases: BTreeMap::new(),
+            request, inputs: fork_away::delivered(&source_revisions, requested_tracks, &report, &recorded, previous.as_ref()), outputs: BTreeMap::new(), databases: BTreeMap::new(),
             analysis_recipes, analysis_cues: analysis_cue_receipts, artwork_recipes, transform_version: incremental::TRANSFORM_VERSION,
         }),
         db_id,
