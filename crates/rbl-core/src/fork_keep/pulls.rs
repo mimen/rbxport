@@ -260,9 +260,8 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     let mut paths = Vec::new();
     let staged: Vec<_> = new.iter().filter(|(path, bytes)| !moved.contains(*path) && (whole && **path == Path::new(COVER) || there.get(*path) != Some(bytes))).collect();
     // The exporter knows all but some folders of covers before it stages the first song.
-    publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| path.parent().unwrap().to_owned()))?;
     for (path, bytes) in staged {
-        publication.stage_folder(publication.stage().join(path).parent().unwrap())?;
+        std::fs::create_dir_all(publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());
