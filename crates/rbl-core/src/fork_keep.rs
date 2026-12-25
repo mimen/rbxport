@@ -663,9 +663,33 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
     let paths: Vec<&Path> = paths.collect();
     drop_emptied(root, journal, paths.iter().copied(), moves)?;
     finish_partings(root, journal)?;
+    part_kept(root, journal)?;
     for path in paths.iter().filter(|path| is_catalog_or_record(path) && !is_manifest(path)) { drop_torn(journal, path)?; }
     part_made(root, journal, &paths, moves)?;
     part_folders(root, journal, Path::new(""), &Staged::of(journal)?)
+}
+
+/// Finishes what a pull left halfway in a `recovered-<ms>`, where settling keeps what it takes off the library. A file
+/// can have its name in the journal still, which is deleted in the end, or the one it was written under.
+fn part_kept(root: &Path, journal: &Path) -> std::io::Result<()> {
+    let mut kept = Vec::new();
+    for beside in ["PIONEER", ".PIONEER"].map(|library| root.join(library).join("rbxport")).iter().filter(|beside| beside.is_dir()) {
+        for folder in inside(beside, "recovered-")? { list(&folder, &mut kept)?; }
+    }
+    if kept.is_empty() { return Ok(()); }
+    kept.sort_by_key(|name| name.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp")));
+    let mut names = kept.clone();
+    list(journal, &mut names)?;
+    let mut seen: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+    for name in names.into_iter().filter(|name| name.is_file()) {
+        let Some(place) = place(&name) else { continue };
+        match seen.get(&place) {
+            Some(first) => separate(root, journal, first.strip_prefix(root).unwrap_or(first), [first, &name])?,
+            None if name.starts_with(journal) => {}
+            None => { seen.insert(place, name); }
+        }
+    }
+    Ok(())
 }
 
 /// Parts an empty folder that a pull left in its place and in the journal, where [`make_folders`] made it.
@@ -809,11 +833,11 @@ fn same_folder(one: &Path, other: &Path) -> bool {
     }
 }
 
-/// Adds all that is below `folder`, what a folder holds before the folder itself.
+/// Adds all that is below `folder`, what a folder holds before the folder itself. Nothing can be read below a scrap.
 fn list(folder: &Path, names: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() { list(&entry.path(), names)?; }
+        if entry.file_type()?.is_dir() && !refused(&entry.path()) { list(&entry.path(), names)?; }
         names.push(entry.path());
     }
     Ok(())
