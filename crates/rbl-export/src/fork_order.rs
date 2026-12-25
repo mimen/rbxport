@@ -202,9 +202,10 @@ impl Held {
 }
 
 /// exFAT takes `Νικος` and `Νικοσ` for one folder, and macOS 26 does so on the
-/// disk only: a file made through one spelling is not there under the other,
-/// so no sync with both ever finished. A new song's folder that differs in
-/// nothing but that sigma has the spelling the stick has, or an earlier song.
+/// disk only: a file made through one spelling is not there under the other.
+/// A sync that wrote songs of both stopped before it changed anything, and so
+/// did every one after it. A new song's folder that differs in nothing but
+/// that sigma has the spelling the stick has, or an earlier song.
 /// Capitals stay as they are, since macOS knows those for one name itself.
 ///
 /// `placements` are upstream's, each with whether its name is fixed and
