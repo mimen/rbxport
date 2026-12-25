@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use super::stick::{on, set_time, weight, State, Stick, Thing, LATE, OLD, STAGED};
 use super::beside::{self, is_unnamed_folder};
-use crate::durable::{back_without, is_device_changed, stage_folder, Publication};
+use crate::durable::{back_without, is_device_changed, Publication};
 
 const JOURNAL: &str = ".rbxport-publication";
 const RECORD: &str = "PIONEER/rbxport/manifest.json";
@@ -262,7 +262,7 @@ fn sync(root: &Path, plan: &Plan, moves: &[(&str, &str)], whole: bool) -> std::i
     // The exporter knows all but some folders of covers before it stages the first song.
     publication.stage_folders(staged.iter().filter(|(path, _)| **path != Path::new(COVER)).map(|(path, _)| path.parent().unwrap().to_owned()))?;
     for (path, bytes) in staged {
-        stage_folder(publication.stage(), publication.stage().join(path).parent().unwrap())?;
+        publication.stage_folder(publication.stage().join(path).parent().unwrap())?;
         std::fs::write(publication.stage().join(path), bytes)?;
         set_time(&publication.stage().join(path), STAGED);
         paths.push(path.clone());

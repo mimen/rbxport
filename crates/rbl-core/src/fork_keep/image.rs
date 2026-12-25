@@ -285,8 +285,13 @@ fn new_folders_in_two_spellings_are_one_on_a_real_stick() {
         assert_eq!((left, stick.0.join(".rbxport-staging-old").exists()), (Vec::<std::ffi::OsString>::new(), false));
         publication.make_folders(&[Path::new("Contents")]).unwrap();
         publication.stage_folders(folders.map(PathBuf::from)).unwrap();
+        // By their place, which they keep when they move. Else each would be made once more before the switch.
+        for folder in folders {
+            let made = super::place(publication.stage().join(folder).parent().unwrap()).unwrap();
+            assert!(publication.written.1.lock().unwrap().contains(&made), "{folder}");
+        }
         for song in &songs {
-            super::stage_folder(publication.stage(), publication.stage().join(song).parent().unwrap()).unwrap();
+            publication.stage_folder(publication.stage().join(song).parent().unwrap()).unwrap();
             std::fs::write(publication.stage().join(song), super::image::song(song)).unwrap();
         }
         publication.commit(&songs.each_ref().map(PathBuf::from)).unwrap();

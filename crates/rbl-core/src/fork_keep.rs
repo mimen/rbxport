@@ -1001,15 +1001,17 @@ fn told(length: usize, hash: u64) -> String {
 ///
 /// Read back from the stick, a file that went wrong on its way there would
 /// give the digest of the wrong bytes, and recovery would take it for ours.
+///
+/// Then the places of the new folders in the stage that were made where they belong (`beside.rs`).
 #[derive(Default)]
-pub(crate) struct Written(Mutex<BTreeMap<PathBuf, String>>);
+pub(crate) struct Written(Mutex<BTreeMap<PathBuf, String>>, Mutex<BTreeSet<(u64, u64)>>);
 
 impl Publication {
     /// Writes a file to the stage, to be published as `path`. Like all that is
     /// staged, the commit flushes it.
     pub fn stage_record(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let staged = self.stage().join(path);
-        if let Some(folder) = staged.parent() { stage_folder(self.stage(), folder)?; }
+        if let Some(folder) = staged.parent() { self.stage_folder(folder)?; }
         std::fs::write(&staged, bytes)?;
         self.written.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_owned(), told(bytes.len(), hashed(NO_BYTES, bytes)));
         Ok(())
@@ -1521,7 +1523,7 @@ pub(crate) fn lost(root: &Path, journal: &Path, steps: &[Step<'_>]) -> std::io::
 }
 
 mod beside;
-pub use beside::{is_unnamed_folder, stage_folder};
+pub use beside::is_unnamed_folder;
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[allow(clippy::unwrap_used)]
