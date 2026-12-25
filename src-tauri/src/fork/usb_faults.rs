@@ -1260,11 +1260,12 @@ async fn a_song_by_export_track_and_a_damaged_record() {
                         done.report.ok_or(done.error.unwrap_or_default())
                     };
                     told.push(match done {
-                        Ok(r) => format!("up to date {}, removed {}, added {}, kept {}, skipped {:?}, failed {:?}, warned {:?} => {}", r.up_to_date, r.removed, r.tracks_added, r.kept_existing, r.skipped, r.failed, r.warnings.iter().map(|w| (w.title.as_str(), w.reason.as_str())).collect::<Vec<_>>(), there(&stick)),
+                        Ok(r) => format!("verified {}, up to date {}, removed {}, added {}, kept {}, skipped {:?}, failed {:?}, warned {:?} => {}", r.verified, r.up_to_date, r.removed, r.tracks_added, r.kept_existing, r.skipped, r.failed, r.warnings.iter().map(|w| (w.title.as_str(), w.reason.as_str())).collect::<Vec<_>>(), there(&stick)),
                         Err(error) => format!("refuses: {error} => {}", there(&stick)),
                     });
                 }
-                eprintln!("LOOSE {from} | delete unlisted {delete} | record {damage} | before: {before} | first: {} | second: {}", told[0], told[1]);
+                let back = own(Some(4), false).await.map_or_else(|error| format!("refuses: {}", error.message), |r| format!("added {}", r.tracks_added));
+                eprintln!("LOOSE {from} | delete unlisted {delete} | record {damage} | before: {before} | first: {} | second: {} | Export Track again: {back} => {}", told[0], told[1], there(&stick));
             }
         }
     }
