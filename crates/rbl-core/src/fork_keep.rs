@@ -18,7 +18,7 @@ use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir};
+use crate::durable::{at, flush, in_stored_form, nfc_path, plain_sync, rename, same_file_contents, sync_dir, Publication};
 use crate::fork_fast::{is_catalog_or_record, is_manifest, left};
 
 /// Copies `from` to `to` whole, with its time, under another name first, so a
@@ -528,10 +528,6 @@ pub(crate) fn begin<'a>(root: &Path, journal: &Path, paths: impl Iterator<Item =
 /// Parts an empty folder that a pull left in its place and in the journal, where [`make_folders`] made it.
 /// It is made again when something needs it.
 fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<PathBuf, PathBuf>) -> std::io::Result<()> {
-    let inside = |folder: &Path, start: &str| -> std::io::Result<Vec<PathBuf>> {
-        let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
-        Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
-    };
     let made = inside(journal, MADE)?;
     if made.is_empty() { return Ok(()); }
     let named = paths.iter().copied().chain(moves.iter().flat_map(|(to, from)| [to.as_path(), from.as_path()]));
@@ -542,6 +538,40 @@ fn part_made(root: &Path, journal: &Path, paths: &[&Path], moves: &BTreeMap<Path
         if same_folder(folder, made) && std::fs::read_dir(folder)?.next().is_none() { part_all(root, journal, &[folder, made])?; }
     }
     Ok(())
+}
+
+/// The folders in `folder` whose names begin with `start`.
+fn inside(folder: &Path, start: &str) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(entries.into_iter().filter(|entry| entry.file_name().to_string_lossy().starts_with(start) && entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect())
+}
+
+/// As [`part_made`], for an old stage: what [`Publication::make_folders`] made on the stick is in it too, and would lose
+/// its place when the stage is deleted. `false` when something was put in it since, so that it has to stay under both names
+/// until a Mac repairs the stick.
+fn part_early(root: &Path, stage: &Path) -> std::io::Result<bool> {
+    finish_partings(root, stage)?;
+    let made = inside(stage, MADE)?;
+    if made.is_empty() { return Ok(true); }
+    let mut folders: Vec<PathBuf> = inside(root, "")?.into_iter().filter(|folder| folder.file_name().is_some_and(|name| !name.to_string_lossy().starts_with(".rbxport-"))).collect();
+    for above in folders.clone() {
+        match inside(&above, "") {
+            Ok(below) => folders.extend(below),
+            // macOS has folders at the top of a stick that nobody else may list, and a scrap can't be.
+            Err(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidInput) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut parted = true;
+    for (folder, made) in folders.iter().flat_map(|folder| made.iter().map(move |made| (folder, made))).filter(|(folder, made)| same_folder(folder, made)) {
+        let mut names = Vec::new();
+        for name in [folder, made] { list(name, &mut names)?; }
+        // Finder leaves these in every folder it shows.
+        if !names.iter().all(|name| name.file_name().is_some_and(|name| name == ".DS_Store" || name.as_encoded_bytes().starts_with(b"._"))) { parted = false; continue; }
+        names.extend([folder.clone(), made.clone()]);
+        part_all(root, stage, &names.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+    }
+    Ok(parted)
 }
 
 /// Parts a new folder that a pull left on the stick and in the journal at once.
@@ -841,8 +871,13 @@ const DAMAGED: &str = ".rbxport-damaged-";
 /// on the stick was never taken. macOS 15 will not delete one, and once
 /// another file has that place, deleting the scrap would free it under that
 /// file. So what holds a scrap is put aside for good, with nothing else in it,
-/// for a disk repair to clear.
+/// for a disk repair to clear. So is a folder that is in the library as well, see [`part_early`].
 pub(crate) fn discard(root: &Path, folder: &Path) {
+    let shared = |path: &Path| path.parent() == Some(folder) && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(MADE));
+    if !part_early(root, folder).unwrap_or(false) {
+        if clear(folder, &|path| shared(path) || refused(path)) { if let Ok(name) = free_name(root, DAMAGED) { let _ = std::fs::rename(folder, name); } }
+        return;
+    }
     if crate::durable::remove_tree(folder).is_err() && clear(folder, &refused) {
         if let Ok(name) = free_name(root, DAMAGED) { let _ = std::fs::rename(folder, name); }
     }
@@ -938,6 +973,14 @@ pub(crate) fn make_folders(root: &Path, journal: &Path, path: &Path) -> std::io:
         left(to.parent())?;
     }
     Ok(())
+}
+
+impl Publication {
+    /// Makes folders the library has before anything is published, each as [`make_folders`] does.
+    pub fn make_folders(&self, folders: &[&Path]) -> std::io::Result<()> {
+        let root = self.stage().parent().unwrap_or(Path::new("."));
+        folders.iter().try_for_each(|folder| make_folders(root, self.stage(), folder))
+    }
 }
 
 /// Makes the folder for what settling moves off the library. On a stick whose first

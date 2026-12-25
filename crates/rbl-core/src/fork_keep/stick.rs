@@ -341,10 +341,14 @@ impl Stick {
         let Some(path) = self.real_name(path) else { return Err(EINVAL) };
         let real = self.real(&path).unwrap();
         if std::fs::read_dir(&real).map_err(code)?.next().is_some() { return Err(ENOTEMPTY); }
+        let (slot, id) = (self.slot(&path), self.id(&path).unwrap());
         std::fs::remove_dir(&path).map_err(code)?;
-        // What is left of a doubled folder is an empty one nobody may write in.
-        self.twins.retain(|(twin, real)| *twin != path && *real != path);
-        let slot = self.slot(&path);
+        // The other name of a doubled folder has no place any more.
+        for (twin, real) in std::mem::take(&mut self.twins) {
+            let other = if twin == path { real } else if real == path { twin } else { self.twins.push((twin, real)); continue };
+            self.scraps.insert(other);
+            self.scrap_nodes.insert(id, true);
+        }
         self.change(slot, None, None);
         self.told("remove folder", &path);
         Ok(())
