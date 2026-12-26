@@ -126,7 +126,11 @@ impl Usual {
 }
 
 /// How often one question is asked at most while no answer to it has begun.
-const ASKS: usize = 3;
+const ASKS: usize = 5;
+/// How often it is asked right away when someone has just pressed play or
+/// jumped. Home Wi-Fi holds up one question in four for over a tenth of a
+/// second, and all three of them one time in fifty.
+const AT_ONCE: usize = 3;
 
 /// The road to one host.
 pub struct Near {
@@ -226,11 +230,10 @@ impl Near {
     /// half a second, and seldom the next. So one that is late is asked again
     /// beside the first, over another connection, and the answer that begins
     /// first is taken. The others are broken off.
-    async fn soonest(&self, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    async fn soonest(&self, at_once: usize, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
         let since = Instant::now();
-        let mut asked = futures_util::stream::FuturesUnordered::new();
-        asked.push(question().send());
-        let mut times = 1;
+        let mut asked: futures_util::stream::FuturesUnordered<_> = (0..at_once).map(|_| question().send()).collect();
+        let mut times = at_once;
         loop {
             tokio::select! {
                 Some(answer) = asked.next() => {
@@ -258,7 +261,9 @@ impl Near {
         }
         let range = format!("bytes={from}-{}", to.map_or(String::new(), |to| to.to_string()));
         let question = || client.get(format!("{}/{track}", self.base)).query(&query).header("range", &range);
-        let sent = async { if awaited { self.soonest(question).await } else { question().send().await } };
+        // What comes after a piece that is held is for a song that plays already, with seconds in hand.
+        let plays_on = song.is_some_and(|song| from >= PIECE && song.has(from / PIECE - 1));
+        let sent = async { if awaited { self.soonest(if plays_on { 1 } else { AT_ONCE }, question).await } else { question().send().await } };
         let response = tokio::time::timeout(ANSWER, sent).await.map_err(|_| Lost::Gone)?.map_err(|_| Lost::Gone)?;
         match response.status() {
             StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => return Err(Lost::Replaced),
@@ -333,7 +338,7 @@ impl Near {
     async fn end(&self, track: &str, token: &str) -> Option<(String, u64, Bytes)> {
         let client = CLIENT.as_ref()?;
         let question = || client.get(format!("{}/{track}", self.base)).query(&[("token", token)]).header("range", format!("bytes=-{}", 2 * PIECE));
-        let response = tokio::time::timeout(ANSWER, self.soonest(question)).await.ok()?.ok().filter(|response| response.status() == StatusCode::PARTIAL_CONTENT)?;
+        let response = tokio::time::timeout(ANSWER, self.soonest(1, question)).await.ok()?.ok().filter(|response| response.status() == StatusCode::PARTIAL_CONTENT)?;
         let text = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
         let from = text("content-range")?.strip_prefix("bytes ")?.split('-').next()?.parse().ok()?;
         Some((text(REVISION).unwrap_or_default(), from, response.bytes().await.ok()?))
@@ -1116,7 +1121,7 @@ mod tests {
         let base = near(&target).await;
         assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
         // They go out together, so either may arrive first.
-        assert!(asked.lock()[..2].contains(&"0-65535".into()) && asked.lock()[..2].contains(&"-131072".into()), "{asked:?}");
+        assert!(asked.lock()[..=AT_ONCE].contains(&"0-65535".into()) && asked.lock()[..=AT_ONCE].contains(&"-131072".into()), "{asked:?}");
         assert_eq!(read(&base, Some("bytes=983040-999999")).await.1, bytes[983_040..]);
         assert!(!asked.lock().iter().any(|range| range.starts_with("983040")), "the end is here already: {asked:?}");
     }
@@ -1138,8 +1143,8 @@ mod tests {
     async fn a_question_the_network_holds_up_is_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let (song, bytes) = wav(dir.path(), "one", 1);
-        // The first two questions get stuck, as on Wi-Fi.
-        let (target, asked) = moody(song, |_| "one", |n, _| Duration::from_millis(if n < 2 { 2_000 } else { 5 })).await;
+        // The first questions get stuck, as on Wi-Fi: those for the start, and the one for the end.
+        let (target, asked) = moody(song, |_| "one", |n, _| Duration::from_millis(if n <= AT_ONCE { 2_000 } else { 5 })).await;
         let base = near(&target).await;
         let since = Instant::now();
         assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
@@ -1147,7 +1152,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_network_that_is_always_slow_is_not_asked_twice() {
+    async fn a_network_that_is_always_slow_is_not_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let (song, _) = wav(dir.path(), "one", 1);
         let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(250)).await;
@@ -1157,7 +1162,21 @@ mod tests {
         let before = asked.lock().len();
         for _ in 0..5 { let _ = near.ask("7", "t", None, 0, Some(0), true).await; }
         // One may be late on a busy Mac.
-        assert!(asked.lock().len() <= before + 6, "{} for 5", asked.lock().len() - before);
+        assert!(asked.lock().len() <= before + 5 * AT_ONCE + 1, "{} for 5", asked.lock().len() - before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jump_is_asked_for_three_times_at_once_and_what_comes_after_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, bytes) = wav(dir.path(), "one", 1);
+        let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(30)).await;
+        let base = near(&target).await;
+        assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
+        let times = |range: &str| asked.lock().iter().filter(|line| *line == range).count();
+        assert_eq!(read(&base, Some("bytes=524288-589823")).await.1, bytes[524_288..589_824]);
+        assert_eq!(times("524288-589823"), 3, "{asked:?}");
+        assert_eq!(read(&base, Some("bytes=589824-655359")).await.1, bytes[589_824..655_360]);
+        assert_eq!(times("589824-655359"), 1, "{asked:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1221,7 +1240,7 @@ mod tests {
             assert_eq!(read(&base, Some("bytes=400000-999999")).await.0, StatusCode::SERVICE_UNAVAILABLE);
         }
         let refused = refused.load(Ordering::Relaxed);
-        assert!(refused <= 8, "asked {refused} times in a second and a half");
+        assert!(refused <= 18, "asked {refused} times in a second and a half");
     }
 
     /// Plays of track 7, each with the name the page gives it.
