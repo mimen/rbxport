@@ -82,7 +82,9 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
     };
     let (once, twice) = (renamed("Another", 5..10), renamed("A third", 5..10));
     let covers = at.join("PIONEER/Artwork/00003");
-    println!("new: {:?}", check(&image, &part));
+    let new = check(&image, &part);
+    println!("new: {new:?}");
+    assert_eq!(new.0, 0, "a new stick that does not pass is not mounted");
     for (what, tracks) in [
         ("a first sync", &all[..30]), ("10 songs more, and a third folder of covers", &all[..]), ("5 songs renamed", &once[..]),
         ("5 songs renamed without room for two of each", &twice[..]), ("nothing new", &twice[..]), ("20 songs fewer", &twice[20..]),
