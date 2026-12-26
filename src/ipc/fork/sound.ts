@@ -36,6 +36,8 @@ export interface SoundPlayer {
   /** Resolves when it sounds. `lost` is told when it breaks off later. */
   play: (url: string, positionMs: number, lost: (error: Error) => void) => Promise<void>;
   stop: () => void;
+  /** Whether it plays and has nothing to sound. */
+  dry: () => boolean;
   state: () => { playing: boolean; positionMs: number; durationMs: number };
 }
 
@@ -160,6 +162,7 @@ export function createSoundPlayer(output: () => AudioContext = () => new AudioCo
     stop: () => {
       if (current) end(current);
     },
+    dry: () => current !== null && !current.over && context !== null && ahead(current, context) <= 0,
     state: () => ({
       playing: current !== null && !current.over,
       positionMs: current ? (position(current) / RATE) * 1000 : 0,

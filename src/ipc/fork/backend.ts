@@ -44,6 +44,18 @@ function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewS
     clearTimeout(stall);
     stall = setTimeout(() => fail(`The host sent no audio for ${STALL_MS / 1000} seconds.`), STALL_MS);
   };
+  /** The samples' player has no event for running dry, so it is looked at each second. */
+  const watchSound = () => {
+    clearTimeout(stall);
+    let last = performance.now();
+    const look = () => {
+      if (!sampled || !sound.state().playing) return;
+      if (!sound.dry()) last = performance.now();
+      if (performance.now() - last >= STALL_MS) fail(`The host sent no audio for ${STALL_MS / 1000} seconds.`);
+      else stall = setTimeout(look, 1000);
+    };
+    stall = setTimeout(look, 1000);
+  };
   audio.addEventListener("error", () => {
     fail(`The preview could not load from the host${audio.error?.message ? `: ${audio.error.message}` : "."}`);
   });
@@ -66,7 +78,7 @@ function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewS
       sampled = true;
       try {
         await Promise.race([sound.play(samples, positionMs, (error) => { fail(error.message); }), refused]);
-        if (mine === asked) clearTimeout(stall);
+        if (mine === asked) watchSound();
         return;
       } catch (error) {
         if (!(error instanceof NoSamples)) throw error;

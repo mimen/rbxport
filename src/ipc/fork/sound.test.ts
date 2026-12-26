@@ -147,6 +147,7 @@ describe("the preview on a client", () => {
     play = () => { this.paused = false; return Promise.resolve(); };
     pause = () => { this.paused = true; };
   }
+  const tell = vi.fn(() => Promise.resolve());
   const client = async (answer: typeof fetch) => {
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value), removeItem: (key: string) => store.delete(key) });
@@ -157,8 +158,26 @@ describe("the preview on a client", () => {
     setRemoteHost({ url: "http://host.example.ts.net:48650/", token: "t0k" });
     const host = remoteHost();
     if (host) await reachHost(host);
-    return remoteBackend({ tell: vi.fn() } as unknown as Backend);
+    return remoteBackend({ tell } as unknown as Backend);
   };
+
+  it("stops and says so when no sound comes for eight seconds in the middle of a song", async () => {
+    const give = song(RATE * 10, 65_536);
+    const now = await client(vi.fn(give).mockImplementationOnce(give).mockImplementation((_, init) => new Promise((_go, no) => { init?.signal?.addEventListener("abort", () => { no(new Error("aborted")); }); })));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      await now.previewPlay("7", 0);
+      await settle();
+      output().currentTime += 5;
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(await now.previewState()).toMatchObject({ playing: true });
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(await now.previewState()).toMatchObject({ playing: false });
+      expect(tell).toHaveBeenCalledWith("The host sent no audio for 8 seconds.", "Preview stopped");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("plays samples from a host that has them, and the file from one that does not", async () => {
     const now = await client(vi.fn(song(RATE * 3, 1_000_000)));
