@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IpcError } from "../invoke";
 import { COMPAT } from "./compat";
-import { BUILD_VERSION, checkHost, isHostEvent, NO_ESTIMATE_NOTE, reachHost, remoteArtworkUrl, remoteHost, setRemoteHost, watchHost, withRemote } from "./remote";
+import { BUILD_VERSION, checkHost, isHostEvent, NO_ESTIMATE_NOTE, reachHost, remoteArtworkUrl, remoteAudioUrl, remoteHost, remoteSoundUrl, setRemoteHost, watchHost, withRemote } from "./remote";
 
 const store = new Map<string, string>();
 vi.stubGlobal("localStorage", {
@@ -13,13 +13,14 @@ vi.stubGlobal("window", { __TAURI_INTERNALS__: { convertFileSrc: (path: string, 
 const FORWARD = "rbxfork://localhost/forward";
 const REACH = "rbxfork://localhost/reach";
 const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+const isLocal = (url: string) => url === FORWARD || url.endsWith("/near/ports");
 const forward = (url: string, init?: RequestInit) =>
-  url === FORWARD ? Promise.resolve(Response.json({ port: 50123 })) : Promise.reject(new Error(`unexpected fetch ${url} ${init?.method}`));
+  isLocal(url) ? Promise.resolve(Response.json(url === FORWARD ? { port: 50123 } : {})) : Promise.reject(new Error(`unexpected fetch ${url} ${init?.method}`));
 fetch.mockImplementation(forward);
 vi.stubGlobal("fetch", fetch);
 /** The host's next answer; the forward is answered by `forward`. */
 const hostAnswers = (answer: () => Promise<Response>) =>
-  fetch.mockImplementation((url, init) => (url === FORWARD ? forward(url, init) : answer()));
+  fetch.mockImplementation((url, init) => (isLocal(url) ? forward(url, init) : answer()));
 const ran: string[] = [];
 const local = <T,>(command: string): Promise<T> => {
   ran.push(command);
@@ -44,7 +45,7 @@ describe("withRemote", () => {
   it("sends a library command to the host with the token and build", async () => {
     hostAnswers(() => Promise.resolve(Response.json([{ id: "1" }])));
     await expect(withRemote(local)("playlist_tree", { a: 1 })).resolves.toEqual([{ id: "1" }]);
-    const [url, init] = fetch.mock.calls.find(([called]) => called !== FORWARD) ?? [];
+    const [url, init] = fetch.mock.calls.find(([called]) => !isLocal(called)) ?? [];
     expect(url).toBe("http://127.0.0.1:50123/invoke/playlist_tree");
     expect(init?.body).toBe('{"a":1}');
     expect(init?.headers).toMatchObject({ authorization: "Bearer t0k", "x-rbxport-version": BUILD_VERSION, "x-rbxport-compat": String(COMPAT) });
@@ -132,6 +133,17 @@ describe("the forward", () => {
     const asked = fetch.mock.calls.filter(([url]) => url === FORWARD);
     expect(asked.length).toBeLessThanOrEqual(1);
     expect(asked.every(([, init]) => init?.body === '{"host":"host.example.ts.net","port":48650}')).toBe(true);
+  });
+
+  it("loads covers from a port of their own, so they hold up neither calls nor sound", async () => {
+    const host = { url: "http://other.example.ts.net:48650", token: "t0k" };
+    fetch.mockImplementation((url) => Promise.resolve(Response.json(url === FORWARD ? { port: 50200 } : { sound: 50201, covers: 50202 })));
+    setRemoteHost(host);
+    await expect(reachHost(host)).resolves.toBe("http://127.0.0.1:50200");
+    expect(fetch).toHaveBeenCalledWith("http://127.0.0.1:50200/near/ports");
+    expect(remoteArtworkUrl("42")).toBe("http://127.0.0.1:50202/artwork/42?token=t0k&again=");
+    expect(remoteSoundUrl("42")).toContain("http://127.0.0.1:50201/sound/42?token=t0k&play=");
+    expect(remoteAudioUrl("42")).toContain("http://127.0.0.1:50201/audio/42?token=t0k&play=");
   });
 
   it("passes on the forward's refusal", async () => {

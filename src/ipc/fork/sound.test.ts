@@ -210,7 +210,7 @@ describe("the preview on a client", () => {
     vi.stubGlobal("window", { __TAURI_INTERNALS__: { convertFileSrc: (path: string, scheme: string) => `${scheme}://localhost/${path}` } });
     vi.stubGlobal("Audio", FakeAudio);
     vi.stubGlobal("AudioContext", Output);
-    fetch.mockImplementation((url, init) => (url.endsWith("/forward") ? Promise.resolve(Response.json({ port: 50123 })) : url.endsWith("/reach") ? Promise.resolve(new Response(null, { status: 204 })) : answer(url, init)));
+    fetch.mockImplementation((url, init) => (url.endsWith("/forward") ? Promise.resolve(Response.json({ port: 50123 })) : url.endsWith("/near/ports") ? Promise.resolve(Response.json({ sound: 50124, covers: 50125 })) : url.endsWith("/reach") ? Promise.resolve(new Response(null, { status: 204 })) : answer(url, init)));
     setRemoteHost({ url: "http://host.example.ts.net:48650/", token: "t0k" });
     const host = remoteHost();
     if (host) await reachHost(host);
@@ -245,6 +245,7 @@ describe("the preview on a client", () => {
     await now.previewPlay("7", 1000);
     expect(await now.previewState()).toMatchObject({ track: "7", playing: true, durationMs: 3000 });
     expect(FakeAudio.last.src).toBe("");
+    expect(fetch.mock.lastCall?.[0]).toContain("http://127.0.0.1:50124/sound/7?");
     await now.previewStop();
     expect(await now.previewState()).toMatchObject({ track: null, playing: false });
 

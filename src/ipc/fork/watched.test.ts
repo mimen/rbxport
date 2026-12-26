@@ -29,6 +29,7 @@ const asked: string[] = [];
 let summary = { trackCount: 1 };
 vi.stubGlobal("fetch", vi.fn((url: string) => {
   if (url.endsWith("/forward")) return Promise.resolve(Response.json({ port: 50123 }));
+  if (url.endsWith("/near/ports")) return Promise.resolve(Response.json({}));
   if (!url.includes("/invoke/")) return new Promise(() => {});
   asked.push(url.split("/invoke/")[1] ?? "");
   return Promise.resolve(Response.json(url.endsWith("library_summary") ? summary : null));

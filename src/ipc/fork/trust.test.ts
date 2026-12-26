@@ -51,6 +51,7 @@ beforeEach(() => {
   host = () => Promise.resolve(Response.json(null));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
     if (url.endsWith("/forward")) return Promise.resolve(Response.json({ port: 50123 }));
+    if (url.endsWith("/near/ports")) return Promise.resolve(Response.json({}));
     if (url.endsWith("/reach")) return Promise.resolve(Response.json(reached));
     if (url.endsWith("/version")) return Promise.resolve(Response.json({ version: "x", compat: COMPAT, run }));
     if (url.endsWith("/up") || url.endsWith("/gone")) return url.endsWith("/up") && reached === null ? Promise.resolve(Response.json(true)) : new Promise(() => {});

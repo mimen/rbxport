@@ -3,6 +3,10 @@
 //! and `ws://` to another machine as mixed content and allows them to
 //! `127.0.0.1`. Each host gets a port on 127.0.0.1 that pipes bytes to it
 //! unchanged, so the token, range requests and WebSocket upgrades pass as sent.
+//!
+//! Two more ports do the same for sound and for covers. `WebKit` opens about
+//! six connections to one address, so a song that is already on this Mac would
+//! wait behind every cover that still loads over a slow line.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -88,6 +92,13 @@ async fn closes(target: &str) {
     }
 }
 
+fn listen() -> std::io::Result<(StdTcpListener, u16)> {
+    let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
 /// The local port for `host:port`, listening from the first call on.
 pub fn local_port(forwards: &Forwards, host: &str, port: u16) -> Result<u16, String> {
     if !tailnet_name(host) {
@@ -98,9 +109,7 @@ pub fn local_port(forwards: &Forwards, host: &str, port: u16) -> Result<u16, Str
     if let Some(&local) = held.get(&target) {
         return Ok(local);
     }
-    let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let local = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let (listener, local) = listen().map_err(|e| e.to_string())?;
     held.insert(target.clone(), local);
     tracing::info!(local, %target, "forwarding to the library host");
     tauri::async_runtime::spawn(serve(listener, target));
@@ -121,7 +130,21 @@ async fn is_events(page: &TcpStream) -> bool {
     false
 }
 
+/// Serves the calls' port, and opens the ones for sound and covers. The page asks for those at `/near/ports` and uses
+/// this one for what has none.
 async fn serve(listener: StdTcpListener, target: String) {
+    let own = [listen().ok(), listen().ok()];
+    let [sound, covers] = own.each_ref().map(|door| door.as_ref().map(|(_, port)| *port));
+    let near = super::near::with_ports(super::near::Near::new(&target).router(), super::near::Ports { sound, covers });
+    // A page retrying against a closed host would otherwise fill the log.
+    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (door, _) in own.into_iter().flatten() {
+        tauri::async_runtime::spawn(answer(door, target.clone(), near.clone(), std::sync::Arc::clone(&failing)));
+    }
+    answer(listener, target, near, failing).await;
+}
+
+async fn answer(listener: StdTcpListener, target: String, near: axum::Router, failing: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let listener = match TcpListener::from_std(listener) {
         Ok(listener) => listener,
         Err(e) => {
@@ -129,9 +152,6 @@ async fn serve(listener: StdTcpListener, target: String) {
             return;
         }
     };
-    let near = super::near::Near::new(&target).router();
-    // A page retrying against a closed host would otherwise fill the log.
-    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         let mut page = match listener.accept().await {
             Ok((page, _)) => page,
@@ -180,6 +200,25 @@ mod tests {
         for host in ["example.com", "127.0.0.1", "100.82.222.93", ".ts.net", "evil.ts.net.example.com", "a b.ts.net"] {
             assert!(!tailnet_name(host), "{host}");
             assert!(local_port(&Forwards::default(), host, 80).is_err(), "{host}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sound_and_covers_have_ports_of_their_own_that_reach_the_same_host() {
+        let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = host.local_addr().unwrap().to_string();
+        let router = axum::Router::new().fallback(|request: axum::extract::Request| async move { request.uri().path().to_owned() });
+        tokio::spawn(async move { axum::serve(host, router).await });
+        let (listener, calls) = listen().unwrap();
+        tokio::spawn(serve(listener, target));
+
+        let answer = reqwest::get(format!("http://127.0.0.1:{calls}/near/ports")).await.unwrap();
+        assert_eq!(answer.headers().get("access-control-allow-origin").unwrap(), "*", "the page may read it");
+        let ports: HashMap<String, u16> = answer.json().await.unwrap();
+        let (sound, covers) = (ports["sound"], ports["covers"]);
+        assert!(sound != covers && sound != calls && covers != calls, "{ports:?} {calls}");
+        for port in [calls, sound, covers] {
+            assert_eq!(reqwest::get(format!("http://127.0.0.1:{port}/artwork/7")).await.unwrap().text().await.unwrap(), "/artwork/7");
         }
     }
 

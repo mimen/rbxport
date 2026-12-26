@@ -227,7 +227,15 @@ function hostName(host: RemoteHost): string {
 }
 
 const forwards = new Map<string, Promise<string>>();
-const forwarded = new Map<string, string>();
+/** Where a host's calls, sound and covers go. WebKit opens about six connections to one address, so covers that load over a slow line would hold up a song that is already here. */
+interface Roads { calls: string; sound: string; covers: string }
+const forwarded = new Map<string, Roads>();
+
+async function roads(calls: string): Promise<Roads> {
+  const ports = await fetch(`${calls}/near/ports`).then((response) => response.json() as Promise<Partial<Record<"sound" | "covers", unknown>> | null>).catch(() => null);
+  const road = (port: unknown) => (typeof port === "number" ? `http://127.0.0.1:${port}` : calls);
+  return { calls, sound: road(ports?.sound), covers: road(ports?.covers) };
+}
 
 /**
  * Where this page reaches `host`: `http://127.0.0.1:<port>`, which the fork's
@@ -247,7 +255,7 @@ export function reachHost(host: RemoteHost): Promise<string> {
       const body: unknown = await response.json();
       if (!response.ok) throw new IpcError(body);
       const local = `http://127.0.0.1:${(body as { port: number }).port}`;
-      forwarded.set(host.url, local);
+      forwarded.set(host.url, await roads(local));
       return local;
     });
     forwards.set(host.url, base);
@@ -347,7 +355,7 @@ type ViewOpened = Pick<ViewHandle, "viewId" | "len" | "gen">;
 const warm = createWarmer((tracks) => {
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
-  if (host && base) void fetch(`${base}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token, sound: true }) }).catch(() => {});
+  if (host && base) void fetch(`${base.sound}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token, sound: true }) }).catch(() => {});
 });
 
 async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
@@ -580,7 +588,7 @@ function mediaUrl(kind: "artwork" | "audio" | "sound", trackId: string): string 
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
   if (!host || !base || !/^\d+$/.test(trackId)) return undefined;
-  return `${base}/${kind}/${trackId}?token=${encodeURIComponent(host.token)}`;
+  return `${kind === "artwork" ? base.covers : base.sound}/${kind}/${trackId}?token=${encodeURIComponent(host.token)}`;
 }
 
 /** Upstream puts `?retry=1` behind the address to ask again, which must not become part of the token. */

@@ -663,6 +663,18 @@ fn end_needed(head: &[u8]) -> u64 {
     }
 }
 
+/// The local ports for sound and covers (`forward.rs`), or none where one could not be opened.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Ports {
+    pub sound: Option<u16>,
+    pub covers: Option<u16>,
+}
+
+/// `near`, which also tells the page those ports at `/near/ports`.
+pub fn with_ports(near: Router, ports: Ports) -> Router {
+    Router::new().route("/near/ports", get(move || async move { Json(ports) })).layer(axum::middleware::from_fn(cors)).merge(near)
+}
+
 /// The host allows any page with the token, so a question before each request learns nothing.
 async fn cors(request: Request, next: axum::middleware::Next) -> Response {
     let asked = request.method() == Method::OPTIONS;
