@@ -127,10 +127,13 @@ impl Usual {
 
 /// How often one question is asked at most while no answer to it has begun.
 const ASKS: usize = 5;
-/// How often it is asked right away when someone has just pressed play or
-/// jumped. Home Wi-Fi holds up one question in four for over a tenth of a
+/// How often it is asked right away when a player has little in hand, as after
+/// a press on play or a jump. Home Wi-Fi holds up one question in four for over a tenth of a
 /// second, and all three of them one time in fifty.
 const AT_ONCE: usize = 3;
+/// A player that has this many pieces before the one it asks for is in no
+/// hurry: three seconds of samples.
+const IN_HAND: u64 = 8;
 
 /// The road to one host.
 pub struct Near {
@@ -261,8 +264,7 @@ impl Near {
         }
         let range = format!("bytes={from}-{}", to.map_or(String::new(), |to| to.to_string()));
         let question = || client.get(format!("{}/{track}", self.base)).query(&query).header("range", &range);
-        // What comes after a piece that is held is for a song that plays already, with seconds in hand.
-        let plays_on = song.is_some_and(|song| from >= PIECE && song.has(from / PIECE - 1));
+        let plays_on = song.is_some_and(|song| from >= IN_HAND * PIECE && (from / PIECE - IN_HAND..from / PIECE).all(|index| song.has(index)));
         let sent = async { if awaited { self.soonest(if plays_on { 1 } else { AT_ONCE }, question).await } else { question().send().await } };
         let response = tokio::time::timeout(ANSWER, sent).await.map_err(|_| Lost::Gone)?.map_err(|_| Lost::Gone)?;
         match response.status() {
@@ -1166,17 +1168,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_jump_is_asked_for_three_times_at_once_and_what_comes_after_it_once() {
+    async fn a_player_with_little_in_hand_is_asked_for_three_times_at_once_and_one_with_seconds_once() {
         let dir = tempfile::tempdir().unwrap();
         let (song, bytes) = wav(dir.path(), "one", 1);
         let (target, asked) = moody(song, |_| "one", |_, _| Duration::from_millis(30)).await;
         let base = near(&target).await;
         assert_eq!(read(&base, Some("bytes=0-1")).await.1, bytes[..2]);
         let times = |range: &str| asked.lock().iter().filter(|line| *line == range).count();
-        assert_eq!(read(&base, Some("bytes=524288-589823")).await.1, bytes[524_288..589_824]);
-        assert_eq!(times("524288-589823"), 3, "{asked:?}");
-        assert_eq!(read(&base, Some("bytes=589824-655359")).await.1, bytes[589_824..655_360]);
-        assert_eq!(times("589824-655359"), 1, "{asked:?}");
+        // A jump, and what comes right after it.
+        assert_eq!(read(&base, Some("bytes=196608-262143")).await.1, bytes[196_608..262_144]);
+        assert_eq!(times("196608-262143"), 3, "{asked:?}");
+        assert_eq!(read(&base, Some("bytes=262144-720895")).await.1, bytes[262_144..720_896]);
+        assert_eq!(times("262144-720895"), 3, "{asked:?}");
+        assert_eq!(read(&base, Some("bytes=720896-786431")).await.1, bytes[720_896..786_432]);
+        assert_eq!(times("720896-786431"), 1, "{asked:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1289,7 +1294,7 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(5), whole).await;
         assert!(ended.is_ok(), "still asking, {} times so far", asked.load(Ordering::SeqCst));
         assert_eq!(ended.unwrap().unwrap(), vec![1_u8; 300_000]);
-        assert!(asked.load(Ordering::SeqCst) <= 2, "the rest in one go");
+        assert!(asked.load(Ordering::SeqCst) <= 4, "the rest in one go, and whether it is still the song");
     }
 
     /// A host that makes each edit and then breaks the connection instead of answering.
