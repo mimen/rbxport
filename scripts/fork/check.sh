@@ -75,8 +75,11 @@ page_tests
 # the old song's name. The fork gives it a new one (FORK.md, A pulled stick still plays); tests/fork_replaced.rs has the rest.
 # The next eight expect the name of a song, or the number of a cover, to go to another one in the same sync. The fork
 # leaves it free until the libraries have switched, or a pulled stick plays the wrong song. tests/fork_left_names.rs has the rest.
+# sysinfo asks macOS about each disk, and a disk that goes at that moment gives an empty answer. The app passes over it, but a
+# test build panics there on purpose. Tests that pull disk images side by side met that on 2026-12-25, so they get it as the app does.
+sysinfo_as_shipped='profile.dev.package.sysinfo.debug-assertions=false'
 # Skip examples (--lib --bins --tests, plus --doc): cargo test builds ~4.2G of example binaries it never runs.
-RB_LITE_TEST=1 cargo test --workspace --lib --bins --tests --no-fail-fast -- \
+RB_LITE_TEST=1 cargo test --config "$sysinfo_as_shipped" --workspace --lib --bins --tests --no-fail-fast -- \
   --skip the_space_check_covers_a_large_cluster_stick \
   --skip a_changed_source_is_copied_again \
   --skip a_rewrite_of_the_same_length_is_still_noticed \
@@ -90,4 +93,4 @@ RB_LITE_TEST=1 cargo test --workspace --lib --bins --tests --no-fail-fast -- \
   --skip a_new_cover_takes_the_id_a_removed_cover_left \
   --skip the_limiter_off_leaves_the_clamp_to_flat_top_the_sum \
   --skip paused_scrubs_on_either_deck_keep_emitting_audio_peaks_until_released
-RB_LITE_TEST=1 cargo test --workspace --doc
+RB_LITE_TEST=1 cargo test --config "$sysinfo_as_shipped" --workspace --doc
