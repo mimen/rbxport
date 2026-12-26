@@ -132,7 +132,7 @@ pub struct Near {
     songs: Songs,
     /// The name the page gave each play (`remoteAudioUrl`), and the revision it began with.
     plays: Mutex<Vec<(String, String)>>,
-    warm: tokio::sync::Semaphore,
+    warm: Arc<tokio::sync::Semaphore>,
     /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
     shown: Mutex<Vec<String>>,
     usual: Usual,
@@ -157,7 +157,7 @@ impl Near {
             base: format!("http://{target}"),
             songs: Songs::default(),
             plays: Mutex::default(),
-            warm: tokio::sync::Semaphore::new(WARMING),
+            warm: Arc::new(tokio::sync::Semaphore::new(WARMING)),
             shown: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
         })
@@ -580,31 +580,42 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
         let past = shown.len().saturating_sub(WARM_LIMIT);
         shown.drain(..past);
     }
-    for track in tracks {
-        let (near, token) = (Arc::clone(&near), asked.token.clone());
-        tauri::async_runtime::spawn(async move {
+    let token = asked.token;
+    tauri::async_runtime::spawn(async move {
+        // They wait in the order of the screen, the top first.
+        for track in tracks {
             // A stick that is being filled needs the line more.
             while fetch::filling(&near.base) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let Ok(_turn) = near.warm.acquire().await else { return };
-            if !near.shown.lock().contains(&track) { return }
-            let key = key(&track, &token);
-            let Ok(song) = near.hold(&key, &track, &token, 0, 0, false).await else { return };
-            if !near.shown.lock().contains(&track) { return }
-            let Some(head) = song.piece(0) else { return };
-            let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
-            // Sound begins after the tag, which holds the cover and can be long.
-            if (1..=last).contains(&sound) {
-                let _ = near.hold(&key, &track, &token, sound, sound, false).await;
+            let Ok(turn) = Arc::clone(&near.warm).acquire_owned().await else { return };
+            if near.shown.lock().contains(&track) {
+                let (near, token) = (Arc::clone(&near), token.clone());
+                tauri::async_runtime::spawn(async move {
+                    warm_one(&near, &track, &token).await;
+                    drop(turn);
+                });
             }
-            let end = end_needed(&head);
-            if end > 0 {
-                let _ = near.hold(&key, &track, &token, (last + 1).saturating_sub(end), last, false).await;
-            }
-        });
-    }
+        }
+    });
     StatusCode::NO_CONTENT
+}
+
+/// Fetches what a player needs of a song before it starts.
+async fn warm_one(near: &Near, track: &str, token: &str) {
+    let key = key(track, token);
+    let Ok(song) = near.hold(&key, track, token, 0, 0, false).await else { return };
+    if !near.shown.lock().iter().any(|shown| shown == track) { return }
+    let Some(head) = song.piece(0) else { return };
+    let (sound, last) = (sound_at(&head) / PIECE, song.size.saturating_sub(1) / PIECE);
+    // Sound begins after the tag, which holds the cover and can be long.
+    if (1..=last).contains(&sound) {
+        let _ = near.hold(&key, track, token, sound, sound, false).await;
+    }
+    let end = end_needed(&head);
+    if end > 0 {
+        let _ = near.hold(&key, track, token, (last + 1).saturating_sub(end), last, false).await;
+    }
 }
 
 /// Where the sound of an MP3 starts, past its ID3 tag.
@@ -859,7 +870,7 @@ mod tests {
 
     /// The page reports the rows on screen as they appear, so one screen can come in several requests.
     #[tokio::test(flavor = "multi_thread")]
-    async fn songs_still_on_screen_are_warmed_and_those_scrolled_past_are_not() {
+    async fn songs_still_on_screen_are_warmed_from_the_top_and_those_scrolled_past_are_not() {
         let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
         let seen = Arc::clone(&asked);
         let app = Router::new().route("/audio/{track}", get(move |Path(track): Path<u32>| {
@@ -883,6 +894,12 @@ mod tests {
         show(15..20).await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(warmed(0..20), 20, "one screen in two requests");
+
+        show(300..360).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let order: Vec<usize> = asked.lock().iter().filter(|track| **track >= 300).map(|track| *track as usize - 300).collect();
+        let late: Vec<_> = order.iter().enumerate().filter(|(at, row)| *at >= **row + WARMING).collect();
+        assert!(order.len() == 60 && late.is_empty(), "the top of the screen comes first, late (place, row): {late:?}");
 
         show(100..196).await.unwrap();
         show(200..296).await.unwrap();
