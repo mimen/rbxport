@@ -15,7 +15,6 @@ class Output {
   constructor() { Output.last = this; }
   resume = () => { this.state = "running"; return Promise.resolve(); };
   suspend = () => { this.state = "suspended"; return Promise.resolve(); };
-  close = () => { this.state = "closed"; return Promise.resolve(); };
   createBuffer = (_: number, frames: number) => {
     const channels = [new Float32Array(frames), new Float32Array(frames)];
     return { getChannelData: (channel: number) => channels[channel] };
@@ -140,57 +139,49 @@ describe("the preview's sound", () => {
     expect(it.state().playing).toBe(false);
   });
 
-  it("takes a new output when the old one stands still, and gives up after three", async () => {
+  it("says so when the output stands still, and leaves it alone, as closing a stuck one hangs the page", async () => {
     vi.useFakeTimers();
     try {
       fetch.mockImplementation(song(RATE * 300, 100_000_000));
-      const it = player();
+      let made = 0;
+      const it = createSoundPlayer(() => { made += 1; return new Output() as unknown as AudioContext; });
       const lost = vi.fn();
       await it.play("u", 1000, lost);
-      const first = output();
-      first.currentTime += 1;
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(output()).toBe(first);
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(first.state).toBe("closed");
-      const second = output();
-      expect(second).not.toBe(first);
-      expect(second.started[0]?.samples[1]).toBeCloseTo(((Math.round(RATE * 1.995) + 1) % 30_000) / 32_768, 4);
+      output().currentTime += 1;
+      await vi.advanceTimersByTimeAsync(5000);
       expect(it.state().playing).toBe(true);
-      await vi.advanceTimersByTimeAsync(4000);
+      await vi.advanceTimersByTimeAsync(5000);
       expect(lost).toHaveBeenCalledOnce();
-      expect(it.state().playing).toBe(false);
-      expect(output().state).toBe("closed");
+      expect(it.state()).toMatchObject({ playing: false, positionMs: expect.closeTo(1995, 0) as number });
+      expect(output().state).toBe("running");
+      // It plays again once the output does.
+      await it.play("u", 1000, lost);
+      output().currentTime += 1;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(it.state().playing).toBe(true);
+      expect(made).toBe(1);
+      expect(lost).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("sounds from a new output when the old one never wakes, and ends at once when stopped meanwhile", async () => {
+  it("says so when the output never wakes, and ends at once when stopped before that", async () => {
     vi.useFakeTimers();
     try {
-      fetch.mockImplementation(song(RATE * 300, 100_000_000));
+      fetch.mockImplementation((_, init) => new Promise((__, reject) => { init?.signal?.addEventListener("abort", () => { reject(new Error("aborted")); }); }));
       const asleep = new Output();
       asleep.state = "suspended";
       asleep.resume = () => new Promise(() => {});
-      const outputs = [asleep, new Output()];
-      const it = createSoundPlayer(() => outputs.shift() as unknown as AudioContext);
-      const [sounds, lost] = [vi.fn(), vi.fn()];
-      void it.play("u", 0, lost).then(sounds);
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(asleep.state).toBe("closed");
-      expect(output().started.length).toBeGreaterThan(0);
-      expect(sounds).toHaveBeenCalledOnce();
+      const it = createSoundPlayer(() => asleep as unknown as AudioContext);
+      const lost = vi.fn();
+      const refused = expect(it.play("u", 0, lost)).rejects.toThrow("sound output does not play");
+      await vi.advanceTimersByTimeAsync(5000);
+      await refused;
+      const stopped = it.play("u", 0, lost);
       it.stop();
-      await vi.advanceTimersByTimeAsync(10_000);
+      await stopped;
       expect(lost).not.toHaveBeenCalled();
-      expect(outputs).toEqual([]);
-
-      const never = createSoundPlayer(() => asleep as unknown as AudioContext);
-      fetch.mockImplementation((_, init) => new Promise((__, reject) => { init?.signal?.addEventListener("abort", () => { reject(new Error("aborted")); }); }));
-      const play = never.play("u", 0, lost);
-      never.stop();
-      await play;
     } finally {
       vi.useRealTimers();
     }
