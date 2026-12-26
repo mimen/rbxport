@@ -39,6 +39,9 @@ const WARM_LIMIT: usize = 96;
 const ANSWER: Duration = Duration::from_secs(10);
 /// Before a question that failed is asked again, and before a player hears that it is refused.
 const REFUSAL: Duration = Duration::from_millis(300);
+/// How long the player's latest request has the line to itself: a jump on a slow line needs all of it, and what is
+/// fetched ahead must not wait for a whole song.
+const FIRST: Duration = Duration::from_secs(1);
 pub const REVISION: &str = "x-rbxport-revision";
 
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
@@ -136,6 +139,22 @@ pub struct Near {
     /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
     shown: Mutex<Vec<String>>,
     usual: Usual,
+    /// The player's requests that wait for the host, by their place in the order they came, and until when each goes
+    /// first.
+    first: Mutex<Vec<(u64, Instant)>>,
+    requests: AtomicU64,
+}
+
+/// A request of the player that goes before all that came earlier, for `FIRST` or until this is dropped.
+struct First {
+    near: Arc<Near>,
+    place: u64,
+}
+
+impl Drop for First {
+    fn drop(&mut self) {
+        self.near.first.lock().retain(|(place, _)| *place != self.place);
+    }
 }
 
 /// Why a song could not be read from the host.
@@ -160,7 +179,26 @@ impl Near {
             warm: Arc::new(tokio::sync::Semaphore::new(WARMING)),
             shown: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
+            first: Mutex::default(),
+            requests: AtomicU64::new(1),
         })
+    }
+
+    fn goes_first(self: &Arc<Self>, place: u64) -> First {
+        self.first.lock().push((place, Instant::now() + FIRST));
+        First { near: Arc::clone(self), place }
+    }
+
+    /// Whether a request that came at `place` leaves the line to a later one. What is fetched ahead is at place 0.
+    fn stands_back(&self, place: u64) -> bool {
+        let now = Instant::now();
+        self.first.lock().iter().any(|(later, until)| *later > place && now < *until)
+    }
+
+    async fn stand_back(&self, place: u64) {
+        while self.stands_back(place) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -420,15 +458,20 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
     let token = token_of(request.uri());
     let key = key(&track, &token);
     let name = super::server::query_value(request.uri(), "play");
+    let place = near.requests.fetch_add(1, Ordering::Relaxed);
+    let mut first_on_line = None;
     // Twice, because a song replaced since it was warmed starts over as the new one.
     for _ in 0..2 {
         let song = match near.known(&key) {
             Some(song) => song,
-            None => match near.open(&key, &track, &token).await {
-                Ok(song) => song,
-                Err(Lost::Said(response)) => return *response,
-                Err(_) => return unreachable(),
-            },
+            None => {
+                first_on_line.get_or_insert_with(|| near.goes_first(place));
+                match near.open(&key, &track, &token).await {
+                    Ok(song) => song,
+                    Err(Lost::Said(response)) => return *response,
+                    Err(_) => return unreachable(),
+                }
+            }
         };
         let whole = request.headers().get(header::RANGE).is_none();
         if whole && song.size == 0 {
@@ -456,6 +499,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
             }
             // One question for all that is wanted from here on: each takes a trip to the host and back.
             None => match loop {
+                first_on_line.get_or_insert_with(|| near.goes_first(place));
                 let end = (to / PIECE + 1) * PIECE;
                 match near.ask(&track, &token, Some(&song), from / PIECE * PIECE, (end < song.size).then(|| end - 1), true).await {
                     // Outlasts a line that breaks for a moment, as `play` does.
@@ -477,7 +521,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
             return StatusCode::GONE.into_response();
         }
         let (send, receive) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, coming, send));
+        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, coming, (place, first_on_line), send));
         let body = Body::from_stream(futures_util::stream::unfold(receive, |mut receive| async move { receive.recv().await.map(|item| (item, receive)) }));
         let mut response = Response::new(body);
         *response.status_mut() = if whole { StatusCode::OK } else { StatusCode::PARTIAL_CONTENT };
@@ -501,7 +545,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
 /// it. It goes no faster than the player takes it, so nothing is fetched that
 /// nobody plays.
 #[allow(clippy::too_many_arguments)]
-async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Option<Bytes>, coming: Option<reqwest::Response>, send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Option<Bytes>, coming: Option<reqwest::Response>, (place, _first): (u64, Option<First>), send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
     let cut = |index: u64, piece: &Bytes| {
         let start = index * PIECE;
         let a = usize::try_from(from.saturating_sub(start)).unwrap_or(0).min(piece.len());
@@ -528,6 +572,14 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
                 coming = None;
             }
             continue;
+        }
+        // Breaks its question off, because an answer nobody reads still fills the line for a while.
+        if near.stands_back(place) {
+            coming = None;
+            tokio::select! {
+                () = send.closed() => return,
+                () = near.stand_back(place) => {}
+            }
         }
         if coming.is_none() || pieces.index > index {
             match near.ask(&track, &token, Some(&song), index * PIECE, None, true).await {
@@ -587,6 +639,7 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             let Ok(turn) = Arc::clone(&near.warm).acquire_owned().await else { return };
+            near.stand_back(0).await;
             if near.shown.lock().contains(&track) {
                 let (near, token) = (Arc::clone(&near), token.clone());
                 tauri::async_runtime::spawn(async move {
@@ -898,6 +951,64 @@ mod tests {
         asked.dedup();
         assert_eq!(asked, ["bytes=983040-1441791"]);
         assert!(took < TRIP * 2, "{took:?} for one trip of {TRIP:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_jump_the_new_place_has_the_line_to_itself() {
+        // One line for all: a chunk of 16 KB takes 13 ms, as at 10 Mbit/s.
+        const CHUNK: usize = 16 * 1024;
+        const SONG: usize = 8_000_000;
+        const JUMP: usize = 4_000_000;
+        let line = Arc::new(tokio::sync::Mutex::new(()));
+        let app = Router::new().route("/audio/{track}", get(move |headers: HeaderMap| {
+            let line = Arc::clone(&line);
+            async move {
+                // The end of the song, asked for by itself, isn't needed here.
+                let Some((from, to)) = range(&headers, SONG as u64) else { return StatusCode::RANGE_NOT_SATISFIABLE.into_response() };
+                let (from, to) = (from as usize, to as usize);
+                let body = futures_util::stream::unfold(from, move |at| {
+                    let line = Arc::clone(&line);
+                    async move {
+                        if at > to { return None }
+                        let turn = line.lock().await;
+                        tokio::time::sleep(Duration::from_millis(13)).await;
+                        drop(turn);
+                        let size = CHUNK.min(to + 1 - at);
+                        Some((std::io::Result::Ok(Bytes::from(vec![1_u8; size])), at + size))
+                    }
+                });
+                (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {from}-{to}/{SONG}")), (REVISION, "one".into())], Body::from_stream(body)).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        read(&base, Some("bytes=0-1")).await;
+
+        let open = |range: String| {
+            let base = base.clone();
+            async move { reqwest::Client::new().get(format!("{base}/audio/7?token=t")).header("range", range).send().await.unwrap() }
+        };
+        // The player goes on taking what it asked for before the jump.
+        let mut old = open(format!("bytes=65536-{}", SONG - 1)).await;
+        let taken = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&taken);
+        tokio::spawn(async move { while let Ok(Some(chunk)) = old.chunk().await { count.fetch_add(chunk.len() as u64, Ordering::SeqCst); } });
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        let before = taken.load(Ordering::SeqCst);
+        assert!(before > 0, "the first request runs");
+
+        let began = Instant::now();
+        let mut jump = open(format!("bytes={JUMP}-{}", SONG - 1)).await;
+        let mut got = 0;
+        while got < 700_000 { got += jump.chunk().await.unwrap().unwrap().len() }
+        let took = began.elapsed();
+        // 700 KB take 560 ms alone and twice that beside the other request.
+        assert!(took < Duration::from_millis(850), "{took:?}, and {} bytes went to the place it left", taken.load(Ordering::SeqCst) - before);
+        drop(jump);
+        let paused = taken.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert!(taken.load(Ordering::SeqCst) > paused, "the first request goes on when the jump is served");
     }
 
     /// The page reports the rows on screen as they appear, so one screen can come in several requests.
