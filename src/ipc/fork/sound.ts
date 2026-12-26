@@ -1,0 +1,169 @@
+/**
+ * Plays a song's samples as they come from the host (`sound.rs`), for the preview.
+ *
+ * An `<audio>` element waits 0.3 to 4 seconds before a long song sounds, even with its first bytes at hand. This one
+ * starts as soon as `START` of sound is there.
+ */
+
+export const RATE = 44_100;
+/** Two channels of 16 bits. */
+const FRAME = 4;
+export const KIND = "audio/x-rbxport-sound";
+/** Seconds of sound held before it starts, or goes on after it ran dry: a lost packet on a slow line costs about as much. */
+const START = 0.2;
+/** Seconds held ahead of the playhead. No more is taken, so nothing is fetched that nobody plays. */
+const AHEAD = 20;
+/** The output sleeps this long after the last play, as an open one keeps the Mac's audio awake. */
+const SLEEP_MS = 60_000;
+
+/** The host cannot give this song's samples, so the file has to be played. */
+export class NoSamples extends Error {}
+
+interface Play {
+  /** The song's frame that `began` stands for. */
+  frame: number;
+  /** When `frame` sounds, on the output's clock, or null while it waits for sound. */
+  began: number | null;
+  /** The song's frame after the last one put on the clock. */
+  next: number;
+  total: number;
+  over: boolean;
+  stop: AbortController;
+  sources: Set<AudioBufferSourceNode>;
+}
+
+export interface SoundPlayer {
+  /** Resolves when it sounds. `lost` is told when it breaks off later. */
+  play: (url: string, positionMs: number, lost: (error: Error) => void) => Promise<void>;
+  stop: () => void;
+  state: () => { playing: boolean; positionMs: number; durationMs: number };
+}
+
+export function createSoundPlayer(output: () => AudioContext = () => new AudioContext({ sampleRate: RATE, latencyHint: "interactive" })): SoundPlayer {
+  let context: AudioContext | null = null;
+  let current: Play | null = null;
+  let sleep: ReturnType<typeof setTimeout> | undefined;
+
+  const position = (play: Play): number => {
+    if (play.began === null || context === null) return play.frame;
+    const heard = context.currentTime - (context.outputLatency || 0) - play.began;
+    return Math.min(play.next, play.frame + Math.max(0, heard) * RATE);
+  };
+
+  const end = (play: Play) => {
+    if (play.over) return;
+    play.frame = position(play);
+    play.began = null;
+    play.over = true;
+    play.stop.abort();
+    for (const source of play.sources) source.stop();
+    play.sources.clear();
+    clearTimeout(sleep);
+    sleep = setTimeout(() => void context?.suspend(), SLEEP_MS);
+  };
+
+  /** Puts samples on the clock right behind the last ones, or starts the clock anew if those are over. */
+  const put = (play: Play, to: AudioContext, samples: Int16Array) => {
+    const frames = samples.length / 2;
+    const buffer = to.createBuffer(2, frames, RATE);
+    for (let channel = 0; channel < 2; channel += 1) {
+      const into = buffer.getChannelData(channel);
+      for (let at = 0; at < frames; at += 1) into[at] = (samples[at * 2 + channel] ?? 0) / 32_768;
+    }
+    const now = to.currentTime + 0.005;
+    if (play.began === null || play.began + (play.next - play.frame) / RATE < now) {
+      play.began = now;
+      play.frame = play.next;
+    }
+    const source = to.createBufferSource();
+    source.buffer = buffer;
+    source.connect(to.destination);
+    source.onended = () => {
+      play.sources.delete(source);
+      if (play.sources.size === 0 && play.next >= play.total && !play.over) {
+        play.frame = play.total;
+        play.next = play.total;
+        end(play);
+      }
+    };
+    source.start(play.began + (play.next - play.frame) / RATE);
+    play.sources.add(source);
+    play.next += frames;
+  };
+
+  /** What sounds later than now, in seconds. */
+  const ahead = (play: Play, to: AudioContext) => (play.began === null ? 0 : play.began + (play.next - play.frame) / RATE - to.currentTime);
+
+  const run = async (play: Play, to: AudioContext, url: string, sounds: () => void) => {
+    // Bytes that came and are not on the clock yet.
+    let waiting = new Uint8Array(0);
+    let asked = play.next;
+    const flush = (last: boolean) => {
+      const frames = Math.floor(waiting.length / FRAME);
+      if (frames === 0 || (!last && ahead(play, to) <= 0 && frames < START * RATE)) return;
+      put(play, to, new Int16Array(waiting.buffer.slice(waiting.byteOffset, waiting.byteOffset + frames * FRAME)));
+      waiting = waiting.slice(frames * FRAME);
+      sounds();
+    };
+    while (!play.over && asked < play.total) {
+      const response = await fetch(url, { headers: { range: `bytes=${asked * FRAME}-` }, signal: play.stop.signal });
+      if (response.headers.get("content-type") !== KIND) throw new NoSamples();
+      const size = Number(/\/(\d+)$/.exec(response.headers.get("content-range") ?? "")?.[1]);
+      if (response.status !== 206 || !(size > 0) || !response.body) throw new NoSamples();
+      play.total = Math.floor(size / FRAME);
+      // An answer ends where the part that is held here ends, and the next question goes on from there.
+      const reader = response.body.getReader();
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        got += value.length;
+        const joined = new Uint8Array(waiting.length + value.length);
+        joined.set(waiting);
+        joined.set(value, waiting.length);
+        waiting = joined;
+        flush(asked * FRAME + got >= play.total * FRAME);
+        while (!play.over && ahead(play, to) > AHEAD) await new Promise((go) => setTimeout(go, 250));
+        if (play.over) return;
+      }
+      if (got < FRAME) throw new Error("The host sent no sound.");
+      asked += Math.floor(got / FRAME);
+      waiting = waiting.slice(0, waiting.length - (got % FRAME));
+    }
+    flush(true);
+  };
+
+  return {
+    play: async (url, positionMs, lost) => {
+      if (current) end(current);
+      clearTimeout(sleep);
+      const to = (context ??= output());
+      const from = Math.max(0, Math.round((positionMs / 1000) * RATE));
+      const play: Play = { frame: from, began: null, next: from, total: Infinity, over: false, stop: new AbortController(), sources: new Set() };
+      current = play;
+      if (to.state !== "running") await to.resume();
+      await new Promise<void>((resolve, reject) => {
+        let sounding = false;
+        run(play, to, url, () => { sounding = true; resolve(); }).then(
+          () => { resolve(); if (!sounding) end(play); },
+          (error: unknown) => {
+            // Stopped, or another play took its place: nobody waits for this one.
+            if (play.over) { resolve(); return; }
+            const why = error instanceof Error ? error : new Error(String(error));
+            end(play);
+            if (sounding) lost(why);
+            else reject(why);
+          },
+        );
+      });
+    },
+    stop: () => {
+      if (current) end(current);
+    },
+    state: () => ({
+      playing: current !== null && !current.over,
+      positionMs: current ? (position(current) / RATE) * 1000 : 0,
+      durationMs: current && Number.isFinite(current.total) ? (current.total / RATE) * 1000 : 0,
+    }),
+  };
+}

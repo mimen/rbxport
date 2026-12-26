@@ -16,6 +16,7 @@ pub mod near;
 pub mod once;
 pub mod server;
 pub mod settings;
+pub mod sound;
 pub mod steady;
 pub mod usb;
 

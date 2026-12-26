@@ -347,7 +347,7 @@ type ViewOpened = Pick<ViewHandle, "viewId" | "len" | "gen">;
 const warm = createWarmer((tracks) => {
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
-  if (host && base) void fetch(`${base}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token }) }).catch(() => {});
+  if (host && base) void fetch(`${base}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token, sound: true }) }).catch(() => {});
 });
 
 async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
@@ -576,7 +576,7 @@ export function remoteSubscribe<T>(event: string, listener: (payload: T) => void
 }
 
 /** Synchronous for `<img src>`; `boot.ts` waits for `reachHost` before the first render. */
-function mediaUrl(kind: "artwork" | "audio", trackId: string): string | undefined {
+function mediaUrl(kind: "artwork" | "audio" | "sound", trackId: string): string | undefined {
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
   if (!host || !base || !/^\d+$/.test(trackId)) return undefined;
@@ -589,10 +589,13 @@ export const remoteArtworkUrl = (trackId: string) => {
   return url && `${url}&again=`;
 };
 /** Each play has a name, so `near.rs` never goes on with another recording in the middle of one. */
-export const remoteAudioUrl = (trackId: string) => {
-  const url = mediaUrl("audio", trackId);
+const playUrl = (kind: "audio" | "sound", trackId: string) => {
+  const url = mediaUrl(kind, trackId);
   return url && `${url}&play=${crypto.randomUUID()}`;
 };
+export const remoteAudioUrl = (trackId: string) => playUrl("audio", trackId);
+/** The song's samples, for `sound.ts`. */
+export const remoteSoundUrl = (trackId: string) => playUrl("sound", trackId);
 
 /** Checks a host before it is saved: reachable, the token accepted, a build this one works with. */
 export async function probeHost(host: RemoteHost): Promise<HostBuild> {

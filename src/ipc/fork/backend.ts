@@ -4,7 +4,8 @@
  * here from the host's `/audio` rather than through the host's speakers.
  */
 import type { Backend, PreviewState } from "../types";
-import { HOST_ONLY_NOTE, remoteAudioUrl, remoteHost, remoteSubscribe } from "./remote";
+import { HOST_ONLY_NOTE, remoteAudioUrl, remoteHost, remoteSoundUrl, remoteSubscribe } from "./remote";
+import { createSoundPlayer, NoSamples } from "./sound";
 
 /** Each opens a file dialog on this machine for a path the host cannot read. */
 const DIALOGS = [
@@ -16,9 +17,14 @@ const DIALOGS = [
 const STALL_MS = 8000;
 
 function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewStop" | "previewState"> {
+  // Plays the song's samples. The element below plays the file where the host has none: an older one, or a song it
+  // cannot decode.
+  const sound = createSoundPlayer();
+  let sampled = false;
   const audio = new Audio();
   audio.preload = "auto";
   let track: string | null = null;
+  let asked = 0;
   let stall: ReturnType<typeof setTimeout> | undefined;
   let refuseStart: ((error: Error) => void) | null = null;
 
@@ -29,6 +35,7 @@ function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewS
     clearTimeout(stall);
     if (track === null) return;
     audio.pause();
+    sound.stop();
     if (refuseStart) refuseStart(new Error(message));
     else void tell(message, "Preview stopped");
     refuseStart = null;
@@ -47,14 +54,29 @@ function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewS
   return {
     previewPlay: async (trackId, positionMs) => {
       const src = remoteAudioUrl(trackId);
-      if (src === undefined) throw new Error("This track cannot be previewed from the host.");
+      const samples = remoteSoundUrl(trackId);
+      if (src === undefined || samples === undefined) throw new Error("This track cannot be previewed from the host.");
       track = trackId;
-      audio.src = src;
-      audio.currentTime = positionMs / 1000;
+      const mine = (asked += 1);
+      audio.pause();
       const refused = new Promise<never>((_, reject) => {
         refuseStart = reject;
       });
       waitForAudio();
+      sampled = true;
+      try {
+        await Promise.race([sound.play(samples, positionMs, (error) => { fail(error.message); }), refused]);
+        if (mine === asked) clearTimeout(stall);
+        return;
+      } catch (error) {
+        if (!(error instanceof NoSamples)) throw error;
+        if (mine !== asked) return;
+        sampled = false;
+      } finally {
+        if (sampled && mine === asked) refuseStart = null;
+      }
+      audio.src = src;
+      audio.currentTime = positionMs / 1000;
       try {
         await Promise.race([audio.play(), refused]);
       } finally {
@@ -63,10 +85,12 @@ function preview(tell: Backend["tell"]): Pick<Backend, "previewPlay" | "previewS
     },
     previewStop: () => {
       track = null;
+      asked += 1;
       audio.pause();
+      sound.stop();
       return Promise.resolve();
     },
-    previewState: (): Promise<PreviewState> => Promise.resolve({
+    previewState: (): Promise<PreviewState> => Promise.resolve(sampled ? { track, ...sound.state() } : {
       track,
       playing: track !== null && !audio.paused && !audio.ended,
       positionMs: audio.currentTime * 1000,

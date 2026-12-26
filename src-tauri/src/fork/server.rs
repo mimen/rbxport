@@ -71,6 +71,7 @@ pub fn router<R: Runtime>(ctx: Ctx<R>) -> Router {
         .route("/version", get(version::<R>))
         .route("/artwork/{track}", get(artwork::<R>))
         .route("/audio/{track}", get(audio::<R>))
+        .route("/sound/{track}", get(audio::<R>))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), authorized::<R>))
         // Music and covers are compressed already; the rest shrinks to about a sixth.
         .layer(CompressionLayer::new().compress_when(
@@ -390,9 +391,13 @@ async fn audio<R: Runtime>(State(ctx): State<Ctx<R>>, Path(track): Path<String>,
     if query_value(request.uri(), "rev").is_some_and(|theirs| Some(theirs) != revision) {
         return refuse(StatusCode::PRECONDITION_FAILED, "changed", "The file changed on the host.");
     }
-    match ServeFile::new(path).oneshot(request).await {
-        Ok(response) => {
-            let mut response = response.map(Body::new);
+    let answer = if request.uri().path().starts_with("/sound/") {
+        Ok(super::sound::sound(path, request.headers()).await)
+    } else {
+        ServeFile::new(path).oneshot(request).await.map(|response| response.map(Body::new))
+    };
+    match answer {
+        Ok(mut response) => {
             if let Some(kind) = response.headers_mut().get_mut(header::CONTENT_TYPE) {
                 *kind = super::near::playable(kind.clone());
             }

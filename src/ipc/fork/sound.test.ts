@@ -1,0 +1,176 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Backend } from "../types";
+import { remoteBackend } from "./backend";
+import { reachHost, remoteHost, setRemoteHost } from "./remote";
+import { createSoundPlayer, KIND, NoSamples, RATE } from "./sound";
+
+/** An output whose clock the test moves. Each source is ended by hand, as its end is an event of the output. */
+class Output {
+  static last: Output | undefined;
+  currentTime = 1;
+  outputLatency = 0;
+  state = "running";
+  destination = {};
+  started: { at: number; samples: Float32Array; onended: () => void; stopped: boolean }[] = [];
+  constructor() { Output.last = this; }
+  resume = () => { this.state = "running"; return Promise.resolve(); };
+  suspend = () => { this.state = "suspended"; return Promise.resolve(); };
+  createBuffer = (_: number, frames: number) => {
+    const channels = [new Float32Array(frames), new Float32Array(frames)];
+    return { getChannelData: (channel: number) => channels[channel] };
+  };
+  createBufferSource = () => {
+    const source = {
+      buffer: null as ReturnType<Output["createBuffer"]> | null, onended: () => {}, connect: () => {},
+      start: (at: number) => { this.started.push({ at, samples: source.buffer?.getChannelData(0) ?? new Float32Array(), onended: () => { source.onended(); }, stopped: false }); },
+      stop: () => { for (const one of this.started) one.stopped = true; },
+    };
+    return source;
+  };
+}
+const output = () => { if (!Output.last) throw new Error("nothing played yet"); return Output.last; };
+
+/** A song of `frames` frames, each with its own number as sample. An answer ends after `piece` bytes, as one that `near.rs` holds does. */
+const ranges: string[] = [];
+const song = (frames: number, piece: number) => (_: string, init?: RequestInit) => {
+  const range = String((init?.headers as Record<string, string>).range);
+  ranges.push(range);
+  const from = Number(/=(\d+)-/.exec(range)?.[1]);
+  const size = frames * 4;
+  const to = Math.min(size, from + piece);
+  const bytes = new Uint8Array(to - from);
+  const view = new DataView(bytes.buffer);
+  for (let at = 0; at + 4 <= bytes.length; at += 4) view.setInt16(at, ((from + at) / 4) % 30_000, true);
+  return Promise.resolve(new Response(bytes, { status: 206, headers: { "content-type": KIND, "content-range": `bytes ${from}-${to - 1}/${size}` } }));
+};
+const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+const player = () => createSoundPlayer(() => new Output() as unknown as AudioContext);
+const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise((go) => setImmediate(go)); };
+
+beforeEach(() => { vi.stubGlobal("fetch", fetch); });
+afterEach(() => { fetch.mockReset(); ranges.length = 0; Output.last = undefined; vi.unstubAllGlobals(); });
+
+describe("the preview's sound", () => {
+  it("begins at the place asked for and goes on without a gap", async () => {
+    fetch.mockImplementation(song(RATE * 3, 65_536));
+    const it = player();
+    await it.play("u", 1000, () => {});
+    await settle();
+    expect(ranges[0]).toBe(`bytes=${RATE * 4}-`);
+    expect(ranges[1]).toBe(`bytes=${RATE * 4 + 65_536}-`);
+    let [at, frame] = [output().started[0]?.at ?? 0, RATE];
+    for (const part of output().started) {
+      expect(part.at).toBeCloseTo(at, 6);
+      expect(part.samples[0]).toBeCloseTo((frame % 30_000) / 32_768, 6);
+      at += part.samples.length / RATE;
+      frame += part.samples.length;
+    }
+    expect(frame).toBe(RATE * 3);
+    output().currentTime += 0.505;
+    expect(it.state()).toMatchObject({ playing: true, durationMs: 3000 });
+    expect(it.state().positionMs).toBeCloseTo(1500, 0);
+  });
+
+  it("is over at the song's end", async () => {
+    fetch.mockImplementation(song(RATE, 1_000_000));
+    const it = player();
+    await it.play("u", 0, () => {});
+    await settle();
+    output().currentTime += 1.01;
+    for (const part of output().started) part.onended();
+    expect(it.state()).toEqual({ playing: false, positionMs: 1000, durationMs: 1000 });
+  });
+
+  it("takes twenty seconds ahead and no more", async () => {
+    fetch.mockImplementation(song(RATE * 300, 65_536));
+    const it = player();
+    await it.play("u", 0, () => {});
+    await settle(); await settle(); await settle();
+    const held = output().started.reduce((sum, part) => sum + part.samples.length, 0) / RATE;
+    expect(held).toBeGreaterThan(10);
+    expect(held).toBeLessThan(21);
+    it.stop();
+  });
+
+  it("waits where it ran dry, and goes on from there", async () => {
+    let more: (response: Response) => void = () => {};
+    const give = song(RATE * 10, 65_536);
+    fetch.mockImplementationOnce(give).mockImplementationOnce(() => new Promise((go) => { more = go; })).mockImplementation(give);
+    const it = player();
+    await it.play("u", 0, () => {});
+    await settle();
+    output().currentTime += 5;
+    const dry = (65_536 / 4 / RATE) * 1000;
+    expect(it.state().positionMs).toBeCloseTo(dry, 3);
+    more(await give("u", { headers: { range: "bytes=65536-" } }));
+    await settle();
+    expect(output().started[1]?.at).toBeGreaterThan(output().currentTime);
+    output().currentTime += 0.105;
+    expect(it.state().positionMs).toBeCloseTo(dry + 100, 0);
+  });
+
+  it("stops the last play when another begins", async () => {
+    fetch.mockImplementation(song(RATE * 3, 1_000_000));
+    const it = player();
+    await it.play("a", 0, () => {});
+    const first = output().started.length;
+    await it.play("b", 2000, () => {});
+    expect(output().started.slice(0, first).every((part) => part.stopped)).toBe(true);
+    expect(it.state().positionMs).toBeCloseTo(2000, 0);
+    it.stop();
+    expect(it.state().playing).toBe(false);
+  });
+
+  it("says when it breaks off later", async () => {
+    fetch.mockImplementationOnce(song(RATE * 3, 65_536)).mockImplementation(() => Promise.reject(new Error("gone")));
+    const lost = vi.fn();
+    const it = player();
+    await it.play("u", 0, lost);
+    await settle();
+    expect(lost).toHaveBeenCalledWith(new Error("gone"));
+    expect(it.state().playing).toBe(false);
+  });
+
+  it.each([[404, "application/json"], [415, "text/plain"], [206, "audio/mpeg"]])("leaves the song to the file's player on %i with %s", async (status, kind) => {
+    fetch.mockImplementation(() => Promise.resolve(new Response("x", { status, headers: { "content-type": kind } })));
+    await expect(player().play("u", 0, () => {})).rejects.toBeInstanceOf(NoSamples);
+  });
+});
+
+describe("the preview on a client", () => {
+  /** The file's player, as far as the preview uses it. */
+  class FakeAudio {
+    static last: FakeAudio;
+    src = ""; preload = ""; currentTime = 0; duration = 120; paused = true; ended = false; error = null;
+    constructor() { FakeAudio.last = this; }
+    addEventListener = () => {};
+    play = () => { this.paused = false; return Promise.resolve(); };
+    pause = () => { this.paused = true; };
+  }
+  const client = async (answer: typeof fetch) => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value), removeItem: (key: string) => store.delete(key) });
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { convertFileSrc: (path: string, scheme: string) => `${scheme}://localhost/${path}` } });
+    vi.stubGlobal("Audio", FakeAudio);
+    vi.stubGlobal("AudioContext", Output);
+    fetch.mockImplementation((url, init) => (url.endsWith("/forward") ? Promise.resolve(Response.json({ port: 50123 })) : url.endsWith("/reach") ? Promise.resolve(new Response(null, { status: 204 })) : answer(url, init)));
+    setRemoteHost({ url: "http://host.example.ts.net:48650/", token: "t0k" });
+    const host = remoteHost();
+    if (host) await reachHost(host);
+    return remoteBackend({ tell: vi.fn() } as unknown as Backend);
+  };
+
+  it("plays samples from a host that has them, and the file from one that does not", async () => {
+    const now = await client(vi.fn(song(RATE * 3, 1_000_000)));
+    await now.previewPlay("7", 1000);
+    expect(await now.previewState()).toMatchObject({ track: "7", playing: true, durationMs: 3000 });
+    expect(FakeAudio.last.src).toBe("");
+    await now.previewStop();
+    expect(await now.previewState()).toMatchObject({ track: null, playing: false });
+
+    const older = await client(vi.fn(() => Promise.resolve(new Response(null, { status: 404 }))));
+    await older.previewPlay("7", 1000);
+    expect(FakeAudio.last.src).toContain("/audio/7?token=t0k&play=");
+    expect(await older.previewState()).toEqual({ track: "7", playing: true, positionMs: 1000, durationMs: 120_000 });
+  });
+});
