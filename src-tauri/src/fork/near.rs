@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{any, get, post};
@@ -777,6 +777,7 @@ async fn what_became_of(client: &reqwest::Client, base: &str, edit: &str, mut he
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use axum::extract::Path;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use tower_http::services::ServeFile;
