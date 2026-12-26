@@ -15,6 +15,7 @@ class Output {
   constructor() { Output.last = this; }
   resume = () => { this.state = "running"; return Promise.resolve(); };
   suspend = () => { this.state = "suspended"; return Promise.resolve(); };
+  close = () => { this.state = "closed"; return Promise.resolve(); };
   createBuffer = (_: number, frames: number) => {
     const channels = [new Float32Array(frames), new Float32Array(frames)];
     return { getChannelData: (channel: number) => channels[channel] };
@@ -139,6 +140,62 @@ describe("the preview's sound", () => {
     expect(it.state().playing).toBe(false);
   });
 
+  it("takes a new output when the old one stands still, and gives up after three", async () => {
+    vi.useFakeTimers();
+    try {
+      fetch.mockImplementation(song(RATE * 300, 100_000_000));
+      const it = player();
+      const lost = vi.fn();
+      await it.play("u", 1000, lost);
+      const first = output();
+      first.currentTime += 1;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(output()).toBe(first);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(first.state).toBe("closed");
+      const second = output();
+      expect(second).not.toBe(first);
+      expect(second.started[0]?.samples[1]).toBeCloseTo(((Math.round(RATE * 1.995) + 1) % 30_000) / 32_768, 4);
+      expect(it.state().playing).toBe(true);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(lost).toHaveBeenCalledOnce();
+      expect(it.state().playing).toBe(false);
+      expect(output().state).toBe("closed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sounds from a new output when the old one never wakes, and ends at once when stopped meanwhile", async () => {
+    vi.useFakeTimers();
+    try {
+      fetch.mockImplementation(song(RATE * 300, 100_000_000));
+      const asleep = new Output();
+      asleep.state = "suspended";
+      asleep.resume = () => new Promise(() => {});
+      const outputs = [asleep, new Output()];
+      const it = createSoundPlayer(() => outputs.shift() as unknown as AudioContext);
+      const [sounds, lost] = [vi.fn(), vi.fn()];
+      void it.play("u", 0, lost).then(sounds);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(asleep.state).toBe("closed");
+      expect(output().started.length).toBeGreaterThan(0);
+      expect(sounds).toHaveBeenCalledOnce();
+      it.stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(lost).not.toHaveBeenCalled();
+      expect(outputs).toEqual([]);
+
+      const never = createSoundPlayer(() => asleep as unknown as AudioContext);
+      fetch.mockImplementation((_, init) => new Promise((__, reject) => { init?.signal?.addEventListener("abort", () => { reject(new Error("aborted")); }); }));
+      const play = never.play("u", 0, lost);
+      never.stop();
+      await play;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([[404, "application/json"], [415, "text/plain"], [206, "audio/mpeg"]])("leaves the song to the file's player on %i with %s", async (status, kind) => {
     fetch.mockImplementation(() => Promise.resolve(new Response("x", { status, headers: { "content-type": kind } })));
     await expect(player().play("u", 0, () => {})).rejects.toBeInstanceOf(NoSamples);
@@ -176,10 +233,15 @@ describe("the preview on a client", () => {
     try {
       await now.previewPlay("7", 0);
       await settle();
-      output().currentTime += 5;
-      await vi.advanceTimersByTimeAsync(6000);
+      const pass = async (seconds: number) => {
+        for (let second = 0; second < seconds; second += 1) {
+          output().currentTime += 1;
+          await vi.advanceTimersByTimeAsync(1000);
+        }
+      };
+      await pass(6);
       expect(await now.previewState()).toMatchObject({ playing: true });
-      await vi.advanceTimersByTimeAsync(4000);
+      await pass(4);
       expect(await now.previewState()).toMatchObject({ playing: false });
       expect(tell).toHaveBeenCalledWith("The host sent no audio for 8 seconds.", "Preview stopped");
     } finally {
