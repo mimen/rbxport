@@ -544,7 +544,9 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
             continue;
         }
         if coming.is_none() || pieces.index > index {
-            match near.ask(&track, &token, Some(&song), index * PIECE, None, true).await {
+            // No more than the player asked for, so the connection is free again right after.
+            let end = (last + 1) * PIECE;
+            match near.ask(&track, &token, Some(&song), index * PIECE, (end < song.size).then(|| end - 1), true).await {
                 Ok((_, response)) => {
                     coming = Some(response);
                     pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };

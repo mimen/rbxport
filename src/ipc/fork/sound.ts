@@ -11,8 +11,10 @@ const FRAME = 4;
 export const KIND = "audio/x-rbxport-sound";
 /** Seconds of sound held before it starts, or goes on after it ran dry: a lost packet on a slow line costs about as much. */
 const START = 0.2;
-/** Seconds held ahead of the playhead. No more is taken, so nothing is fetched that nobody plays. */
+/** Seconds held ahead of the playhead. No more is asked for, so little is fetched that nobody plays. */
 const AHEAD = 20;
+/** Seconds asked for at once. WebKit takes a whole answer as fast as it comes, however slowly it is read here. */
+const PART = 5;
 /** The output sleeps this long after the last play, as an open one keeps the Mac's audio awake. */
 const SLEEP_MS = 60_000;
 
@@ -108,7 +110,11 @@ export function createSoundPlayer(output: () => AudioContext = () => new AudioCo
       sounds();
     };
     while (!play.over && asked < play.total) {
-      const response = await fetch(url, { headers: { range: `bytes=${asked * FRAME}-` }, signal: play.stop.signal });
+      while (ahead(play, to) + PART > AHEAD) {
+        await new Promise((go) => setTimeout(go, 250));
+        if (play.over) return;
+      }
+      const response = await fetch(url, { headers: { range: `bytes=${asked * FRAME}-${(asked + PART * RATE) * FRAME - 1}` }, signal: play.stop.signal });
       if (response.headers.get("content-type") !== KIND) throw new NoSamples();
       const size = Number(/\/(\d+)$/.exec(response.headers.get("content-range") ?? "")?.[1]);
       if (response.status !== 206 || !(size > 0) || !response.body) throw new NoSamples();
@@ -125,7 +131,6 @@ export function createSoundPlayer(output: () => AudioContext = () => new AudioCo
         joined.set(value, waiting.length);
         waiting = joined;
         flush(asked * FRAME + got >= play.total * FRAME);
-        while (!play.over && ahead(play, to) > AHEAD) await new Promise((go) => setTimeout(go, 250));
         if (play.over) return;
       }
       if (got < FRAME) throw new Error("The host sent no sound.");

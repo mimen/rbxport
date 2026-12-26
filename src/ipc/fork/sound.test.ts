@@ -35,9 +35,10 @@ const ranges: string[] = [];
 const song = (frames: number, piece: number) => (_: string, init?: RequestInit) => {
   const range = String((init?.headers as Record<string, string>).range);
   ranges.push(range);
-  const from = Number(/=(\d+)-/.exec(range)?.[1]);
+  const [, first, last] = /=(\d+)-(\d*)/.exec(range) ?? [];
+  const from = Number(first);
   const size = frames * 4;
-  const to = Math.min(size, from + piece);
+  const to = Math.min(size, from + piece, last ? Number(last) + 1 : size);
   const bytes = new Uint8Array(to - from);
   const view = new DataView(bytes.buffer);
   for (let at = 0; at + 4 <= bytes.length; at += 4) view.setInt16(at, ((from + at) / 4) % 30_000, true);
@@ -56,8 +57,8 @@ describe("the preview's sound", () => {
     const it = player();
     await it.play("u", 1000, () => {});
     await settle();
-    expect(ranges[0]).toBe(`bytes=${RATE * 4}-`);
-    expect(ranges[1]).toBe(`bytes=${RATE * 4 + 65_536}-`);
+    expect(ranges[0]).toMatch(`bytes=${RATE * 4}-`);
+    expect(ranges[1]).toMatch(`bytes=${RATE * 4 + 65_536}-`);
     let [at, frame] = [output().started[0]?.at ?? 0, RATE];
     for (const part of output().started) {
       expect(part.at).toBeCloseTo(at, 6);
@@ -81,14 +82,21 @@ describe("the preview's sound", () => {
     expect(it.state()).toEqual({ playing: false, positionMs: 1000, durationMs: 1000 });
   });
 
-  it("takes twenty seconds ahead and no more", async () => {
-    fetch.mockImplementation(song(RATE * 300, 65_536));
+  // WebKit takes a whole answer at once, however slowly the page reads it.
+  it.each([65_536, 100_000_000])("asks for twenty seconds ahead and no more, with answers of up to %i bytes", async (piece) => {
+    let given = 0;
+    const give = song(RATE * 300, piece);
+    fetch.mockImplementation(async (url, init) => {
+      const answer = await give(url, init);
+      const [, from, to] = /(\d+)-(\d+)/.exec(answer.headers.get("content-range") ?? "") ?? [];
+      given += Number(to) - Number(from) + 1;
+      return answer;
+    });
     const it = player();
     await it.play("u", 0, () => {});
-    await settle(); await settle(); await settle();
-    const held = output().started.reduce((sum, part) => sum + part.samples.length, 0) / RATE;
-    expect(held).toBeGreaterThan(10);
-    expect(held).toBeLessThan(21);
+    for (let i = 0; i < 6; i += 1) await settle();
+    expect(given / 4 / RATE).toBeGreaterThan(10);
+    expect(given / 4 / RATE).toBeLessThan(21);
     it.stop();
   });
 
