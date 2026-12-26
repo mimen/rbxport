@@ -101,8 +101,8 @@ export function createRowStore(get: Get) {
   };
 }
 
-/** At most one screen's worth of rows warmed at once, keeping slow-line fetches small. */
-const WARM_WINDOW = 32;
+/** Songs of one report, as many as `WARM_LIMIT` in `near.rs`. The list also shows rows below the screen, after those on it, so with less room the top of the screen falls out. */
+const WARM_WINDOW = 96;
 
 /** Tells the forward which songs are on screen, once scrolling settles. */
 export function createWarmer(

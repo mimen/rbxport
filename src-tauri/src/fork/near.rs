@@ -25,16 +25,17 @@ use super::fetch;
 
 /// Songs are fetched and kept in pieces of this size.
 const PIECE: u64 = 64 * 1024;
-/// Warmed songs at once, few enough that the first ones finish soon on a slow line.
-const WARMING: usize = 6;
+/// Warmed songs at once: enough that a slow line is never idle between two questions, few enough that the first ones
+/// finish soon.
+const WARMING: usize = 10;
 /// Songs remembered, the least recently used forgotten first.
 const SONGS: usize = 200;
 /// Preview bytes kept at once; leaves plenty of headroom under the client's 20 GB limit.
 const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Pieces of one song kept in memory when this Mac's disk takes no more, enough for any one chunk from the host.
 const UNWRITTEN: usize = 32;
-/// Songs on one screen, and the most that are warmed for it.
-const WARM_LIMIT: usize = 32;
+/// The most songs that wait to be warmed: a tall screen, and the rows the page keeps ready below it.
+const WARM_LIMIT: usize = 96;
 const ANSWER: Duration = Duration::from_secs(10);
 /// Before a question that failed is asked again, and before a player hears that it is refused.
 const REFUSAL: Duration = Duration::from_millis(300);
@@ -883,11 +884,11 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(warmed(0..20), 20, "one screen in two requests");
 
-        show(100..132).await.unwrap();
-        show(200..232).await.unwrap();
+        show(100..196).await.unwrap();
+        show(200..296).await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(warmed(200..232), 32, "the screen it stopped at");
-        assert!(warmed(100..132) <= 2 * WARMING, "{} songs scrolled past", warmed(100..132));
+        assert_eq!(warmed(200..296), 96, "the screen it stopped at");
+        assert!(warmed(100..196) <= 2 * WARMING, "{} songs scrolled past", warmed(100..196));
     }
 
     /// WebKit starts a WAV, AIFF or MP4 only once it has seen the end of the file.

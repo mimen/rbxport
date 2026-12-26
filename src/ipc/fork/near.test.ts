@@ -104,9 +104,13 @@ it("names each song on screen once, after scrolling settles, capped to one view"
   warm("2");
   expect(send.mock.calls).toEqual([[["2", "1"]]]);
 
-  for (let i = 10; i < 60; i++) warm(String(i));
+  // 28 rows on screen and 15 kept ready below them, as the judge's window has it. The top ones count most.
+  const screen = Array.from({ length: 43 }, (_, i) => String(100 + i));
+  screen.forEach(warm);
   run();
-  expect(send.mock.calls[1]?.[0]).toHaveLength(32);
-  expect(send.mock.calls[1]?.[0]?.[0]).toBe("28");
-  expect(send.mock.calls[1]?.[0]?.[31]).toBe("59");
+  expect(send.mock.calls[1]?.[0]).toEqual(screen);
+
+  for (let i = 200; i < 350; i++) warm(String(i));
+  run();
+  expect(send.mock.calls[2]?.[0]).toEqual(Array.from({ length: 96 }, (_, i) => String(254 + i)));
 });
