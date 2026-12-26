@@ -445,27 +445,26 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
         let mut to = to;
         // The first piece decides whether this is still the song that was warmed.
         let mut failures = 0;
-        let first = match song.piece(from / PIECE) {
+        let (first, coming) = match song.piece(from / PIECE) {
             Some(piece) => {
                 // The answer ends where what is held ends, and the player asks for what it needs next. On an
                 // answer that stops coming it would first wait 50 ms.
                 if let Some(gap) = (from / PIECE..=to / PIECE).find(|index| !song.has(*index)).filter(|_| !whole) {
                     to = gap * PIECE - 1;
                 }
-                piece
+                (Some(piece), None)
             }
+            // One question for all that is wanted from here on: each takes a trip to the host and back.
             None => match loop {
-                match near.hold(&key, &track, &token, from / PIECE, from / PIECE, true).await {
+                let end = (to / PIECE + 1) * PIECE;
+                match near.ask(&track, &token, Some(&song), from / PIECE * PIECE, (end < song.size).then(|| end - 1), true).await {
                     // Outlasts a line that breaks for a moment, as `play` does.
                     Err(Lost::Gone) if failures < 3 => failures += 1,
                     came => break came,
                 }
                 tokio::time::sleep(REFUSAL).await;
             } {
-                Ok(song) => match song.piece(from / PIECE) {
-                    Some(piece) => piece,
-                    None => return unreachable(),
-                },
+                Ok((_, response)) => (None, Some(response)),
                 Err(Lost::Replaced) => {
                     near.forget(&key);
                     continue;
@@ -478,7 +477,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
             return StatusCode::GONE.into_response();
         }
         let (send, receive) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
-        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, send));
+        tauri::async_runtime::spawn(play(Arc::clone(&near), Arc::clone(&song), track.clone(), token.clone(), key.clone(), from, to, first, coming, send));
         let body = Body::from_stream(futures_util::stream::unfold(receive, |mut receive| async move { receive.recv().await.map(|item| (item, receive)) }));
         let mut response = Response::new(body);
         *response.status_mut() = if whole { StatusCode::OK } else { StatusCode::PARTIAL_CONTENT };
@@ -502,7 +501,7 @@ async fn answer(State(near): State<Arc<Near>>, Path(track): Path<String>, reques
 /// it. It goes no faster than the player takes it, so nothing is fetched that
 /// nobody plays.
 #[allow(clippy::too_many_arguments)]
-async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Bytes, send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, key: String, from: u64, to: u64, first: Option<Bytes>, coming: Option<reqwest::Response>, send: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
     let cut = |index: u64, piece: &Bytes| {
         let start = index * PIECE;
         let a = usize::try_from(from.saturating_sub(start)).unwrap_or(0).min(piece.len());
@@ -510,8 +509,7 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
         piece.slice(a..b.max(a))
     };
     let (mut index, last) = (from / PIECE, to / PIECE);
-    let mut piece = Some(first);
-    let mut coming: Option<reqwest::Response> = None;
+    let (mut piece, mut coming) = (first, coming);
     let mut pieces = Pieces { song: Arc::clone(&song), index, waiting: Vec::new() };
     let mut failures = 0;
     near.check(&song, &track, &token, &key);
