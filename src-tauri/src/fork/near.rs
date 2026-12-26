@@ -868,6 +868,40 @@ mod tests {
         assert_eq!(warmed.status(), StatusCode::NO_CONTENT);
     }
 
+    /// Each question to the host takes a trip there and back, and a jump is only heard once its answer flows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jump_asks_the_host_once() {
+        const TRIP: Duration = Duration::from_millis(200);
+        let bytes: Arc<Vec<u8>> = Arc::new((0..2_000_000_u32).map(|n| (n / 3) as u8).collect());
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (song, seen) = (Arc::clone(&bytes), Arc::clone(&asked));
+        let app = Router::new().route("/audio/{track}", get(move |headers: HeaderMap| {
+            let (song, seen) = (Arc::clone(&song), Arc::clone(&seen));
+            async move {
+                let (from, to) = range(&headers, song.len() as u64).unwrap();
+                // Whether it is still the same song is asked beside the player, who doesn't wait for that.
+                if (from, to) != (0, 0) { seen.lock().push(headers["range"].to_str().unwrap().to_owned()) }
+                tokio::time::sleep(TRIP).await;
+                (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {from}-{to}/{}", song.len())), (REVISION.into(), "one".into())], song[from as usize..=to as usize].to_vec())
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        read(&base, Some("bytes=0-1")).await;
+        asked.lock().clear();
+
+        let began = Instant::now();
+        let (status, got) = read(&base, Some("bytes=1000000-1399999")).await;
+        let took = began.elapsed();
+        assert_eq!((status, got.as_slice()), (StatusCode::PARTIAL_CONTENT, &bytes[1_000_000..1_400_000]));
+        // A question that is slow to be answered is asked once more, beside the first (`soonest`).
+        let mut asked = asked.lock().clone();
+        asked.dedup();
+        assert_eq!(asked, ["bytes=983040-1441791"]);
+        assert!(took < TRIP * 2, "{took:?} for one trip of {TRIP:?}");
+    }
+
     /// The page reports the rows on screen as they appear, so one screen can come in several requests.
     #[tokio::test(flavor = "multi_thread")]
     async fn songs_still_on_screen_are_warmed_from_the_top_and_those_scrolled_past_are_not() {
