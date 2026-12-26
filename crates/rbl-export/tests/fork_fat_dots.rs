@@ -93,7 +93,8 @@ fn a_fat32_stick_passes_the_macs_check_after_syncs_and_a_clean_eject() {
         assert_eq!(covers.is_dir(), !what.contains("first") && !what.contains("covers"), "{what}");
         let song = |artist: &str| at.join(format!("Contents/{artist} 5/Album 5/t005.mp3")).is_file();
         // With room a renamed song has its old name too until the libraries have switched.
-        let two = sync(&at, tracks, || [song("Artist"), song("Another"), song("A third")].iter().filter(|there| **there).count() == 2);
+        // The newest name is looked for first. The other way round, a song renamed between two looks would count twice.
+        let two = sync(&at, tracks, || [song("A third"), song("Another"), song("Artist")].iter().filter(|there| **there).count() == 2);
         println!("{what}: two names at once {two}, {} MB free", fs2::available_space(&at).unwrap() >> 20);
         assert_eq!(two, what == "5 songs renamed");
         // No force: as a person ejects it.
