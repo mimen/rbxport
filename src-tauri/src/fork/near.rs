@@ -127,6 +127,9 @@ impl Usual {
 
 /// How often one question is asked at most while no answer to it has begun.
 const ASKS: usize = 5;
+/// The same for a call that changes nothing. The page makes several in a row before it shows a list, and one held up by
+/// Wi-Fi holds up all after it.
+const CALLS: usize = 3;
 /// How often it is asked right away when a player has little in hand, as after
 /// a press on play or a jump. Home Wi-Fi holds up one question in four for over a tenth of a
 /// second, and all three of them one time in fifty.
@@ -145,6 +148,8 @@ pub struct Near {
     /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
     shown: Mutex<Vec<String>>,
     usual: Usual,
+    /// The same for calls: the host works on some of them before it answers.
+    usual_call: Usual,
 }
 
 /// Why a song could not be read from the host.
@@ -169,6 +174,7 @@ impl Near {
             warm: Arc::new(tokio::sync::Semaphore::new(WARMING)),
             shown: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
+            usual_call: Usual(AtomicU64::new(80_000)),
         })
     }
 
@@ -233,7 +239,7 @@ impl Near {
     /// half a second, and seldom the next. So one that is late is asked again
     /// beside the first, over another connection, and the answer that begins
     /// first is taken. The others are broken off.
-    async fn soonest(&self, at_once: usize, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    async fn soonest(usual: &Usual, at_once: usize, asks: usize, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
         let since = Instant::now();
         let mut asked: futures_util::stream::FuturesUnordered<_> = (0..at_once).map(|_| question().send()).collect();
         let mut times = at_once;
@@ -241,13 +247,13 @@ impl Near {
             tokio::select! {
                 Some(answer) = asked.next() => {
                     if answer.is_ok() {
-                        self.usual.saw(since.elapsed());
+                        usual.saw(since.elapsed());
                     }
                     if answer.is_ok() || asked.is_empty() {
                         return answer;
                     }
                 }
-                () = tokio::time::sleep(self.usual.late()), if times < ASKS => {
+                () = tokio::time::sleep(usual.late()), if times < asks => {
                     times += 1;
                     asked.push(question().send());
                 }
@@ -265,7 +271,7 @@ impl Near {
         let range = format!("bytes={from}-{}", to.map_or(String::new(), |to| to.to_string()));
         let question = || client.get(format!("{}/{track}", self.base)).query(&query).header("range", &range);
         let plays_on = song.is_some_and(|song| from >= IN_HAND * PIECE && (from / PIECE - IN_HAND..from / PIECE).all(|index| song.has(index)));
-        let sent = async { if awaited { self.soonest(if plays_on { 1 } else { AT_ONCE }, question).await } else { question().send().await } };
+        let sent = async { if awaited { Self::soonest(&self.usual, if plays_on { 1 } else { AT_ONCE }, ASKS, question).await } else { question().send().await } };
         let response = tokio::time::timeout(ANSWER, sent).await.map_err(|_| Lost::Gone)?.map_err(|_| Lost::Gone)?;
         match response.status() {
             StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE => return Err(Lost::Replaced),
@@ -340,7 +346,7 @@ impl Near {
     async fn end(&self, track: &str, token: &str) -> Option<(String, u64, Bytes)> {
         let client = CLIENT.as_ref()?;
         let question = || client.get(format!("{}/{track}", self.base)).query(&[("token", token)]).header("range", format!("bytes=-{}", 2 * PIECE));
-        let response = tokio::time::timeout(ANSWER, self.soonest(1, question)).await.ok()?.ok().filter(|response| response.status() == StatusCode::PARTIAL_CONTENT)?;
+        let response = tokio::time::timeout(ANSWER, Self::soonest(&self.usual, 1, ASKS, question)).await.ok()?.ok().filter(|response| response.status() == StatusCode::PARTIAL_CONTENT)?;
         let text = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
         let from = text("content-range")?.strip_prefix("bytes ")?.split('-').next()?.parse().ok()?;
         Some((text(REVISION).unwrap_or_default(), from, response.bytes().await.ok()?))
@@ -723,7 +729,16 @@ async fn pass(State(near): State<Arc<Near>>, request: Request) -> Response {
     }
     let path = parts.uri.path_and_query().map_or("/", axum::http::uri::PathAndQuery::as_str);
     let edit = headers.get(super::once::HEADER).and_then(|name| name.to_str().ok()).map(str::to_owned);
-    let sent = client.request(parts.method, format!("{}{path}", near.base)).headers(headers.clone()).body(body).send().await;
+    // The page names every call that may change something, so any other can be asked again.
+    let changes_nothing = edit.is_none() && ["/invoke/", "/rows/", "/version"].iter().any(|start| path.starts_with(start));
+    // The host keeps a list for each time it is told to open one. Under one name it opens one.
+    if changes_nothing && path == "/invoke/open_view" {
+        if let Ok(name) = HeaderValue::from_str(&format!("list.{}", uuid::Uuid::new_v4().simple())) {
+            headers.insert(super::once::HEADER, name);
+        }
+    }
+    let question = || client.request(parts.method.clone(), format!("{}{path}", near.base)).headers(headers.clone()).body(body.clone());
+    let sent = if changes_nothing { Near::soonest(&near.usual_call, 1, CALLS, question).await } else { question().send().await };
     match (sent, edit) {
         (Ok(response), None) => relay(response),
         (Err(_), None) => unreachable(),
@@ -1348,6 +1363,56 @@ mod tests {
         let (target, _) = dropping("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         let (status, said) = edit(&target).await;
         assert!(status == StatusCode::BAD_GATEWAY && said.contains("may have been made"), "{status} {said}");
+    }
+
+    /// A host whose first answer to each path takes `SLOW`, and what it was asked, with the name each question came under.
+    async fn holding_up_the_first() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        let app = Router::new().fallback(move |request: Request| {
+            let log = Arc::clone(&log);
+            async move {
+                let path = request.uri().path().to_owned();
+                let name = request.headers().get(super::super::once::HEADER).map_or(String::new(), |name| name.to_str().unwrap().to_owned());
+                let first = !log.lock().iter().any(|(seen, _)| *seen == path);
+                log.lock().push((path.clone(), name));
+                if first { tokio::time::sleep(SLOW).await }
+                axum::body::to_bytes(request.into_body(), 1000).await.unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (target, asked)
+    }
+    const SLOW: Duration = Duration::from_millis(1500);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_changes_nothing_is_asked_again_when_its_answer_is_late_and_no_other_is() {
+        let (target, asked) = holding_up_the_first().await;
+        let base = near(&target).await;
+        let client = reqwest::Client::new();
+        let names = |path: &str| asked.lock().iter().filter(|(seen, _)| seen == path).map(|(_, name)| name.clone()).collect::<Vec<_>>();
+        let call = |path: &str| client.post(format!("{base}{path}")).body("which").send();
+
+        let began = Instant::now();
+        assert_eq!(call("/invoke/track_details").await.unwrap().text().await.unwrap(), "which");
+        assert_eq!(client.get(format!("{base}/rows/3?from=0")).send().await.unwrap().status(), StatusCode::OK);
+        // Asked twice, a list would be opened twice, so the host has to know both for one.
+        assert_eq!(call("/invoke/open_view").await.unwrap().text().await.unwrap(), "which");
+        assert!(began.elapsed() < SLOW, "{:?} for three calls", began.elapsed());
+        assert!(names("/invoke/track_details").iter().all(String::is_empty));
+        let opened = names("/invoke/open_view");
+        assert!(opened.len() > 1 && !opened[0].is_empty() && opened.iter().all(|name| *name == opened[0]), "{opened:?}");
+        call("/invoke/open_view").await.unwrap();
+        assert_ne!(names("/invoke/open_view").last(), opened.first(), "another list");
+
+        // An edit goes once. So does a cover: many load together, and a slow line has no room for them twice.
+        let edit = client.post(format!("{base}/invoke/create_playlist")).header(super::super::once::HEADER, "run.1").body("{}").send();
+        let cover = client.get(format!("{base}/artwork/7")).send();
+        let (edit, cover) = tokio::join!(edit, cover);
+        assert_eq!((edit.unwrap().status(), cover.unwrap().status()), (StatusCode::OK, StatusCode::OK));
+        assert_eq!((names("/invoke/create_playlist"), names("/artwork/7").len()), (vec!["run.1".to_owned()], 1));
     }
 
     #[tokio::test(flavor = "multi_thread")]
