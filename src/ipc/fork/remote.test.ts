@@ -35,6 +35,19 @@ afterEach(() => {
   ran.length = 0;
 });
 
+it("has the songs on screen fetched ahead while waveforms of rows long scrolled past are still asked for", async () => {
+  hostAnswers(() => Promise.resolve(new Response(new Uint8Array(1))));
+  await reachHost({ url: "http://host.example.ts.net:48650", token: "t0k" });
+  const cover = (id: string) => ({ src: `${remoteArtworkUrl(id) ?? ""}?retry=1` });
+  ["1", "2", "3"].forEach(cover);
+  vi.stubGlobal("document", { images: [{ src: "data:," }, ...["7", "8", "7"].map(cover)] });
+  const invoke = withRemote(local);
+  for (let at = 0; at < 1500; at += 40) setTimeout(() => { void invoke("track_waveform", { trackId: "1" }); }, at);
+  const told = () => fetch.mock.calls.filter(([url]) => url.endsWith("/near/warm")).map(([, init]) => (JSON.parse(init?.body as string) as { tracks: string[] }).tracks);
+  await vi.waitFor(() => { expect(told()).toEqual([["7", "8"]]); }, { timeout: 1000 });
+  vi.stubGlobal("document", undefined);
+});
+
 describe("withRemote", () => {
   it("is upstream's own invoke with no host set", () => {
     setRemoteHost(null);

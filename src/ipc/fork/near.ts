@@ -104,15 +104,20 @@ export function createRowStore(get: Get) {
 /** Songs of one report, as many as `WARM_LIMIT` in `near.rs`. The list also shows rows below the screen, after those on it, so with less room the top of the screen falls out. */
 const WARM_WINDOW = 96;
 
-/** Tells the forward which songs are on screen, once scrolling settles. */
+/**
+ * Tells the forward which songs are on screen, once scrolling settles. `onScreen` reads them off the page, from the top.
+ * Where it finds none, the songs whose rows were told count, the latest `WARM_WINDOW`.
+ */
 export function createWarmer(
   send: (tracks: string[]) => void,
+  onScreen: () => string[] = () => [],
   later: (run: () => void) => () => void = (run) => {
     const timer = setTimeout(run, SETTLE_MS);
     return () => { clearTimeout(timer); };
   },
 ) {
   const waiting = new Set<string>();
+  /** The songs `near.rs` still has in hand, the latest last. It drops those before them, so one of them that comes back is told again. */
   const sent = new Set<string>();
   let cancel: (() => void) | null = null;
   return (track: unknown) => {
@@ -126,11 +131,13 @@ export function createWarmer(
     cancel?.();
     cancel = later(() => {
       cancel = null;
-      const batch = [...waiting];
+      const seen = onScreen().slice(0, WARM_WINDOW);
+      const batch = seen.length > 0 ? seen : [...waiting];
       waiting.clear();
       for (const id of batch) {
+        sent.delete(id);
         sent.add(id);
-        if (sent.size > 300) {
+        if (sent.size > WARM_WINDOW) {
           const oldest = sent.values().next().value;
           if (oldest !== undefined) sent.delete(oldest);
         }

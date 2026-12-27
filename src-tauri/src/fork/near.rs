@@ -6,7 +6,7 @@
 //! are kept as they pass, and the start of each song the page says it is
 //! showing (`POST /near/warm`) is fetched before anyone presses play.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -147,6 +147,8 @@ pub struct Near {
     warm: Arc<tokio::sync::Semaphore>,
     /// The songs the page showed last, at most `WARM_LIMIT`, the latest at the end.
     shown: Mutex<Vec<String>>,
+    /// Those of them that wait to be warmed: the latest report first, and each from the top of the screen.
+    waiting: Mutex<VecDeque<(String, Warm)>>,
     usual: Usual,
     /// The same for calls: the host works on some of them before it answers.
     usual_call: Usual,
@@ -195,6 +197,7 @@ impl Near {
             plays: Mutex::default(),
             warm: Arc::new(tokio::sync::Semaphore::new(WARMING)),
             shown: Mutex::default(),
+            waiting: Mutex::default(),
             usual: Usual(AtomicU64::new(80_000)),
             usual_call: Usual(AtomicU64::new(80_000)),
         })
@@ -612,7 +615,7 @@ async fn play(near: Arc<Near>, song: Arc<Song>, track: String, token: String, ke
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Warm {
     tracks: Vec<String>,
     token: String,
@@ -632,25 +635,42 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
         let past = shown.len().saturating_sub(WARM_LIMIT);
         shown.drain(..past);
     }
-    let (token, sound) = (asked.token, asked.sound);
-    tauri::async_runtime::spawn(async move {
-        // They wait in the order of the screen, the top first.
-        for track in tracks {
-            // A stick that is being filled needs the line more.
-            while fetch::filling(&near.base) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            let Ok(turn) = Arc::clone(&near.warm).acquire_owned().await else { return };
-            if near.shown.lock().contains(&track) {
-                let (near, token) = (Arc::clone(&near), token.clone());
-                tauri::async_runtime::spawn(async move {
-                    warm_one(&near, &track, &token, sound).await;
-                    drop(turn);
-                });
-            }
-        }
-    });
+    let told = Warm { tracks: Vec::new(), ..asked };
+    // What just came on screen may be played next. On a slow line it would wait seconds behind what is no longer there.
+    let mut waiting = near.waiting.lock();
+    waiting.retain(|(track, _)| !tracks.contains(track));
+    for track in tracks.into_iter().rev() {
+        waiting.push_front((track, told.clone()));
+    }
+    waiting.truncate(WARM_LIMIT);
+    for _ in 0..waiting.len().min(WARMING) {
+        // Taken and given back under this lock, so no song is left waiting without anybody at work.
+        let Ok(turn) = Arc::clone(&near.warm).try_acquire_owned() else { break };
+        tauri::async_runtime::spawn(warm_waiting(Arc::clone(&near), turn));
+    }
+    drop(waiting);
     StatusCode::NO_CONTENT
+}
+
+/// Warms one song after another until none waits.
+async fn warm_waiting(near: Arc<Near>, turn: tokio::sync::OwnedSemaphorePermit) {
+    let mut turn = Some(turn);
+    loop {
+        // A stick that is being filled needs the line more.
+        while fetch::filling(&near.base) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let next = {
+            let mut waiting = near.waiting.lock();
+            let next = waiting.pop_front();
+            if next.is_none() {
+                turn.take();
+            }
+            next
+        };
+        let Some((track, told)) = next else { return };
+        warm_one(&near, &track, &told.token, told.sound).await;
+    }
 }
 
 /// Fetches what a player needs of a song before it starts.
@@ -1071,6 +1091,33 @@ mod tests {
     }
 
     /// WebKit starts a WAV, AIFF or MP4 only once it has seen the end of the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_screen_shown_last_is_warmed_before_what_still_waits_of_the_one_before() {
+        let asked = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen = Arc::clone(&asked);
+        let app = Router::new().route("/audio/{track}", get(move |Path(track): Path<u32>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().push(track);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 0-9/10"), (REVISION, "one")], vec![0_u8; 10])
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        for screen in [100..140, 0..20_u32] {
+            let body = serde_json::json!({ "tracks": screen.map(|track| track.to_string()).collect::<Vec<_>>(), "token": "t" }).to_string();
+            reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(body).send().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let since = Instant::now();
+        while asked.lock().len() < 60 && since.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(10)).await }
+        let asked = asked.lock().clone();
+        assert_eq!(asked.len(), 60, "each once");
+        assert!(asked[WARMING..WARMING + 20].iter().all(|track| *track < 20), "{asked:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_warm_song_has_what_a_player_needs_to_start() {
         for (head, end) in [(&b"RIFF____WAVE"[..], 1), (b"FORM____AIFF", 1), (b"____ftypM4A ", 2), (b"ID3\x04\0\0\0\0\0\0", 0), (b"fLaC", 0)] {

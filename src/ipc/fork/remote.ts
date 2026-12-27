@@ -352,19 +352,24 @@ async function onList<T>(host: RemoteHost, command: string, args: InvokeArgs | u
 }
 /** What this needs of upstream's `ViewHandle`. */
 type ViewOpened = Pick<ViewHandle, "viewId" | "len" | "gen">;
+/** Songs whose cover the page has asked for. */
+const covered = new Set<string>();
+/** The songs whose covers are on the page now, from the top. */
+const onScreen = () => typeof document === "undefined" ? [] : [...new Set(Array.from(document.images, (image) => /\/artwork\/(\d+)\?/.exec(image.src)?.[1] ?? "").filter(Boolean))];
 const warm = createWarmer((tracks) => {
   const host = remoteHost();
   const base = host && forwarded.get(host.url);
   if (host && base) void fetch(`${base.sound}/near/warm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tracks, token: host.token, sound: true }) }).catch(() => {});
-});
+}, onScreen);
 
 async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
   if (command === "fetch_rows") {
     const rows = held.rows(argument(args, "viewId") as number, argument(args, "offset") as number, argument(args, "len") as number, argument(args, "extraColumns") as string[] | undefined);
     if (rows) return rows as T;
   }
-  // A row asks for its waveform once it stays on screen, so its song may be next.
-  if (command === "track_waveform") warm(argument(args, "trackId"));
+  // Without covers in the list, a row's waveform tells that it is on screen, and its song may be next. With them it
+  // tells nothing: on a slow line the waveforms of rows long scrolled past are asked for for seconds.
+  if (command === "track_waveform" && !covered.has(argument(args, "trackId") as string)) warm(argument(args, "trackId"));
   if (!changesNothing(command)) held.forget();
   const answer = await (argument(args, "viewId") === undefined ? callHost<T>(host, command, args) : onList<T>(host, command, args));
   if (!changesNothing(command)) held.forget();
@@ -591,8 +596,14 @@ function mediaUrl(kind: "artwork" | "audio" | "sound", trackId: string): string 
   return `${kind === "artwork" ? base.covers : base.sound}/${kind}/${trackId}?token=${encodeURIComponent(host.token)}`;
 }
 
-/** Upstream puts `?retry=1` behind the address to ask again, which must not become part of the token. */
+/**
+ * Upstream puts `?retry=1` behind the address to ask again, which must not become part of the token.
+ *
+ * Every row asks for this when it appears, so it also tells that the screen has changed.
+ */
 export const remoteArtworkUrl = (trackId: string) => {
+  covered.add(trackId);
+  warm(trackId);
   const url = mediaUrl("artwork", trackId);
   return url && `${url}&again=`;
 };

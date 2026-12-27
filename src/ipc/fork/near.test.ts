@@ -94,7 +94,7 @@ it("names each song on screen once, after scrolling settles, capped to one view"
   const send = vi.fn();
   let run: () => void = () => {};
   const cancelled = vi.fn();
-  const warm = createWarmer(send, (later) => {
+  const warm = createWarmer(send, undefined, (later) => {
     run = later;
     return cancelled;
   });
@@ -113,4 +113,23 @@ it("names each song on screen once, after scrolling settles, capped to one view"
   for (let i = 200; i < 350; i++) warm(String(i));
   run();
   expect(send.mock.calls[2]?.[0]).toEqual(Array.from({ length: 96 }, (_, i) => String(254 + i)));
+});
+
+it("names a screen again once the list came back to it, because the forward has dropped it by then", () => {
+  const send = vi.fn();
+  let run: () => void = () => {};
+  const warm = createWarmer(send, undefined, (later) => {
+    run = later;
+    return () => {};
+  });
+  const rows = (from: number, count: number) => Array.from({ length: count }, (_, i) => String(from + i));
+  const top = rows(0, 40);
+  for (const screen of [top, rows(500, 40), rows(900, 40)]) {
+    screen.forEach(warm);
+    run();
+  }
+  // The last two screens and part of the first are still in hand there.
+  top.forEach(warm);
+  run();
+  expect(send.mock.calls[3]?.[0]).toEqual(rows(0, 24));
 });
