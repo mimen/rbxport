@@ -52,7 +52,7 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src/ipc/invoke.ts` | Server mode: `tauriInvoke` wraps its function in `withRemote` |
 | `src/ipc/client.ts` | Server mode: `subscribe` takes host events, `getBackend` wraps the backend, native drag-out off on a client |
 | `src/ipc/artwork.ts` | Server mode: artwork from the host on a client |
-| `src/main.tsx` | Server mode: `import "./fork/boot"` |
+| `src/main.tsx` | Server mode: waits for `./fork/boot` before it imports the app |
 | `src/views/settings/Preferences.tsx` | Server mode: the Server pane |
 | `src/app/App.tsx` | Server mode: `useRestartWhenIdle` beside the updater, given the page's running jobs |
 | `src/store/useUpdater.ts` | Server mode: `useRecheck` looks for updates every hour while the app is open, by the same preference |

@@ -873,8 +873,6 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.18.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f02e8d0327b42d3e2e4ab2119af397344eb9fc54a34bf0ddeaa1277af8681f1"
 dependencies = [
  "alsa",
  "block2",
@@ -2370,11 +2368,22 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -3855,6 +3864,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4003,7 +4018,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rbl-analysis"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "rbl-anlz",
  "rbl-audio",
@@ -4021,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-anlz"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "dirs 5.0.1",
  "rbl-core",
@@ -4035,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-audio"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "mp3lame-encoder",
  "rbl-core",
@@ -4050,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-backup"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "crc32fast",
  "dirs 5.0.1",
@@ -4070,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-core"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -4088,7 +4103,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-db"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "base64 0.22.1",
  "blowfish",
@@ -4115,7 +4130,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-dbserver"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "socket2",
  "thiserror 2.0.20",
@@ -4124,7 +4139,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-deck"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "cc",
  "cpal",
@@ -4143,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-devices"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "dirs 5.0.1",
  "image",
@@ -4164,7 +4179,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-difftool"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "flate2",
  "rbl-db",
@@ -4178,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-export"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "blake3",
  "flate2",
@@ -4207,7 +4222,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-fakecdj"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "rbl-dbserver",
  "rbl-nfs",
@@ -4219,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-index"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "crc32fast",
  "icu_collator",
@@ -4238,7 +4253,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-link"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "alphatheta-connect",
  "core-foundation 0.10.1",
@@ -4265,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-nfs"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "if-addrs",
  "nix",
@@ -4278,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-onelibrary"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "flate2",
  "rbl-anlz",
@@ -4291,7 +4306,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-pdb"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "thiserror 2.0.20",
  "tracing",
@@ -4299,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "rbl-prolink"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "serde",
  "serde_json",
@@ -4310,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "rbxport"
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4323,6 +4338,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "if-addrs",
+ "image",
  "libc",
  "lofty",
  "midir",
@@ -4495,12 +4511,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams 0.4.2",
  "web-sys",
  "webpki-roots",
 ]
@@ -4540,7 +4558,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
+ "wasm-streams 0.5.0",
  "web-sys",
 ]
 
@@ -5908,6 +5926,7 @@ dependencies = [
  "minisign-verify",
  "osakit",
  "percent-encoding",
+ "reqwest 0.12.28",
  "reqwest 0.13.4",
  "rustls",
  "semver",
@@ -6841,6 +6860,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

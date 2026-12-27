@@ -84,7 +84,12 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 ureq = { version = "3", default-features = false }
 filetime = "0.2"
 
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+# Older WebKit cannot decode WebP covers. Convert only the served preview.
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
 # Isolated in-memory transport for the backend error telemetry regression test.
 sentry = { version = "0.46", default-features = false, features = ["test"] }
 # `test` gives a mock app, so the native menu can be built and inspected
