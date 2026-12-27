@@ -1,3 +1,4 @@
+import { randomUUID } from "@/compat/runtime";
 import { useLoadedTracks } from "@/store/useLoadedTracks";
 import type { LoadedTrack } from "@/ipc/types";
 import { ImportSkipsDialog } from "@/components/ImportSkipsDialog";
@@ -575,7 +576,7 @@ function AppBody() {
   const openSupport = useCallback(() => {
     void getBackend().then(backend => backend.openUrl("https://www.paypal.com/donate/?hosted_button_id=H6GGU8PHP8CJE")).catch(() => {});
   }, []);
-  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs } = prefs.preferences;
+  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs, rekordbox: rekordboxPrefs } = prefs.preferences;
   // Every write path reads this one flag: rekordbox holding the database,
   // or Library Protection in Preferences, refuse the same way.
   const backupJob = useBackupProgress();
@@ -753,7 +754,7 @@ function AppBody() {
     useCallback(() => {
       void getBackend().then((backend) => backend.reloadLibrary());
     }, []),
-    analysisPrefs,
+    prefs.preferences,
     analysisHeld,
   );
   useRestartWhenIdle(updater, exportRunning || syncing || ejectingDeviceId !== null || backupJob.progress.running || analysis.running); // fork: server-mode
@@ -1278,10 +1279,10 @@ function AppBody() {
       // belong to the information panel and arrive with the re-read.
       if (ROW_FIELDS.has(field)) showPending(id, { [field]: value });
       void runEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, analysis: analysisPrefs }, field)),
+        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, rekordbox: rekordboxPrefs }, field)),
       );
     },
-    [runEdit, showPending, refuseLoose, analysisPrefs, advancedPrefs],
+    [runEdit, showPending, refuseLoose, rekordboxPrefs, advancedPrefs],
   );
 
   // Tracks a playlist already holds: left out, added again, or asked about
@@ -1358,7 +1359,7 @@ function AppBody() {
           let added = 0;
           let processed = 0;
           // Every slice of this add is one step of Edit › Undo (#499).
-          const transaction = crypto.randomUUID();
+          const transaction = randomUUID();
           try {
             for (const slice of slices(trackIds, ADD_SLICE)) {
               if (signal.aborted) break;
@@ -1488,7 +1489,7 @@ function AppBody() {
             let processed = 0;
             // Every slice of this add is one step of Edit › Undo (#499); the
             // import before it is not in the history.
-            const transaction = crypto.randomUUID();
+            const transaction = randomUUID();
             for (const slice of slices(toAdd, ADD_SLICE)) {
               if (signal.aborted || allowDuplicates === null) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);

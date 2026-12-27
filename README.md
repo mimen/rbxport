@@ -11,6 +11,14 @@ feature set deliberately small, aiming for a faster, simpler user experience.
 
 Its scope is limited to library management, USB exporting, and PRO DJ LINK.
 
+## macOS compatibility
+
+One installer covers Intel and Apple silicon Macs. It requires macOS 10.13.6
+or later and refuses to install on anything older. **High Sierra support is
+experimental** and requires Safari 13.1.2.
+See [compatibility testing](docs/plans/older-macos-support.md) for the
+checks completed so far and remaining hardware tests.
+
 ## Project vision
 
 The core vision of rbxport is **fewer features**.

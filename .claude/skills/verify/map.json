@@ -39,7 +39,14 @@
       "when": "^scripts/fork/(csp|shapes)|^src/fork/|^src-tauri/src/|^crates/[^/]+/src/|^src-tauri/tauri\\.(fork\\.)?conf\\.json$",
       "cmd": ["node .claude/skills/verify/jobs/fork.mjs > \"$WORK/said\""],
       "list": "cat \"$WORK/said\" 2>/dev/null || true",
-      "expect": ["+4"]
+      "expect": ["+4"],
+      "misses": [
+        {
+          "paths": "^(src-tauri|crates/[^/]+)/src/",
+          "what": "what the Rust code does, only the names and types it sends",
+          "instead": "The crate's own tests do: cargo test -p <crate>"
+        }
+      ]
     }
   }
 }

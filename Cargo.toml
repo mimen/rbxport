@@ -3,7 +3,7 @@ members = ["src-tauri", "crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "1.14.1"
+version = "1.15.0-nightly.202612271930"
 edition = "2021"
 rust-version = "1.89"
 license = "GPL-2.0-or-later"
@@ -64,6 +64,8 @@ debug = 1
 strip = "none"
 
 [patch.crates-io]
+# Omit the macOS process-tap dependency on Intel (see vendor/cpal/README.rbxport.md).
+cpal = { path = "vendor/cpal" }
 # Keep macOS updater path quoting compatible with the current Tauri version.
 tauri-plugin-updater = { path = "vendor/tauri-plugin-updater" }
 # Let WebView2 deliver object messages to the dropped-file path listener.
