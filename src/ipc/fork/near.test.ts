@@ -74,6 +74,35 @@ describe("held rows", () => {
     expect(store.rows(1, 0, 1, [])).toBeNull();
   });
 
+  it("draws the first screen with the whole list, but does not wait long for it", async () => {
+    let answer: (response: Response) => void = () => {};
+    const store = createRowStore(() => new Promise((resolve) => { answer = resolve; }));
+    store.opened(1, 1200);
+    const first = store.coming(1, 0, 64, []);
+    const next = store.coming(1, 64, 64, []);
+    await settled();
+    answer(Response.json(Array.from({ length: 1200 }, (_, i) => ({ id: String(i) }))));
+    expect(await first).toHaveLength(64);
+    expect((await next)?.[0]).toEqual({ id: "64" });
+    expect(await store.coming(1, 1100, 64, [])).toHaveLength(64);
+
+    store.opened(2, 1200);
+    const began = Date.now();
+    expect(await store.coming(2, 0, 64, [])).toBeNull();
+    expect(Date.now() - began).toBeGreaterThan(300);
+    const later = Date.now();
+    expect(await store.coming(2, 900, 64, [])).toBeNull();
+    expect(Date.now() - later).toBeLessThan(100);
+  });
+
+  it("asks page by page at once when the list cannot come", async () => {
+    const store = createRowStore(() => Promise.resolve(new Response(null, { status: 404 })));
+    store.opened(1, 9000);
+    const began = Date.now();
+    expect(await store.coming(1, 0, 64, [])).toBeNull();
+    expect(Date.now() - began).toBeLessThan(100);
+  });
+
   it("leaves an older host to answer page by page", async () => {
     const get = vi.fn(() => Promise.resolve(new Response(null, { status: 404 })));
     const store = createRowStore(get);

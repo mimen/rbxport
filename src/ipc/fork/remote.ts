@@ -364,7 +364,7 @@ const warm = createWarmer((tracks) => {
 
 async function nearHost<T>(host: RemoteHost, command: string, args?: InvokeArgs): Promise<T> {
   if (command === "fetch_rows") {
-    const rows = held.rows(argument(args, "viewId") as number, argument(args, "offset") as number, argument(args, "len") as number, argument(args, "extraColumns") as string[] | undefined);
+    const rows = await held.coming(argument(args, "viewId") as number, argument(args, "offset") as number, argument(args, "len") as number, argument(args, "extraColumns") as string[] | undefined);
     if (rows) return rows as T;
   }
   // Without covers in the list, a row's waveform tells that it is on screen, and its song may be next. With them it

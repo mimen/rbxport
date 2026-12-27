@@ -28,8 +28,8 @@ use super::fetch;
 /// and no more than it must: on a slow line a screen of songs has to come in within two seconds.
 const PIECE: u64 = 48 * 1024;
 /// Warmed songs at once: enough that a slow line is never idle between two questions, few enough that the first ones
-/// finish soon.
-const WARMING: usize = 10;
+/// finish soon and little is in the way of what is wanted at once.
+const WARMING: usize = 6;
 /// Songs remembered, the least recently used forgotten first.
 const SONGS: usize = 200;
 /// Preview bytes kept at once; leaves plenty of headroom under the client's 20 GB limit.
@@ -139,6 +139,9 @@ const CALLS: usize = 3;
 /// a press on play or a jump. Home Wi-Fi holds up one question in four for over a tenth of a
 /// second, and all three of them one time in fifty.
 const AT_ONCE: usize = 3;
+/// How long covers and waveforms wait for rows at most, should a list never end.
+const ADORNS: Duration = Duration::from_secs(2);
+
 /// The road to one host.
 pub struct Near {
     base: String,
@@ -150,9 +153,13 @@ pub struct Near {
     shown: Mutex<Vec<String>>,
     /// Those of them that wait to be warmed: the latest report first, and each from the top of the screen.
     waiting: Mutex<VecDeque<(String, Warm)>>,
+    /// The rows of lists that are on their way to the page.
+    lists: tokio::sync::watch::Sender<usize>,
     usual: Usual,
     /// The same for calls: the host works on some of them before it answers.
     usual_call: Usual,
+    /// How long the rows of a list usually take to come whole.
+    usual_rows: Usual,
 }
 
 /// Why a song could not be read from the host.
@@ -199,8 +206,10 @@ impl Near {
             warm: Arc::new(tokio::sync::Semaphore::new(WARMING)),
             shown: Mutex::default(),
             waiting: Mutex::default(),
+            lists: tokio::sync::watch::Sender::new(0),
             usual: Usual(AtomicU64::new(80_000)),
             usual_call: Usual(AtomicU64::new(80_000)),
+            usual_rows: Usual(AtomicU64::new(200_000)),
         })
     }
 
@@ -266,8 +275,13 @@ impl Near {
     /// beside the first, over another connection, and the answer that begins
     /// first is taken. The others are broken off.
     async fn soonest(usual: &Usual, at_once: usize, asks: usize, question: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        Self::first(usual, at_once, asks, || question().send()).await
+    }
+
+    /// The same for any way to ask, such as one that waits for the whole answer.
+    async fn first<T, F: Future<Output = reqwest::Result<T>>>(usual: &Usual, at_once: usize, asks: usize, question: impl Fn() -> F) -> reqwest::Result<T> {
         let since = Instant::now();
-        let mut asked: futures_util::stream::FuturesUnordered<_> = (0..at_once).map(|_| question().send()).collect();
+        let mut asked: futures_util::stream::FuturesUnordered<_> = (0..at_once).map(|_| question()).collect();
         let mut times = at_once;
         loop {
             tokio::select! {
@@ -281,7 +295,7 @@ impl Near {
                 }
                 () = tokio::time::sleep(usual.late()), if times < asks => {
                     times += 1;
-                    asked.push(question().send());
+                    asked.push(question());
                 }
             }
         }
@@ -693,7 +707,24 @@ async fn warm(State(near): State<Arc<Near>>, Json(asked): Json<Warm>) -> StatusC
     StatusCode::NO_CONTENT
 }
 
-/// Warms one song after another until none waits.
+/// Rows on their way, until their last byte has come or nobody waits for them any more.
+struct List(Arc<Near>);
+
+impl List {
+    fn asked(near: &Arc<Near>) -> Self {
+        near.lists.send_modify(|lists| *lists += 1);
+        Self(Arc::clone(near))
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        self.0.lists.send_modify(|lists| *lists -= 1);
+    }
+}
+
+/// Warms one song after another until none waits. A list goes first: on a slow line its rows would stay empty for as long
+/// as the songs of the list before it take.
 async fn warm_waiting(near: Arc<Near>, turn: tokio::sync::OwnedSemaphorePermit) {
     let mut turn = Some(turn);
     loop {
@@ -710,7 +741,15 @@ async fn warm_waiting(near: Arc<Near>, turn: tokio::sync::OwnedSemaphorePermit) 
             next
         };
         let Some((track, told)) = next else { return };
-        warm_one(&near, &track, &told.token, told.sound).await;
+        let mut lists = near.lists.subscribe();
+        let _ = lists.wait_for(|lists| *lists == 0).await;
+        let given_up = tokio::select! {
+            () = warm_one(&near, &track, &told.token, told.sound) => false,
+            _ = lists.wait_for(|lists| *lists > 0) => true,
+        };
+        if given_up && near.shown.lock().contains(&track) {
+            near.waiting.lock().push_front((track, told));
+        }
     }
 }
 
@@ -821,9 +860,24 @@ async fn pass(State(near): State<Arc<Near>>, request: Request) -> Response {
         }
     }
     let question = || client.request(parts.method.clone(), format!("{}{path}", near.base)).headers(headers.clone()).body(body.clone());
+    let list = ["/rows/", "/invoke/open_view", "/invoke/fetch_rows"].iter().any(|start| path.starts_with(start)).then(|| List::asked(&near));
+    // What only adorns a row comes after the rows.
+    if path.starts_with("/artwork/") || path == "/invoke/track_waveform" {
+        let _ = tokio::time::timeout(ADORNS, near.lists.subscribe().wait_for(|lists| *lists == 0)).await;
+    }
+    // A line that loses packets holds up an answer in the middle, and then the whole list stays empty. Its rows are few
+    // bytes, so the first ones of a list are asked for twice, and the answer that is whole first is taken.
+    if path.starts_with("/rows/") {
+        let begins = !path.contains("from=") || path.contains("from=0&");
+        let whole = || async { let answer = question().send().await?; Ok((answer.status(), answer.headers().clone(), answer.bytes().await?)) };
+        return match Near::first(&near.usual_rows, if begins { 2 } else { 1 }, CALLS, whole).await {
+            Ok((status, headers, bytes)) => answered(status, headers, bytes),
+            Err(_) => unreachable(),
+        };
+    }
     let sent = if changes_nothing { Near::soonest(&near.usual_call, 1, CALLS, question).await } else { question().send().await };
     match (sent, edit) {
-        (Ok(response), None) => relay(response),
+        (Ok(response), None) => relay(response).map(|body| Body::from_stream(body.into_data_stream().inspect(move |_| { let _ = &list; }))),
         (Err(_), None) => unreachable(),
         // It never left this Mac.
         (Err(e), Some(_)) if e.is_connect() => unreachable(),
@@ -837,15 +891,19 @@ async fn pass(State(near): State<Arc<Near>>, request: Request) -> Response {
 /// An answer that arrived to its end, or nothing.
 async fn whole(sent: reqwest::Result<reqwest::Response>) -> Option<Response> {
     let response = sent.ok()?;
-    let (status, mut headers) = (response.status(), response.headers().clone());
+    let (status, headers) = (response.status(), response.headers().clone());
     let bytes = response.bytes().await.ok()?;
+    Some(answered(status, headers, bytes))
+}
+
+fn answered(status: StatusCode, mut headers: HeaderMap, bytes: Bytes) -> Response {
     for name in headers.keys().filter(|name| for_one_hop(name)).cloned().collect::<Vec<_>>() {
         headers.remove(name);
     }
     let mut response = bytes.into_response();
     *response.status_mut() = status;
     response.headers_mut().extend(headers);
-    Some(response)
+    response
 }
 
 /// How long an edit's lost answer is asked for while the host is away.
@@ -1156,7 +1214,8 @@ mod tests {
         while asked.lock().len() < 60 && since.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(10)).await }
         let asked = asked.lock().clone();
         assert_eq!(asked.len(), 60, "each once");
-        assert!(asked[WARMING..WARMING + 20].iter().all(|track| *track < 20), "{asked:?}");
+        // The last of the new ones are asked for side by side with the next of the old ones.
+        assert!((0..20).all(|track| asked[WARMING..20 + 2 * WARMING].contains(&track)), "{asked:?}");
     }
 
     /// On a slow line the songs of one screen come in one after another, and the next to be played is often on its way.
@@ -1184,6 +1243,79 @@ mod tests {
             assert_eq!(answer.bytes().await.unwrap(), vec![7_u8; 10]);
             assert!(pressed.elapsed() < SLOW * 2 / 3, "{:?} after the press, begins at once: {begins_at_once}", pressed.elapsed());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_whose_answer_stops_in_the_middle_comes_with_the_next_one() {
+        const STUCK: Duration = Duration::from_millis(1500);
+        let asked = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&asked);
+        let app = Router::new().route("/rows/{view}", get(move || {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                Body::from_stream(futures_util::stream::iter([false, first]).then(|stuck| async move {
+                    if stuck { tokio::time::sleep(STUCK).await }
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"rows"))
+                }))
+            }
+        })).route("/invoke/fetch_rows", post(|| tokio::time::sleep(STUCK)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        // The page asks for single pages of rows at the same moment.
+        let beside = tokio::spawn(reqwest::Client::new().post(format!("{base}/invoke/fetch_rows")).body("{}").send());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let began = Instant::now();
+        assert_eq!(reqwest::get(format!("{base}/rows/3?from=0&len=9")).await.unwrap().text().await.unwrap(), "rowsrows");
+        assert!(began.elapsed() < STUCK / 2, "{:?}", began.elapsed());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        reqwest::get(format!("{base}/rows/3?from=2048&len=9")).await.unwrap().text().await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "the rest of a long list once");
+        beside.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_song_is_warmed_while_a_list_is_on_its_way_and_all_are_after_it() {
+        let asked = Arc::new(Mutex::new(Vec::<(Instant, u32)>::new()));
+        let seen = Arc::clone(&asked);
+        let app = Router::new().route("/audio/{track}", get(move |Path(track): Path<u32>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().push((Instant::now(), track));
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                (StatusCode::PARTIAL_CONTENT, [("content-range", "bytes 0-9/10"), (REVISION, "one")], vec![0_u8; 10])
+            }
+        })).route("/artwork/{track}", get(|| async { "cover" })).route("/rows/{view}", get(|| async {
+            // It is answered at once, and its last rows come late.
+            Body::from_stream(futures_util::stream::iter([0, 600]).then(|wait| async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(b"rows"))
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = near(&listener.local_addr().unwrap().to_string()).await;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({ "tracks": (0..40).map(|track| track.to_string()).collect::<Vec<_>>(), "token": "t" }).to_string();
+        client.post(format!("{base}/near/warm")).header("content-type", "application/json").body(body).send().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let from = Instant::now();
+        let later = client.get(format!("{base}/artwork/7"));
+        let cover = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(later.send().await.unwrap().text().await.unwrap(), "cover");
+            Instant::now()
+        });
+        assert_eq!(client.get(format!("{base}/rows/3")).send().await.unwrap().text().await.unwrap(), "rowsrows");
+        let to = Instant::now();
+        let covered = cover.await.unwrap() - from;
+        assert!(covered >= Duration::from_millis(600), "a cover after {covered:?}, before the last rows");
+        let during = asked.lock().iter().filter(|(at, _)| *at > from + Duration::from_millis(50) && *at < from + Duration::from_millis(550)).count();
+        assert_eq!(during, 0, "songs asked for before the last rows");
+        let all = || (0..40).all(|track| asked.lock().iter().any(|(_, asked)| *asked == track));
+        while !all() && to.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(10)).await }
+        assert!(all(), "{:?}", asked.lock().len());
     }
 
     #[tokio::test(flavor = "multi_thread")]

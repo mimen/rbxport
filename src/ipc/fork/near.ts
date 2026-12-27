@@ -9,6 +9,8 @@ import type { InvokeArgs } from "@tauri-apps/api/core";
 const SPAN = 2048;
 /** Lists held at once: the main table, a sub-browser, and the one just left. */
 const LISTS = 4;
+/** How long the first rows of a list wait for all of it, which comes in one answer, before they are asked for alone. */
+const TOGETHER_MS = 400;
 /** Only rows still on screen this long after their waveform is asked for are worth a song's start. */
 const SETTLE_MS = 150;
 
@@ -21,6 +23,8 @@ interface List {
   spans: Map<number, Rows>;
   /** Set when the list is dropped, so a span still coming is not kept. */
   gone: boolean;
+  /** Ends when the first span asked for is here, or cannot come, or after `TOGETHER_MS`. */
+  begun?: Promise<unknown>;
 }
 
 /** Commands that change nothing. Any other forgets the rows, as an edit would show in them. */
@@ -36,7 +40,7 @@ export function createRowStore(get: Get) {
     lists.delete(view);
   };
 
-  const load = async (view: number, list: List, first: number) => {
+  const load = async (view: number, list: List, first: number, begun: () => void) => {
     // The span on screen, the ones after it, then the ones before.
     const starts = Array.from({ length: Math.ceil(list.len / SPAN) }, (_, i) => i * SPAN);
     const order = [...starts.filter((s) => s + SPAN > first), ...starts.filter((s) => s + SPAN <= first).reverse()];
@@ -44,9 +48,10 @@ export function createRowStore(get: Get) {
       for (let start = order.shift(); start !== undefined && !list.gone; start = order.shift()) {
         const response = await get(`/rows/${view}?from=${start}&len=${Math.min(SPAN, list.len - start)}&columns=${encodeURIComponent(list.columns ?? "")}`);
         // An older host has no such route; its rows come page by page as before.
-        if (!response.ok) { list.gone = true; return; }
+        if (!response.ok) { list.gone = true; begun(); return; }
         const rows = (await response.json()) as Rows;
         if (!list.gone) list.spans.set(start, rows);
+        if (start + SPAN > first) begun();
       }
     };
     await Promise.all([work(), work()]);
@@ -71,7 +76,12 @@ export function createRowStore(get: Get) {
         list.gone = true;
         lists.set(view, fresh);
         // One page is what was asked for anyway.
-        if (fresh.len > len) void load(view, fresh, offset).catch(() => { fresh.gone = true; });
+        if (fresh.len > len) {
+          fresh.begun = new Promise<void>((begun) => {
+            setTimeout(begun, TOGETHER_MS);
+            void load(view, fresh, offset, begun).catch(() => { fresh.gone = true; begun(); });
+          });
+        }
         return null;
       }
       const end = Math.min(offset + len, list.len);
@@ -85,6 +95,18 @@ export function createRowStore(get: Get) {
         at += part.length;
       }
       return out;
+    },
+
+    /**
+     * `rows` once the list has begun to come. Its first screen is drawn with the whole of it, or somebody who scrolls
+     * right away outruns the rest on a slow line and sees empty rows. After `TOGETHER_MS` nothing waits any more.
+     */
+    async coming(view: number, offset: number, len: number, columns: readonly string[] | undefined): Promise<Rows | null> {
+      const held = this.rows(view, offset, len, columns);
+      const begun = lists.get(view)?.begun;
+      if (held || !begun) return held;
+      await begun;
+      return this.rows(view, offset, len, columns);
     },
 
     forget() {
