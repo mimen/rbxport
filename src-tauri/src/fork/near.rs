@@ -165,8 +165,30 @@ fn unreachable() -> Response {
     StatusCode::BAD_GATEWAY.into_response()
 }
 
+/// Files this process may have open, sockets counted too. An app starts with 256, and each song kept is one.
+#[cfg(target_os = "macos")]
+const FILES: libc::rlim_t = 4096;
+
+/// Raises the limit to `FILES`, never above what macOS allows. If it stays, songs and connections share what there is.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn more_files() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls get a live struct, and change nothing but this process's own limit.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == 0 && limit.rlim_cur < FILES {
+            limit.rlim_cur = FILES.min(limit.rlim_max);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) != 0 {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "the limit of open files stays as it is");
+            }
+        }
+    }
+}
+
 impl Near {
     pub fn new(target: &str) -> Arc<Self> {
+        #[cfg(target_os = "macos")]
+        more_files();
         Arc::new(Self {
             base: format!("http://{target}"),
             songs: Songs::default(),
@@ -1413,6 +1435,42 @@ mod tests {
         let (edit, cover) = tokio::join!(edit, cover);
         assert_eq!((edit.unwrap().status(), cover.unwrap().status()), (StatusCode::OK, StatusCode::OK));
         assert_eq!((names("/invoke/create_playlist"), names("/artwork/7").len()), (vec!["run.1".to_owned()], 1));
+    }
+
+    /// Counts in a process of its own, for every test here shares one.
+    #[test]
+    fn songs_kept_leave_room_for_connections() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fork::near::tests::keeping_songs_with_the_files_launchd_gives", "--ignored", "--nocapture"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Each song kept has an open file. A window that shows many songs keeps `SONGS` of them, and an app starts with 256
+    /// files. Once those are used up no connection opens, the page takes the host for gone, and starts over in mid-song.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "lowers the limit of its whole process, so the test above runs it alone"]
+    #[allow(unsafe_code)]
+    async fn keeping_songs_with_the_files_launchd_gives() {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: both calls get a live struct of their own.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+            limit.rlim_cur = 256;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+        }
+        let (target, _) = sounding(true).await;
+        let base = near(&target).await;
+        let client = reqwest::Client::new();
+        for song in 0..SONGS + 20 {
+            let answer = client.get(format!("{base}/sound/{song}?token=t")).header("range", "bytes=0-9").send().await.unwrap();
+            assert_eq!(answer.status(), StatusCode::PARTIAL_CONTENT, "song {song}");
+        }
+        // What a page opens beside them: its connections, and as many to the host.
+        let mut lines = Vec::new();
+        for _ in 0..60 {
+            lines.push(tokio::net::TcpStream::connect(&target).await.unwrap());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
