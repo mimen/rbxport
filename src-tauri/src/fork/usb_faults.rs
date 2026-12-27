@@ -1108,6 +1108,45 @@ async fn a_sync_that_says_done_of_a_pulled_stick_is_right() {
     assert_eq!(done, ["done"]);
 }
 
+/// A stick that loses track of a file for a moment, before or after anything was written, ends up as the host would
+/// have made it. One that stays so is said as it was, and every other error is said at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_starts_again_when_the_stick_lost_track_of_a_file() {
+    const LOST: &str = "Stale NFS file handle (os error 70)";
+    for (case, words, times, written_first, cancels, tries) in [
+        ("lost before it wrote", LOST, 1, false, false, 2),
+        ("lost after it wrote", LOST, 2, true, false, 3),
+        ("it stays lost", LOST, 9, false, false, 3),
+        ("Cancel was pressed", LOST, 9, false, true, 1),
+        ("another error", "Permission denied (os error 13)", 9, false, false, 1),
+    ] {
+        let world = World::new(|_, _| None).await;
+        let (app, host, at) = (world.client.handle().clone(), world.host.clone(), world.stick.path().to_path_buf());
+        let (outcome, tried) = tokio::task::spawn_blocking(move || {
+            let reservation = reserve_export(&app, &at, None).unwrap();
+            let op = Op::Sync { playlists: vec![fixture::playlist_id(0)], automatic: false };
+            let tried = std::sync::atomic::AtomicUsize::new(0);
+            let outcome = write_from_host(&app, &host, &at, &op, false, &reservation, None, false, |selection| {
+                let write = || write_export_registered(&app, &at, selection, None, None, &reservation);
+                if tried.fetch_add(1, Ordering::SeqCst) >= times { return write(); }
+                if written_first { write()?; }
+                if cancels { reservation.cancel.store(true, Ordering::Relaxed); }
+                Err(AppError::internal(words))
+            });
+            (outcome, tried.into_inner())
+        }).await.unwrap();
+        assert_eq!(tried, tries, "{case}: {outcome:?}");
+        if times < tries {
+            assert!(outcome.is_ok(), "{case}: {outcome:?}");
+            let (_, twin) = world.twin().await;
+            let differ = differ(world.stick.path(), twin.path());
+            assert!(differ.is_empty(), "{case}: not the host's: {differ:?}");
+        } else {
+            assert!(outcome.unwrap_err().full_message().contains(words), "{case}");
+        }
+    }
+}
+
 /// While macOS lets go of a pulled stick, its writes fail first. Its folder can stay for a moment, and is then an empty
 /// one on this Mac's own disk. A drive that fails and stays is another matter, and keeps the words for that.
 #[tokio::test(flavor = "multi_thread")]

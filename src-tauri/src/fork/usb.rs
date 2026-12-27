@@ -631,7 +631,31 @@ fn write_from_host<R: Runtime>(
     converts: bool,
     write: impl Fn(&ExportSelection) -> AppResult<ExportReportDto>,
 ) -> AppResult<ExportReportDto> {
-    write_in_tries(app, host, stick, op, delete_unlisted_music, reservation, library_context, converts, write).map_err(|error| pulled(stick, reservation.volume.as_ref(), error))
+    // What was reviewed is not there any more once a first try has written.
+    let may = || reservation.catalog_revision.is_none() && !reservation.cancel.load(Ordering::Relaxed);
+    starting_again(may, || write_in_tries(app, host, stick, op, delete_unlisted_music, reservation, library_context, converts, &write))
+        .map_err(|error| pulled(stick, reservation.volume.as_ref(), error))
+}
+
+/// How many milliseconds to wait before a sync starts again, one for each time.
+const AGAIN: [u64; 2] = [300, 1500];
+
+/// Does a sync, and all of it again when the stick lost track of a file meanwhile (rbl-export's `fork_stale.rs`).
+///
+/// macOS 26 runs FAT32 and exFAT outside its kernel, and under load one call for a file that is there may not be
+/// answered. The next press of Sync has always finished what such a sync left, so this presses it. `may` says whether
+/// that is still wanted.
+fn starting_again<T>(may: impl Fn() -> bool, mut sync: impl FnMut() -> AppResult<T>) -> AppResult<T> {
+    for wait in AGAIN {
+        match sync() {
+            Err(error) if error.full_message().contains("Stale NFS file handle (os error 70)") && may() => {
+                tracing::warn!(detail = %error.full_message(), wait, "the USB lost track of a file; the sync starts again");
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    sync()
 }
 
 #[allow(clippy::too_many_arguments)]
