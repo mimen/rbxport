@@ -55,6 +55,9 @@ pub struct ForkServer(tokio::sync::Mutex<Running>);
 pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
     tauri::plugin::Builder::new("rbxfork")
         .setup(|app, _api| {
+            // A host has a socket for each question of every client, and the files they ask for.
+            #[cfg(target_os = "macos")]
+            near::more_files();
             app.manage(ForkServer::default());
             app.manage(forward::Forwards::default());
             let app = app.clone();
