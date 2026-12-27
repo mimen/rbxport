@@ -78,8 +78,6 @@ page_tests
 # sysinfo asks macOS about each disk, and a disk that goes at that moment gives an empty answer. The app passes over it, but a
 # test build panics there on purpose. Tests that pull disk images side by side met that on 2026-12-25, so they get it as the app does.
 sysinfo_as_shipped='profile.dev.package.sysinfo.debug-assertions=false'
-# The fork's sync tests are a host and a client each, and run side by side in one process, which gets 256 open files.
-ulimit -Sn 4096
 # Skip examples (--lib --bins --tests, plus --doc): cargo test builds ~4.2G of example binaries it never runs.
 RB_LITE_TEST=1 cargo test --config "$sysinfo_as_shipped" --workspace --lib --bins --tests --no-fail-fast -- \
   --skip the_space_check_covers_a_large_cluster_stick \
