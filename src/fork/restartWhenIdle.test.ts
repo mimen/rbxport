@@ -1,8 +1,16 @@
 /** @vitest-environment jsdom */
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ConfirmHost } from "@/components/ConfirmDialog";
 import { __setBackend } from "@/ipc/client";
+import { confirmHandler } from "@/ipc/confirmHost";
 import type { Backend } from "@/ipc/types";
 import { editing, mayRestart } from "./restartWhenIdle";
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean;
+}
 
 let playing = false;
 let answer: string | null = null;
@@ -48,4 +56,42 @@ it("waits for a dialog or a half-typed field, not for an empty search box", () =
   expect(editing()).toBe(false);
   document.body.innerHTML = '<div role="dialog"></div>';
   expect(editing()).toBe(true);
+});
+
+it("ignores a closed ConfirmHost dialog and waits only while it is open", async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const showModalDesc = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
+  const closeDesc = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
+  Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+    configurable: true,
+    writable: true,
+    value(this: HTMLDialogElement) { this.setAttribute("open", ""); },
+  });
+  Object.defineProperty(HTMLDialogElement.prototype, "close", {
+    configurable: true,
+    writable: true,
+    value(this: HTMLDialogElement) { this.removeAttribute("open"); },
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    act(() => root.render(createElement(ConfirmHost)));
+    expect(editing()).toBe(false);
+
+    let answer: Promise<boolean> | undefined;
+    act(() => { answer = confirmHandler()?.("Remove track?"); });
+    expect(editing()).toBe(true);
+
+    act(() => host.querySelector<HTMLButtonElement>("button")?.click());
+    await expect(answer).resolves.toBe(false);
+    expect(editing()).toBe(false);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    if (showModalDesc) Object.defineProperty(HTMLDialogElement.prototype, "showModal", showModalDesc);
+    else Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
+    if (closeDesc) Object.defineProperty(HTMLDialogElement.prototype, "close", closeDesc);
+    else Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
+  }
 });

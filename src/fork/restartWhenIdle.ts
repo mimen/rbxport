@@ -17,7 +17,8 @@ const TRIED_KEY = "rbxfork.restartedInto";
 
 /** A dialog, or a text field with something half typed in it. */
 export function editing(): boolean {
-  if (document.querySelector("[role=dialog], [role=alertdialog]:not(#rbxfork-unreachable), dialog[open]")) return true;
+  // Native <dialog> elements (such as the always-mounted ConfirmHost) stay in the DOM when closed.
+  if (document.querySelector("[role=dialog]:not(dialog), [role=alertdialog]:not(dialog):not(#rbxfork-unreachable), dialog[open]")) return true;
   const at = document.activeElement;
   return at instanceof HTMLTextAreaElement || (at instanceof HTMLElement && at.isContentEditable) ||
     (at instanceof HTMLInputElement && at.value !== "" && !["checkbox", "radio", "range", "button"].includes(at.type));
