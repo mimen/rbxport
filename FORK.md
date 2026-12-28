@@ -59,6 +59,8 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 
 **Date Created.** `set_track_field` takes `dateCreated` with a `YYYY-MM-DD` date and refuses anything else. Milad's library uses DateCreated for the date a track was discovered, while Date Added (`StockDate`) stays the import date. It goes through the same undo history and rekordbox-running refusal as every field edit. A smart rule on Date Created reads DateCreated, in the app and at export, and exports carry it in the pdb's DATE_CREATED slot and OneLibrary while players keep showing DATE ADDED from StockDate. The panel's Date Created box stays read-only; the field is for scripted and remote callers.
 
+**Mix Name.** `set_track_field` takes `mixName` and writes `djmdContent.Subtitle` (already in `WRITABLE_COLUMNS` and read as `mixName`), going through the same undo history and rekordbox-running refusal as every field edit. The Info panel's Mix Name box stays read-only; the field is for scripted and remote callers cleaning or updating mix names.
+
 | Path | Why |
 | ---- | --- |
 | `src-tauri/src/lib.rs` | Server mode: `mod fork;` and `.plugin(crate::fork::plugin())`; 250 ms `MountWatcher` interval so plugged/pulled sticks update well within 2 s |
@@ -84,5 +86,6 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src/store/useUpdater.ts` | Server mode: `useRecheck` looks for updates every hour while the app is open, by the same preference |
 | `src/lib/updateChannel.ts` | Fork builds: `isPrerelease` treats `-fork.*` versions as stable releases rather than upstream nightlies |
 | `src-tauri/src/update.rs` | Fork builds: `UpdateChannel::Stable` accepts `-fork.*` versions via `crate::fork::is_fork_release` (`allows` and `offers` are `pub(crate)` for the fork test) |
-| `crates/rbl-db/src/write.rs` | Date Created: `TrackField::DateCreated` (wire name `dateCreated`, `YYYY-MM-DD` only, checked in fork-owned `fork_date_created.rs`, whose `mod` line stands here so `lib.rs` stays upstream's) and `DateCreated` in `WRITABLE_COLUMNS` so undo can restore it. `StockDate` is never written. Corrupt embedded artwork: `import_artwork` warns and goes on without a cover, so the analysis of that song does not stop; `import_covers` and `reload_tags` already did |
+| `crates/rbl-db/src/write.rs` | Date Created and Mix Name: `TrackField::DateCreated` (wire name `dateCreated`, `YYYY-MM-DD` only, checked in fork-owned `fork_date_created.rs`, whose `mod` line stands here so `lib.rs` stays upstream's), `DateCreated` in `WRITABLE_COLUMNS`, and `TrackField::MixName` (wire name `mixName`, writes `Subtitle`) so undo can restore both. `StockDate` is never written. Corrupt embedded artwork: `import_artwork` warns and goes on without a cover, so the analysis of that song does not stop; `import_covers` and `reload_tags` already did |
+| `crates/rbl-db/tests/writes.rs` | Mix Name: removed `"mixName"` from the refused-field list in `the_wire_names_round_trip` |
 | `crates/rbl-index/src/smart.rs` | Upstream fix carried: a Date Created smart rule read `StockDate`; it now reads `DateCreated` |
