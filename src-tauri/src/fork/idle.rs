@@ -1,5 +1,5 @@
-//! Whether this app may restart itself into an update that is already in
-//! place: nothing is playing, exporting or backing up here, no client or
+//! Whether this app may restart itself into an update that is already
+//! downloaded: nothing is playing, exporting or backing up here, no client or
 //! script used the server lately, and nobody has touched the Mac.
 //! `restartWhenIdle.ts` adds what only the page knows.
 

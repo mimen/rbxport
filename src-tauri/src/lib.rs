@@ -47,6 +47,7 @@ pub mod menu;
 pub mod player;
 pub mod preview;
 mod path_mappings;
+mod permissions;
 mod preferences;
 mod browse_settings;
 mod protocol;
@@ -606,6 +607,9 @@ pub fn run() {
             menu::set_menu_targets,
             commands::library_summary,
             commands::disable_read_only,
+            permissions::permissions_wanted,
+            permissions::request_permission,
+            permissions::open_permission_settings,
             new_library::library_problem,
             new_library::create_library,
             new_library::use_default_library,
@@ -869,7 +873,7 @@ pub fn run() {
             crate::update::Updates::clear_stale(app.handle());
             app.run(|handle, event| {
                 // An update downloaded this run and waiting for the quit
-                // (Windows) is installed now, silently.
+                // (Windows, macOS) is installed now, silently.
                 if matches!(event, tauri::RunEvent::Exit) {
                     crate::screen_cache::save(handle);
                     crate::update::on_exit(handle);

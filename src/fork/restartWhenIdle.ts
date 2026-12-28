@@ -1,5 +1,5 @@
 /**
- * Restarts into an update that is already in place, once nothing here is
+ * Restarts into an update that is already downloaded, once nothing here is
  * playing, syncing or being edited (Milad, 2026-12-23), so no Mac runs an
  * old build for days. `idle.rs` answers for the app and the Mac; the page
  * adds what only it knows.
@@ -18,7 +18,9 @@ const TRIED_KEY = "rbxfork.restartedInto";
 /** A dialog, or a text field with something half typed in it. */
 export function editing(): boolean {
   // Native <dialog> elements (such as the always-mounted ConfirmHost) stay in the DOM when closed.
-  if (document.querySelector("[role=dialog]:not(dialog), [role=alertdialog]:not(dialog):not(#rbxfork-unreachable), dialog[open]")) return true;
+  // The first launch's permissions question stays up until someone answers it, which on an unattended host is never;
+  // a restart only asks it again.
+  if (document.querySelector("[role=dialog]:not(dialog), [role=alertdialog]:not(dialog):not(#rbxfork-unreachable), dialog[open]:not([aria-labelledby=permissions-title])")) return true;
   const at = document.activeElement;
   return at instanceof HTMLTextAreaElement || (at instanceof HTMLElement && at.isContentEditable) ||
     (at instanceof HTMLInputElement && at.value !== "" && !["checkbox", "radio", "range", "button"].includes(at.type));

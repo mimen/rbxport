@@ -133,6 +133,9 @@ export const ROUTES: Readonly<Record<string, "local" | "hostOnly" | "usb" | "noE
   write_device_defaults: "local",
   reference_stick_settings: "local",
   device_libraries: "local",
+  permissions_wanted: "local",
+  request_permission: "local",
+  open_permission_settings: "local",
 
   sync_devices: "usb",
   export_playlist: "usb",
