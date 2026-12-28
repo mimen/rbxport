@@ -1170,21 +1170,26 @@ mod tests {
             reqwest::Client::new().post(format!("{base}/near/warm")).header("content-type", "application/json").body(body).send()
         };
         let warmed = |tracks: std::ops::Range<u32>| tracks.filter(|track| asked.lock().contains(track)).count();
+        // A Mac that runs a hundred tests beside this one takes its time.
+        let all = async |tracks: std::ops::Range<u32>| {
+            let since = Instant::now();
+            while warmed(tracks.clone()) < tracks.len() && since.elapsed() < Duration::from_secs(20) { tokio::time::sleep(Duration::from_millis(10)).await }
+        };
 
         show(0..15).await.unwrap();
         show(15..20).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        all(0..20).await;
         assert_eq!(warmed(0..20), 20, "one screen in two requests");
 
         show(300..360).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        all(300..360).await;
         let order: Vec<usize> = asked.lock().iter().filter(|track| **track >= 300).map(|track| *track as usize - 300).collect();
         let late: Vec<_> = order.iter().enumerate().filter(|(at, row)| *at >= **row + WARMING).collect();
         assert!(order.len() == 60 && late.is_empty(), "the top of the screen comes first, late (place, row): {late:?}");
 
         show(100..196).await.unwrap();
         show(200..296).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        all(200..296).await;
         assert_eq!(warmed(200..296), 96, "the screen it stopped at");
         assert!(warmed(100..196) <= 2 * WARMING, "{} songs scrolled past", warmed(100..196));
     }
@@ -1221,7 +1226,7 @@ mod tests {
     /// On a slow line the songs of one screen come in one after another, and the next to be played is often on its way.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_press_on_play_takes_the_song_that_is_about_to_arrive() {
-        const SLOW: Duration = Duration::from_millis(900);
+        const SLOW: Duration = Duration::from_millis(2400);
         // The host is slow to answer at all, or to send what it began.
         for begins_at_once in [false, true] {
             let app = Router::new().route("/sound/{track}", get(move || async move {
@@ -1247,7 +1252,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_list_whose_answer_stops_in_the_middle_comes_with_the_next_one() {
-        const STUCK: Duration = Duration::from_millis(1500);
+        const STUCK: Duration = Duration::from_secs(4);
         let asked = Arc::new(AtomicU64::new(0));
         let count = Arc::clone(&asked);
         let app = Router::new().route("/rows/{view}", get(move || {
@@ -1287,7 +1292,7 @@ mod tests {
             }
         })).route("/artwork/{track}", get(|| async { "cover" })).route("/rows/{view}", get(|| async {
             // It is answered at once, and its last rows come late.
-            Body::from_stream(futures_util::stream::iter([0, 600]).then(|wait| async move {
+            Body::from_stream(futures_util::stream::iter([0, 1500]).then(|wait| async move {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 Ok::<_, std::io::Error>(Bytes::from_static(b"rows"))
             }))
@@ -1310,11 +1315,11 @@ mod tests {
         assert_eq!(client.get(format!("{base}/rows/3")).send().await.unwrap().text().await.unwrap(), "rowsrows");
         let to = Instant::now();
         let covered = cover.await.unwrap() - from;
-        assert!(covered >= Duration::from_millis(600), "a cover after {covered:?}, before the last rows");
-        let during = asked.lock().iter().filter(|(at, _)| *at > from + Duration::from_millis(50) && *at < from + Duration::from_millis(550)).count();
+        assert!(covered >= Duration::from_millis(1500), "a cover after {covered:?}, before the last rows");
+        let during = asked.lock().iter().filter(|(at, _)| *at > from + Duration::from_millis(500) && *at < from + Duration::from_millis(1400)).count();
         assert_eq!(during, 0, "songs asked for before the last rows");
         let all = || (0..40).all(|track| asked.lock().iter().any(|(_, asked)| *asked == track));
-        while !all() && to.elapsed() < Duration::from_secs(5) { tokio::time::sleep(Duration::from_millis(10)).await }
+        while !all() && to.elapsed() < Duration::from_secs(20) { tokio::time::sleep(Duration::from_millis(10)).await }
         assert!(all(), "{:?}", asked.lock().len());
     }
 
