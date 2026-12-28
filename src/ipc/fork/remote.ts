@@ -164,6 +164,9 @@ export const ROUTES: Readonly<Record<string, "local" | "hostOnly" | "usb" | "noE
   set_device_library_backup_on_eject: "local",
   backup_device_library: "local",
   restore_device_library: "local",
+  permissions_wanted: "local",
+  request_permission: "local",
+  open_permission_settings: "local",
 
   sync_devices: "usb",
   export_playlist: "usb",

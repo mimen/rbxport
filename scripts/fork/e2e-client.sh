@@ -96,7 +96,8 @@ open -n --env RBXPORT_LOG_DIR="$dir/logs" "$app"
 wait_for 12 "the client never said it could not reach the stopped host" logged "Can't reach the library on $name (refused)"
 echo "e2e: with the host stopped, the client showed it unreachable after $((SECONDS - started)) s"
 
-python3 -I "$dir/host.py" "$ip" "$PORT" "$version" >"$dir/host.log" 2>&1 &
+# Apple's python3: the macOS firewall blocks a Homebrew one after each upgrade, until someone allows it.
+/usr/bin/python3 -I "$dir/host.py" "$ip" "$PORT" "$version" >"$dir/host.log" 2>&1 &
 host_pid=$!
 started=$SECONDS
 wait_for 30 "the client did not recover once the host started" logged "Reached the library on $name again."

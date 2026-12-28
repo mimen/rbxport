@@ -65,6 +65,11 @@ describe("withRemote", () => {
     expect(ran).toEqual([]);
   });
 
+  it("asks for macOS permissions on this Mac, not the host", async () => {
+    for (const command of ["permissions_wanted", "request_permission", "open_permission_settings"]) await withRemote(local)(command);
+    expect(ran).toEqual(["permissions_wanted", "request_permission", "open_permission_settings"]);
+  });
+
   it("hands back raw bytes as an ArrayBuffer", async () => {
     hostAnswers(() => Promise.resolve(new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "application/octet-stream" } })));
     const bytes = await withRemote(local)<ArrayBuffer>("track_waveform", {});

@@ -6,6 +6,7 @@ import { ConfirmHost } from "@/components/ConfirmDialog";
 import { __setBackend } from "@/ipc/client";
 import { confirmHandler } from "@/ipc/confirmHost";
 import type { Backend } from "@/ipc/types";
+import { PermissionsDialog } from "@/views/library/PermissionsDialog";
 import { editing, mayRestart } from "./restartWhenIdle";
 
 declare global {
@@ -85,6 +86,14 @@ it("ignores a closed ConfirmHost dialog and waits only while it is open", async 
 
     act(() => host.querySelector<HTMLButtonElement>("button")?.click());
     await expect(answer).resolves.toBe(false);
+    expect(editing()).toBe(false);
+
+    // Upstream's first-launch permissions question, unanswered on a Mac nobody is at.
+    act(() => root.render(createElement(PermissionsDialog, {
+      wanted: ["folders"], onRequest: () => Promise.resolve("allowed" as const),
+      onOpenSettings: () => Promise.resolve(), onDone: () => undefined,
+    })));
+    expect(host.querySelector("dialog[open]")).not.toBeNull();
     expect(editing()).toBe(false);
   } finally {
     act(() => root.unmount());
