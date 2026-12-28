@@ -317,7 +317,14 @@ fn analyse_and_save_notated(
             return Err(rbl_db::DbError::WriteRefused("The selected library changed during analysis preparation.".into()));
         }
         check_master()?;
-        writer.import_artwork(track_id)?;
+        // fork: analyse-ignore-corrupt-artwork
+        if let Err(error) = writer.import_artwork(track_id) {
+            if matches!(&error, rbl_db::DbError::WriteRefused(msg) if msg.starts_with("invalid embedded artwork:")) {
+                tracing::warn!(track_id, %error, "could not import embedded artwork during analysis");
+            } else {
+                return Err(error);
+            }
+        }
         // Artwork may read and write files before we reuse this DB handle.
         check_master()?;
         // Keep the current association or derive the desktop path from the UUID.
@@ -1243,5 +1250,59 @@ mod tests {
         for (min_bpm, max_bpm) in [(180.0, 70.0), (70.0, 70.0), (0.0, 180.0), (70.0, 301.0), (f64::NAN, 180.0)] {
             assert!(AnalysisSettings { min_bpm, max_bpm, ..defaults.clone() }.options(preset).is_err());
         }
+    }
+
+    #[test]
+    fn corrupt_embedded_artwork_does_not_abort_analysis() {
+        use lofty::config::WriteOptions;
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::prelude::TagExt;
+        use lofty::tag::{Tag, TagType};
+        use rbl_db::fixture::{self, track_id, Shape};
+        use rbl_db::{Library as Db, OpenMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = fixture::build(dir.path(), Shape::default()).expect("build the fixture");
+        let audio = dir.path().join("corrupt-cover.wav");
+        write_click_wav(&audio, 8, 0.5);
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.push_picture(Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(MimeType::Jpeg),
+            None,
+            b"not a valid image".to_vec(),
+        ));
+        tag.save_to_path(&audio, WriteOptions::default()).unwrap();
+        fixture::point_at_audio(&location, 0, audio.to_str().unwrap(), 8).unwrap();
+        {
+            let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+            db.connection()
+                .execute(
+                    "UPDATE djmdContent SET Analysed = 0, AnalysisDataPath = '', ImagePath = '', ContentLink = NULL WHERE ID = ?1",
+                    [track_id(0)],
+                )
+                .unwrap();
+        }
+
+        let db = Db::open(location.clone(), OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        let share = location.share_root.clone();
+        state.set_library(library, false, None, 0, location.clone());
+        crate::backups::create(&state).unwrap();
+        let library = state.library().unwrap();
+        let editor = crate::grid::GridEditor::at(&dir.path().join("editor"));
+
+        let result = analyse_and_save(
+            &state, &library, &share, &track_id(0),
+            rbl_analysis::AnalysisPreset::Rbxport, &AnalysisSettings::default(), &editor, None,
+        ).expect("corrupt embedded artwork must not abort analysis");
+        assert_eq!(result.track_id, track_id(0));
+        assert!(result.bpm_x100 > 0);
+        let db = Db::open(location, OpenMode::ReadOnly).unwrap();
+        let image_path: String = db.connection()
+            .query_row("SELECT COALESCE(ImagePath, '') FROM djmdContent WHERE ID = ?1", [track_id(0)], |r| r.get(0))
+            .unwrap();
+        assert!(image_path.is_empty(), "corrupt cover stays unset: {image_path}");
     }
 }
