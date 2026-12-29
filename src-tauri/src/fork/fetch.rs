@@ -677,6 +677,12 @@ fn get(session: &Session, local: &Path, needed: bool) -> Result<(), Stop> {
     if fresh(local, &file) && known_sound(local) {
         return Ok(());
     }
+    // Before the first byte is written, the exporter reads every song's analysis and takes note of what it cannot read.
+    // Once the sync is to end, by Cancel or because the host went away, it still comes by with each that is left, and
+    // each would wait until it first looks. That was minutes with a few hundred songs.
+    if session.quit() {
+        return Err(Stop::Cancelled);
+    }
     let since = Instant::now();
     let _claim = Claim::take(local, &|| session.quit())?;
     if fresh(local, &file) {
@@ -1107,6 +1113,31 @@ pub mod tests {
         assert!(matches!(get(&session, &local, true), Err(Stop::Cancelled)));
         assert!(clock.elapsed() < Duration::from_secs(2), "{:?}", clock.elapsed());
         assert!(session.stopped().is_none(), "the user's own cancel");
+    }
+
+    #[test]
+    fn once_the_sync_is_to_end_no_file_is_waited_for() {
+        for by_cancel in [true, false] {
+            let host = fake(|_, _, _| std::thread::sleep(Duration::from_secs(20)));
+            let dir = tempfile::tempdir().unwrap();
+            let (_, file) = song(dir.path(), 10);
+            let files: Vec<HostFile> = (0..40).map(|n| HostFile { path: format!("/host/{n}.EXT").into(), ..file.clone() }).collect();
+            let here = |path: &Path| dir.path().join(path.strip_prefix("/host").unwrap());
+            register(&files, &AtomicBool::new(false), here, HostFile::revision).unwrap();
+            let session = session(&host.base);
+            if by_cancel {
+                session.cancel.store(true, Ordering::Relaxed);
+            } else {
+                *session.stop.lock() = Some(Stop::Failed(session.host.gone()));
+            }
+            let clock = Instant::now();
+            for file in &files {
+                assert!(matches!(get(&session, &here(&file.path), true), Err(Stop::Cancelled)));
+            }
+            assert!(clock.elapsed() < Duration::from_secs(1), "{by_cancel}: {:?}", clock.elapsed());
+            assert!(host.asked.lock().is_empty(), "and the host is not asked");
+            assert_eq!(session.stopped().is_some(), !by_cancel, "what ended it stays what ended it");
+        }
     }
 
     #[test]
