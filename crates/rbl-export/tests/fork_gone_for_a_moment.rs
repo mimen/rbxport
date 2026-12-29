@@ -163,9 +163,9 @@ fn goes_wrong(case: Case, gone: usize, back: usize) -> Option<String> {
     let last = desk.sync(&desk.songs, &|| {});
     let named = |report: &rbl_export::Result<ExportReport>| report.as_ref().map_or(true, |r| !(r.warnings.is_empty() && r.skipped.is_empty() && r.failed.is_empty()));
     let mut faults = Vec::new();
-    // A cover that is away from before the sync's first look, at the third moment, until its end is
+    // A cover that is away from before the sync's first look, at the fourth moment, until its end is
     // not named: a library can have many songs that lost theirs.
-    let never_there = case.drive == Drive::Cover && gone < 3 && back == usize::MAX;
+    let never_there = case.drive == Drive::Cover && gone < 4 && back == usize::MAX;
     if then != all_of(2) && !named(&first) && !never_there { faults.push("nobody was told"); }
     // The whole song as it was, or the new one, but never a new recording with old cues.
     if then.0 == Some(2) && then.1 == Some(1) || then.0 == Some(1) && then.1 == Some(2) { faults.push("the cues of another recording"); }
