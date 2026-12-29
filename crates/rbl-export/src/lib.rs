@@ -1741,6 +1741,7 @@ fn export_cancellable_inner(
     // Everything below creates folders by path: confirm the volume again just
     // before the first one rather than trust the check at the top.
     if let Some(volume) = expected_volume { volume.check(destination)?; }
+    if cancelled() { return Err(ExportError::Cancelled); } // fork: remote-usb. The last moment with nothing on the stick.
     let db_dir = destination.join(root_name).join("rekordbox");
     catalogs::require_no_catalog_rollback_journal(&db_dir)?;
     if destination.join(PUBLICATION).exists() {

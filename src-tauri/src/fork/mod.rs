@@ -19,6 +19,7 @@ pub mod settings;
 pub mod sound;
 pub mod steady;
 pub mod usb;
+pub mod waits;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
