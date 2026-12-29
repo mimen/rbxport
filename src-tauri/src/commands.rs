@@ -3013,11 +3013,8 @@ fn write_export(
     if rbl_db::is_rekordbox_app_running() {
         return Err(AppError::new(ErrorKind::ReadOnly, "Quit rekordbox before syncing this USB so only one application writes its libraries."));
     }
-    let preferred_root = crate::fork::waits::answer(rbl_devices::list, cancelled) // fork: remote-usb
-        .ok_or_else(|| sync_error_at(destination, &rbl_export::ExportError::Cancelled))? // fork: remote-usb
-        .into_iter()
-        .find(|device| device.mount_point == destination)
-        .and_then(|device| rbl_export::ExportRoot::for_file_system(&device.file_system));
+    let preferred_root = crate::fork::waits::library_root(destination, rbl_devices::list, cancelled) // fork: remote-usb
+        .ok_or_else(|| sync_error_at(destination, &rbl_export::ExportError::Cancelled))?;
     let root_name = rbl_export::export_root_name_with(destination, preferred_root)
         .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
     let export_root = destination.join(root_name);
