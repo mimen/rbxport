@@ -5698,7 +5698,14 @@ impl Writer {
     /// Import a file's embedded cover only when the track has no artwork.
     /// Read the current database row so a stale index cannot replace custom art.
     pub fn import_artwork(&mut self, content: &str) -> Result<bool> {
-        self.import_artwork_with_cover(content, &mut None)
+        // fork: corrupt artwork. An analysis goes on without the cover.
+        match self.import_artwork_with_cover(content, &mut None) {
+            Err(DbError::WriteRefused(why)) if why.starts_with("invalid embedded artwork:") => {
+                tracing::warn!(content, %why, "could not import embedded artwork");
+                Ok(false)
+            }
+            done => done,
+        }
     }
 
     fn import_artwork_with_cover(&mut self, content: &str, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>) -> Result<bool> {
