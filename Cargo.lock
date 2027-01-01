@@ -3359,6 +3359,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6933800935dccff2b811f1c5b804eb9b3d3347face044712188624bf547b45"
 dependencies = [
+ "dispatch2",
  "objc2-core-foundation",
 ]
 
@@ -4360,6 +4361,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "dirs 5.0.1",
+ "dispatch2",
  "drag",
  "filetime",
  "flate2",
