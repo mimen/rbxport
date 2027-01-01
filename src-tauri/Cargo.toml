@@ -125,6 +125,9 @@ midir = "0.11"
 # resumed is caught and logged, instead of aborting the process.
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSEvent"] }
+# fork: the disks, listed without asking how much room each could make (`fork/disks.rs`).
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFString", "CFURL", "CFDictionary", "CFError", "CFNumber", "CFUUID"] }
+objc2-disk-arbitration = { version = "0.3", default-features = false, features = ["std", "DADisk", "DASession"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std", "NSAppleEventDescriptor", "NSArray", "NSClassDescription", "NSDictionary", "NSEnumerator", "NSObjCRuntime", "NSScriptClassDescription",
   "NSScriptCommand", "NSScriptCommandDescription", "NSScriptObjectSpecifiers", "NSScriptStandardSuiteCommands",

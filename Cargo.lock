@@ -4378,6 +4378,8 @@ dependencies = [
  "minisign-verify",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-disk-arbitration",
  "objc2-foundation",
  "parking_lot",
  "rbl-analysis",

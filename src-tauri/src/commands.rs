@@ -1491,7 +1491,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
     sync_devices_with_mounts(
         app, state, playlists, destinations, defaults, automatic, eject_after_sync,
         delete_unlisted_music, compatibility_format, verify_all, xdj_r1_support, migration,
-        move || rbl_devices::list().into_iter().filter(|device| {
+        move || crate::fork::disks::list().into_iter().filter(|device| {
             expected_volume_ids.as_ref().is_none_or(|expected| {
                 expected.get(device.mount_point.to_string_lossy().as_ref()) == Some(&device.volume_id)
             })
@@ -1778,7 +1778,7 @@ pub async fn estimate_sync(
         // rejection of the whole command that the interface can only report
         // as a generic failure (#781).
         let selection = ExportSelection::from_playlists(&state, &library, &share, &playlists, false);
-        let available: std::collections::HashMap<_, _> = rbl_devices::list().into_iter().filter(|d| d.total_bytes > 0).map(|d| (d.mount_point.to_string_lossy().into_owned(), d.free_bytes)).collect();
+        let available: std::collections::HashMap<_, _> = crate::fork::disks::list().into_iter().filter(|d| d.total_bytes > 0).map(|d| (d.mount_point.to_string_lossy().into_owned(), d.free_bytes)).collect();
         Ok(destinations
             .into_iter()
             .map(|path| {
@@ -2609,7 +2609,7 @@ fn direct_export_volume(
 ) -> AppResult<Option<rbl_core::durable::VolumeIdentity>> {
     let Some(binding) = binding else { return Ok(None); };
     let volume = capture_export_volume(destination)?;
-    if !rbl_devices::list().iter().any(|device| {
+    if !crate::fork::disks::list().iter().any(|device| {
         device.mount_point == destination && device.volume_id == binding.volume_id
     }) {
         return Err(AppError::new(ErrorKind::NotFound, "The selected USB device changed. Select it again."));
@@ -3013,7 +3013,7 @@ fn write_export(
     if rbl_db::is_rekordbox_app_running() {
         return Err(AppError::new(ErrorKind::ReadOnly, "Quit rekordbox before syncing this USB so only one application writes its libraries."));
     }
-    let preferred_root = crate::fork::waits::library_root(destination, rbl_devices::list, cancelled) // fork: remote-usb
+    let preferred_root = crate::fork::waits::library_root(destination, crate::fork::disks::list, cancelled) // fork: remote-usb
         .ok_or_else(|| sync_error_at(destination, &rbl_export::ExportError::Cancelled))?;
     let root_name = rbl_export::export_root_name_with(destination, preferred_root)
         .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
@@ -3106,7 +3106,7 @@ fn log_disks_if_changed(current: &[rbl_devices::survey::DiskDecision]) {
 #[tauri::command]
 pub async fn list_devices() -> AppResult<Vec<DeviceDto>> {
     blocking("list_devices", || {
-        let (devices, surveyed) = rbl_devices::list_surveyed();
+        let (devices, surveyed) = crate::fork::disks::surveyed(); // fork: macOS can take seconds over upstream's
         log_disks_if_changed(&surveyed);
         Ok(device_dtos(devices, rbl_devices::inspect_now))
     })

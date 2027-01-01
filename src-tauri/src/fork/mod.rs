@@ -8,6 +8,7 @@
 
 pub mod commands;
 pub mod compat;
+pub mod disks;
 pub mod fetch;
 pub mod forward;
 pub mod idle;
