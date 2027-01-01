@@ -86,3 +86,5 @@ Upstream releases from `dev`, tags each release `vX.Y.Z`, and fast-forwards `mai
 | `src-tauri/src/update.rs` | Fork builds: `UpdateChannel::Stable` accepts `-fork.*` versions via `crate::fork::is_fork_release` (`allows` and `offers` are `pub(crate)` for the fork test) |
 | `crates/rbl-db/src/write.rs` | Date Created: `TrackField::DateCreated` (wire name `dateCreated`, `YYYY-MM-DD` only, checked in fork-owned `fork_date_created.rs`, whose `mod` line stands here so `lib.rs` stays upstream's) and `DateCreated` in `WRITABLE_COLUMNS` so undo can restore it. `StockDate` is never written. Corrupt embedded artwork: `import_artwork` warns and goes on without a cover, so the analysis of that song does not stop; `import_covers` and `reload_tags` already did |
 | `crates/rbl-index/src/smart.rs` | Upstream fix carried: a Date Created smart rule read `StockDate`; it now reads `DateCreated` |
+| `package.json` | Playwright 1.66.1: align `@playwright/test` with the fleet browser cache |
+| `pnpm-lock.yaml` | Playwright 1.66.1 lockfile resolution for `@playwright/test` |
