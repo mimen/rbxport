@@ -257,6 +257,9 @@ pub enum TrackField {
     /// fork: date-created. `YYYY-MM-DD`; never `StockDate`, which stays the
     /// date the track was added.
     DateCreated,
+    /// fork: mix-name. Writes `djmdContent.Subtitle`, which `details` reads as
+    /// `mixName`.
+    MixName,
 }
 
 impl TrackField {
@@ -280,6 +283,7 @@ impl TrackField {
             "key" => Self::Key,
             "bpm" => Self::Bpm,
             "dateCreated" => Self::DateCreated, // fork: date-created
+            "mixName" => Self::MixName, // fork: mix-name
             _ => return None,
         })
     }
@@ -4181,6 +4185,9 @@ impl Writer {
                 fork_date_created::check(value)?;
                 self.touch_content(content, "DateCreated", &Value::Text(value.to_owned()))
             }
+            TrackField::MixName => {
+                self.touch_content(content, "Subtitle", &Value::Text(value.to_owned()))
+            }
         }
     }
 
@@ -4259,6 +4266,7 @@ impl Writer {
                 }
                 text("DateCreated")
             }
+            TrackField::MixName => text("Subtitle"),
             TrackField::Year | TrackField::TrackNumber | TrackField::DiscNumber | TrackField::PlayCount => {
                 let (Some(column), Some(max)) = (field_column(field), number_max(field)) else {
                     return Ok(false);
@@ -7253,6 +7261,7 @@ fn field_column(field: TrackField) -> Option<&'static str> {
         TrackField::Label => "LabelID",
         TrackField::Key => "KeyID",
         TrackField::DateCreated => "DateCreated",
+        TrackField::MixName => "Subtitle",
         TrackField::Bpm => return None,
     })
 }

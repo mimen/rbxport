@@ -1069,7 +1069,8 @@ fn the_wire_names_round_trip() {
         assert_eq!(TrackField::parse(name), Some(field));
     }
     // What the panel shows read-only must not be reachable by name either.
-    for refused in ["albumArtist", "mixName", "message", "hotCueAutoLoad", "publish", ""] {
+    // fork: mix-name allows mixName (Subtitle); keep the remaining read-only fields refused.
+    for refused in ["albumArtist", "message", "hotCueAutoLoad", "publish", ""] {
         assert_eq!(TrackField::parse(refused), None, "{refused}");
     }
 }
